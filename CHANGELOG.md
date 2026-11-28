@@ -2,6 +2,15 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.6.7] - 2026-11-28
+
+### 修复
+
+- **工作空间根路径空白**：`server/workspace.go` 的 `wsRel()` 把工作空间根目录映射为空串，
+  Go 1.24+ 的 `os.Root.Stat("")` 报 `empty path`，令 `GET /api/workspace/list` 根路径返回
+  404「路径不存在」，前端工作空间面板空白、报告生成链路受影响。修复为保留根为 `.`，
+  并加回归测试 `TestWorkspaceRootListsSuccessfully`。该问题自 1.4.1 切换到 os.Root 后存在。
+
 ## [1.6.6] - 2026-11-20
 
 ### 新增
