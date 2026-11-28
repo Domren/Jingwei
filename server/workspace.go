@@ -84,10 +84,13 @@ func (s *Server) wsResolve(rel string) (string, bool) {
 }
 
 // wsRel renders an absolute path back as a workspace-relative path (forward slashes).
+// The workspace root itself maps to ".", not "": os.Root operations (Stat/Open/
+// MkdirAll/…) reject an empty path with "empty path", which made a root-level
+// /api/workspace/list return 404 ("路径不存在") and left the workspace pane blank.
 func (s *Server) wsRel(abs string) string {
 	base := filepath.Clean(s.m.dir)
 	rel, err := filepath.Rel(base, abs)
-	if err != nil || rel == "." {
+	if err != nil {
 		return ""
 	}
 	return filepath.ToSlash(rel)

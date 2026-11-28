@@ -39,3 +39,26 @@ func TestWorkspaceRejectsSymlinkEscape(t *testing.T) {
 		t.Fatalf("valid new path: %q, %v", path, ok)
 	}
 }
+
+// 工作空间根路径必须映射为 os.Root 可用的 "."，而不是空串。
+// os.Root.Stat/Open("") 直接报 "empty path"——历史 bug 让 /api/workspace/list
+// 在根路径返回 404（前端工作空间空白），并让报告导出落盘到工作区失败。
+func TestWorkspaceRootListsSuccessfully(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "reports"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{m: &Manager{dir: root}}
+	if got := s.wsRel(root); got != "." {
+		t.Fatalf("wsRel(root) = %q, want \".\"", got)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/workspace/list?path=", nil)
+	rec := httptest.NewRecorder()
+	s.wsList(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("workspace root list status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if !bytes.Contains(rec.Body.Bytes(), []byte(`"name":"reports"`)) {
+		t.Fatalf("workspace root list missing reports dir: %s", rec.Body.String())
+	}
+}
