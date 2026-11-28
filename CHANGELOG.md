@@ -2,6 +2,19 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased]
+
+### 新增
+
+- **P21 · 主 Agent 对话的继续约束（stop gate）**：此前主 agent 在对话里答一句总结就自然收尾，
+  即便范围内还有未测资产、或意图因预算耗尽/外部故障未善终。现给主 agent 注入代码强制的
+  Stop hook（`agent/stopgate.go`）：模型想以纯文本结束时，先查任务覆盖度与未穷尽意图；
+  仍有未测面就注入 blocking 指令让 SDK 强制再跑一轮，直到工具证据显示确实探尽。
+  放行口径为「覆盖度+穷尽双闸门」——未测资产清零且无未善终意图才放行；补测无新产出、
+  达到上限（默认 8）、任务终态、用户手动停止或覆盖度功能关闭时不拦。
+  配置 `mainagent_stop_gate_enabled` / `mainagent_stop_gate_max_nudges`（默认开）。
+  集成测试验证 hook 返回 blocking 时 provider 实际多跑一轮（SDK 原生 Stop 通道）。
+
 ## [1.6.7] - 2026-11-28
 
 ### 修复

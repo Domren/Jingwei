@@ -7,6 +7,7 @@ import (
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/intercept"
 	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -33,6 +34,8 @@ type MainAgent struct {
 	nonStreamingFn  func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn    func() bool                            // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn     func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	stopGateFn      func() StopGateConfig                  // resolver: "continue until exhausted" gate config (nil = default on)
+	innerHooks      harness.HookRunner                     // guard hooks to wrap (nil = no inner)
 }
 
 // SetNoaEnabled wires a resolver deciding whether runs use the experimental noa
@@ -56,6 +59,15 @@ func (m *MainAgent) maxTokens() int {
 	}
 	return m.maxTokensFn()
 }
+
+// SetStopGate wires the resolver for the "don't wrap up with untested ground left"
+// gate. nil/unset = enabled with default limits; read per run so settings toggles
+// take effect without rebuilding the agent.
+func (m *MainAgent) SetStopGate(fn func() StopGateConfig) { m.stopGateFn = fn }
+
+// SetHooks wires the guard hook runner the stop gate wraps, so existing guard
+// PreToolUse/PostToolUse/Stop semantics stay intact.
+func (m *MainAgent) SetHooks(h harness.HookRunner) { m.innerHooks = h }
 
 func NewMainAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *MainAgent {
 	return &MainAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns}
@@ -163,6 +175,17 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		Settlement:   wrapupSettlement("mainagent", nil),
 		NonStreaming: m.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    m.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
+	}
+	// P21 继续约束：主 agent 想以纯文本收尾时，Stop hook 先核对覆盖度/未穷尽意图，
+	// 还有未覆盖面就注入 blocking 消息让 harness 强制再跑一轮（见 agent/stopgate.go）。
+	// 每轮新建状态但共享指针（harness 持有 HookRunner 的值拷贝）。
+	opts.Hooks = stopGateHooks{
+		inner: m.innerHooks,
+		as:    as,
+		ts:    ts,
+		task:  taskID,
+		cfg:   m.stopGateFn,
+		state: &stopGateState{},
 	}
 	if m.tx != nil { // persist raw human↔AI conversation; one accumulating file per segment
 		opts.Transcript = m.tx

@@ -675,6 +675,12 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	main.SetWebSearch(s.webSearchFor("mainagent"))
 	main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
+	// P21 继续约束：主 agent 想收尾时，Stop hook 代码层核对覆盖度/未穷尽意图，
+	// 还有未测面就强制续跑（agent/stopgate.go）。开关每次 Chat 都读，改设置即时生效。
+	if t.Guard != nil {
+		main.SetHooks(t.Guard.Hooks())
+	}
+	main.SetStopGate(s.stopGateConfig)
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
 		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
