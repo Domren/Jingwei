@@ -284,7 +284,7 @@ jobs:
           retention-days: 3
 
   release:
-    needs: [prepare, docker-publish, ui-visual]
+    needs: [prepare, binaries, docker-publish, ui-visual]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -292,6 +292,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -300,21 +301,52 @@ jobs:
         with:
           name: image-digest
           path: .
+      # 页面「一键更新 / 自动更新」按 jingwei-<版本>-<os>-<arch>.zip 找发布包
+      # （selfupdate/github.go AssetName）。binaries job 只产了裸二进制存进 CI
+      # artifact，从未打包上传——v1.6.5~v1.6.8 的 Release 都缺这个包，自动更新
+      # 一直不可用。这里按 build.sh package_binary 的结构补上。
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-linux-amd64
+          path: dist/amd64
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-linux-arm64
+          path: dist/arm64
+      - name: Package release binaries (linux/amd64, linux/arm64)
+        run: |
+          for arch in amd64 arm64; do
+            pkg="jingwei-${VERSION}-linux-${arch}"
+            root="dist/pkg/${pkg}"
+            mkdir -p "$root"
+            cp "dist/${arch}/jingwei" "$root/"
+            # 守护脚本是正式入口：一键更新靠它在进程退出后重新拉起本体。
+            cp start.sh "$root/" && chmod +x "$root/start.sh"
+            cp -R skills "$root/"
+            cp config.example.json "$root/"
+            cp README.md "$root/"
+            (cd dist/pkg && zip -q -r -9 "${pkg}.zip" "$pkg")
+            rm -rf "$root"
+          done
+          ls -lh dist/pkg/*.zip
+          # 与 selfupdate.AssetName(goos,goarch) 的基名匹配（按基名找 jingwei，容忍前缀差异）
+          test -s "dist/pkg/jingwei-${VERSION}-linux-amd64.zip"
+          test -s "dist/pkg/jingwei-${VERSION}-linux-arm64.zip"
       - name: Create or update GitHub Release
         run: |
           notes=".github/release-notes/${RELEASE_TAG}.md"
           test -s "$notes"
+          assets="deploy/docker-compose.yml DEPLOY.md image-digest.txt dist/pkg/jingwei-${VERSION}-linux-amd64.zip dist/pkg/jingwei-${VERSION}-linux-arm64.zip"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release edit "$RELEASE_TAG" \
               --title "Jingwei ${RELEASE_TAG}" \
               --notes-file "$notes" \
               --latest
-            gh release upload "$RELEASE_TAG" \
-              deploy/docker-compose.yml DEPLOY.md image-digest.txt --clobber
+            gh release upload "$RELEASE_TAG" $assets --clobber
           else
             gh release create "$RELEASE_TAG" \
               --title "Jingwei ${RELEASE_TAG}" \
               --notes-file "$notes" \
               --latest \
-              deploy/docker-compose.yml DEPLOY.md image-digest.txt
+              $assets
           fi

@@ -2,6 +2,17 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased]
+
+### 修复
+
+- **Release 缺失二进制发布包，页面一键更新不可用**：`release.yml` 的 `binaries` job 只产出
+  裸二进制存进 CI artifact，`release` job 从未打包上传 `jingwei-<版本>-linux-<arch>.zip`
+  （`selfupdate.AssetName` 查找的名字），导致 v1.6.5–v1.6.8 所有 Release 都只有 3 个部署文件，
+  自动更新一直找不到包。修复：release job 依赖 binaries，按 `build.sh package_binary` 结构
+  打包 linux/amd64 与 linux/arm64 两个 zip（含 start.sh / skills / config.example.json / README）
+  并上传到 Release。
+
 ## [1.6.8] - 2026-11-29
 
 ### 新增
