@@ -49,13 +49,14 @@ func TestListWebshellsByFamily(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = d.Close() })
 
-	taskID := int64(0)
+	// task_id 外键指向 deep_tasks：0 不是合法任务号（旧写法 &0 违反外键）。
+	// 本用例不依赖任务归属，传 nil（落 NULL）即可。
 	mk := func(name, url string, keyVersion int) *Webshell {
 		in := WebshellInput{
 			Name: name, URL: url, ShellType: "php", Protocol: "v2",
 			Secret: "sealed:" + name, Carrier: "jw_testcarrier",
 			PayloadSHA256: strings.Repeat("a", 64), KeyVersion: keyVersion,
-			Target: "http://target", Source: "inject", TaskID: &taskID,
+			Target: "http://target", Source: "inject", TaskID: nil,
 		}
 		ws, e := d.CreateWebshell(in)
 		if e != nil {

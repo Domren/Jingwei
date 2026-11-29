@@ -44,7 +44,11 @@ type intranetPersistEnv struct {
 // 一次执行拿到全部信号。命令本身不改动目标任何文件。
 func persistEnvProbeCommand(osKind string) string {
 	if osKind == intranetOSWindows {
-		return `echo JW_PROBE_EDR=` + persistEDRNone
+		// PS 原生形态：与维持模块同口径（R3 批 B），经 intranetWindowsPSScript
+		// 包装成单行 -EncodedCommand——cmd 会话 wrapper 调外部 exe 同样合法，
+		// PowerShell 会话不再收到裸 echo（旧写法在 PS 5.1 上输出带引号字面量，
+		// marker 解析不到，且违反「PS 靶机不收非 EncodedCommand 脚本」的验收口径）。
+		return intranetWindowsPSScript("Write-Output 'JW_PROBE_EDR=" + persistEDRNone + "'")
 	}
 	return `echo JW_PROBE_CONTAINER=$( [ -f /.dockerenv ] && echo yes || echo no ); ` +
 		`echo JW_PROBE_CRONTAB=$( command -v crontab >/dev/null 2>&1 && echo yes || echo no ); ` +

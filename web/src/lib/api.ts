@@ -132,14 +132,14 @@ import type {
   ScanResult,
   ScanTask,
   ScanTaskInput,
+  SealAudit,
+  SealRemediation,
   SessionTokenUsage,
   Settings,
   Severity,
+  ShellExecForm,
   ShellExecInput,
   ShellExecResult,
-  ShellExecForm,
-  SealAudit,
-  SealRemediation,
   ShellFileAction,
   ShellFileChunk,
   ShellFileList,
@@ -405,8 +405,8 @@ export const api = {
     sourceTaskIds?: string[];
     companyIds?: number[];
     timeoutSeconds?: number;
-    maxRounds?: number;       // R19 序 4：任务级预算闸门——规划轮数上限；0/省略=不限
-    maxInputTokens?: number;  // R19 序 4：任务级预算闸门——累计输入 token 上限；0/省略=不限
+    maxRounds?: number; // R19 序 4：任务级预算闸门——规划轮数上限；0/省略=不限
+    maxInputTokens?: number; // R19 序 4：任务级预算闸门——累计输入 token 上限；0/省略=不限
     scopeGranularity: string; // R19 序 5：授权粒度，必选：ip_port | by_ip（表单强制选择）
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
@@ -1653,7 +1653,12 @@ export const api = {
     return get<{ tasks: DeepTask[]; total: number }>(`/deep/tasks?${sp}`);
   },
   deepTask: (id: number) =>
-    get<{ task: DeepTask; records?: ExploitRecord[]; waf_results?: WAFBypassResult[]; waf_summary?: Record<string, unknown> }>(`/deep/tasks/${id}`),
+    get<{
+      task: DeepTask;
+      records?: ExploitRecord[];
+      waf_results?: WAFBypassResult[];
+      waf_summary?: Record<string, unknown>;
+    }>(`/deep/tasks/${id}`),
   createDeepTask: (input: DeepTaskInput) => post<DeepTask>("/deep/tasks", input),
   cancelDeepTask: (id: number) => post<{ ok: boolean }>(`/deep/tasks/${id}/cancel`, {}),
   deleteDeepTask: (id: number) => del<{ ok: boolean }>(`/deep/tasks/${id}`),
@@ -1677,8 +1682,7 @@ export const api = {
     post<ShellExecForm>("/deep/exec-form", { command, os_kind: osKind ?? "" }),
   // 签名密钥轮换后的自检与补救（G3）：自检只读；补救默认演练，真执行要显式传 dryRun=false。
   sealAudit: () => get<{ audit: SealAudit; summary: string }>("/system/seal-audit"),
-  sealRemediation: (dryRun: boolean) =>
-    post<SealRemediation>("/system/seal-remediation", { dry_run: dryRun }),
+  sealRemediation: (dryRun: boolean) => post<SealRemediation>("/system/seal-remediation", { dry_run: dryRun }),
   webshellInfo: (id: number, cwd?: string) =>
     get<ShellInfoResult>(`/deep/webshells/${id}/info${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`),
   webshellPayload: (id: number) =>

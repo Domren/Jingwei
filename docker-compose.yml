@@ -92,7 +92,7 @@ services:
       JW_PLAYWRIGHT_MODULE: ${JW_PLAYWRIGHT_MODULE:-}
     ports:
       - "${JINGWEI_WEB_PORT:-9790}:8787"
-      - "127.0.0.1:${JINGWEI_PROXY_PORT:-9791}:8788"
+      - "${JINGWEI_PROXY_BIND:-127.0.0.1}:${JINGWEI_PROXY_PORT:-9791}:8788"
     volumes:
       - ./data:/app/data
       - ./skills:/app/skills
