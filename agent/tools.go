@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Domren/jingwei/db"
+	"github.com/Domren/jingwei/report"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -1360,9 +1361,9 @@ func reportFindingSchema() map[string]any {
 		"reproduction": obj(map[string]any{
 			"entry_point":   str("入口点：触发漏洞的关键接口/位置，写成「METHOD /path（表单 / JSON / 哪个参数）」。非 HTTP 协议写成「协议 命令」，例如 redis CONFIG SET"),
 			"prerequisites": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "复现前置条件：需要的账号/角色/前置状态。若需要测试账号，写清【怎么注册】（哪个接口 + 关键字段），让人从零也能复现"},
-			"steps": map[string]any{"type": "array", "description": "有序复现步骤，严格按你本次实际执行的先后顺序。每一步的 request 必须是真实发过的请求原文——逐字取自执行记录，不要改写、不要美化、不要编造",
+			"steps": map[string]any{"type": "array", "description": "有序复现步骤，严格按你本次实际执行的先后顺序。每一步的 request 必须是真实发过的【完整 HTTP 请求报文】——逐字取自执行记录，不要改写、不要美化、不要编造。curl 命令和只写请求行的简略形式都不合格（报告 PoC 必须可直接重放）",
 				"items": obj(map[string]any{
-					"request":  str("该步真实发出的请求原文：完整 HTTP 报文（请求行 / Host / 关键请求头 / 请求体）或你实际执行的 curl 命令。逐字取自真实执行，不要改写"),
+					"request":  str("该步真实发出的请求原文：完整 HTTP 报文（请求行含 HTTP/1.1 + 全部请求头 + 空行 + 请求体），逐字取自真实执行。禁止 curl 命令、禁止只写请求行/URL 的简略形式；拿不到完整报文就传 traffic_refs 让平台从抓包补水"),
 					"response": str("该步真实收到的响应原文：状态行 + 关键响应头 + 能证明问题的响应体片段。内容太长就只留关键片段（命中位置附近），不要整页 HTML"),
 					"expected": str("该步的预期/观察结果，一句话"),
 					"proves":   str("这一步证明了什么，一句话"),
@@ -1421,6 +1422,45 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		// body）时 param_sources 必须非空；给不出来源的参数显式 inferred=true。
 		if len(a.Reproduction.ParamSources) == 0 && a.Reproduction.HasParameterizedHTTPStep() {
 			return actool.Errorf("report_finding 的 reproduction.param_sources 缺失（R16）：POC 里每个参数必须登记来源——来源请求/页面的 URL 与字段位置，source 取 form/json/js/path/query/cookie/header；给不出来源的参数传 inferred=true 显式标注「无来源（模型推断）」。请保持漏洞内容不变，重新调用 report_finding 并补上 param_sources。本次调用未登记漏洞，不会产生重复记录。"), nil
+		}
+		// P22：报告 PoC 的请求必须是完整 HTTP 报文（请求行+头+空行+可选体），
+		// curl 命令与只写请求行的简略形式都不合格——报告要能直接重放。
+		// 拿不到完整报文时用 traffic_refs 让平台从真实抓包补水，不要自己拼命令。
+		// 非 HTTP 协议（redis/ftp/smb 等）用原始协议字节，不适用 HTTP 报文结构校验。
+		// 非 HTTP 漏洞（TCP/命令输出等）的 request 是执行记录而非 HTTP 报文：
+		// 只有当请求文本明确带 HTTP 版本、或绑定了 HTTP 流量、或显式声明 http 协议时，
+		// 才按完整 HTTP 报文校验。纯文本命令输出不误伤。
+		requireFullHTTPRequest := !report.IsRawProtocolType(a.Protocol) && !a.NoRawCapture
+		if requireFullHTTPRequest {
+			anyHTTPShape := false
+			for _, st := range a.Reproduction.Steps {
+				trimmed := strings.TrimSpace(st.Request)
+				if strings.Contains(st.Request, "HTTP/") || strings.HasPrefix(trimmed, "curl ") || strings.HasPrefix(trimmed, "curl\t") {
+					anyHTTPShape = true
+					break
+				}
+			}
+			if len(a.TrafficRefs) == 0 && !anyHTTPShape {
+				requireFullHTTPRequest = false
+			}
+		}
+		badRequestStep := -1
+		if requireFullHTTPRequest {
+			for i, st := range a.Reproduction.Steps {
+				req := st.Request // Normalize 已 TrimLeft；不能再 TrimSpace，否则裁掉头体分界空行
+				if req == "" || !report.IsCompleteHTTPRequest(req) {
+					badRequestStep = i
+					break
+				}
+			}
+		}
+		if badRequestStep >= 0 {
+			msg := fmt.Sprintf("report_finding 的 reproduction.steps[%d].request 不是完整 HTTP 请求报文（P22）。", badRequestStep+1) +
+				"报告 PoC 必须可直接粘进 Burp/Repeater 重放，curl 命令、只写请求行/URL 的简略形式都不合格。" +
+				"请逐字补上真实发出的完整请求（请求行含 HTTP/1.1 + 全部请求头 + 空行 + 请求体）；" +
+				"若手里没有完整报文，请用 traffic_refs 绑定真实流量快照由平台补水。" +
+				"请保持漏洞其他字段不变，修正后重新调用。本次调用未登记漏洞，不会产生重复记录。"
+			return actool.Errorf(msg), nil
 		}
 		// 证据必须是实质内容：截图是事后可补的产物，evidence 本身才是判定依据。
 		if err := validateFindingEvidence(a.Evidence); err != nil {

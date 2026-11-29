@@ -191,11 +191,11 @@ func BuildFindingReport(in FindingReportInput) string {
 		}
 		b.WriteString(fenced("text", nz(evidence, "（无）")))
 		b.WriteString("\n\n")
-		if in.Curl != "" {
-			b.WriteString("### 复现命令\n\n")
-			b.WriteString(fenced("bash", in.Curl))
-			b.WriteString("\n\n")
-		}
+		// P22：curl 命令不再作为 PoC 展示——请求必须是完整报文。curl 只是执行线索，
+		// 没有完整请求报文就是没采到，显式标注，不能拿命令冒充可重放报文。
+		b.WriteString("### HTTP 请求报文\n\n")
+		b.WriteString(fenced("http", "（未采集到完整请求报文：curl 命令不构成可重放的 HTTP 报文，请用 Burp/Repeater 抓到完整请求后补录）"))
+		b.WriteString("\n\n")
 	} else {
 		reqTitle, respTitle, lang := "HTTP 请求报文", "HTTP 响应报文", "http"
 		if rawProto {
@@ -205,7 +205,13 @@ func BuildFindingReport(in FindingReportInput) string {
 			b.WriteString("以下报文按原始字节记录，可直接粘进 Burp/Repeater、nc 或任意 socket 客户端复现，无需改写。\n\n")
 		}
 		fmt.Fprintf(&b, "### %s\n\n", reqTitle)
-		b.WriteString(fenced(lang, nz(in.HTTPRequest, "（未采集到请求数据）")))
+		// P22：请求侧必须是完整报文（请求行+头+空行）；简略报文/curl 一律不冒充原始报文。
+		reqForReport, complete := RequestForReport(in.HTTPRequest,
+			"（未采集到完整请求报文：现有内容不是可重放的 HTTP 原始报文，请补录完整请求行/头/体）")
+		if !complete {
+			b.WriteString("> 注意：本次未采集到完整 HTTP 请求报文，PoC 不可直接重放；响应仅作参考。\n\n")
+		}
+		b.WriteString(fenced(lang, nz(reqForReport, "（未采集到请求数据）")))
 		fmt.Fprintf(&b, "\n\n### %s\n\n", respTitle)
 		// 响应正文可能已被 WAF 改写；非 observed 时只留占位说明，不把改写后的回显写进报告。
 		responseForReport := in.HTTPResponse
@@ -327,7 +333,9 @@ func CompleteFindingReport(f *db.DBFinding) string {
 // that produced a report. Bump it whenever the report layout changes so stored
 // auto-reports are rewritten on next read; reports without the marker (LLM or
 // human authored) are never replaced.
-const autoReportTemplateMarker = "<!-- jingwei:auto-report-template:6 -->"
+// P22：请求报文完整性约束改变了 PoC 布局，bump 到 7 让已存的自动报告重建
+// （curl 兜底被移除、简略请求不再冒充可重放报文）。
+const autoReportTemplateMarker = "<!-- jingwei:auto-report-template:7 -->"
 
 func isCurrentAutoReport(report string) bool {
 	return strings.Contains(report, autoReportTemplateMarker)

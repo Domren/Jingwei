@@ -6,6 +6,17 @@
 
 ### 新增
 
+- **P22 · 报告 POC 请求报文完整性约束**：报告 PoC 的请求必须是完整 HTTP 报文（请求行含
+  HTTP 版本 + 头块 + 头体空行 + 可选请求体），响应仍可裁剪为「响应头 + 命中片段」。
+  新增 `report.IsCompleteHTTPRequest` / `RequestForReport`：报告渲染层把 curl 兜底
+  （`finding_template.go` 的"复现命令"）移除，curl 与简略请求改为显式标注"未采集到完整
+  请求报文"，不再冒充可重放 POC；结构化复现步骤（`buildReproView`）同样校验。
+  写入侧 `report_finding` 对明确是 HTTP 的 reproduction steps 拒绝 curl/简略请求，
+  给 agent 明确指引用 traffic_refs 由平台从抓包补水；非 HTTP 协议的命令输出不误伤。
+  修复 `db.Reproduction.Normalize()` 用 TrimSpace 裁掉头体分界空行的隐患，模板标记
+  bump 到 template:7 让已存自动报告重建。实机验证：完整请求原样进报告、curl 反例
+  不再出现（0 次）。
+
 - **P21 · 主 Agent 对话的继续约束（stop gate）**：此前主 agent 在对话里答一句总结就自然收尾，
   即便范围内还有未测资产、或意图因预算耗尽/外部故障未善终。现给主 agent 注入代码强制的
   Stop hook（`agent/stopgate.go`）：模型想以纯文本结束时，先查任务覆盖度与未穷尽意图；

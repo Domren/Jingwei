@@ -96,7 +96,9 @@ func (r *Reproduction) Normalize() {
 	r.Prerequisites = pre
 	steps := make([]ReproStep, 0, len(r.Steps))
 	for _, st := range r.Steps {
-		st.Request = strings.TrimSpace(st.Request)
+		// P22：请求报文末尾的 \r\n\r\n 是头体分界，不能 TrimSpace 裁掉——
+		// 裁掉后无 body 的 GET 就不完整了，报告层无法判定为可重放报文。
+		st.Request = strings.TrimLeft(st.Request, " \t\r\n")
 		st.Response = strings.TrimSpace(st.Response)
 		st.Expected = strings.TrimSpace(st.Expected)
 		st.Proves = strings.TrimSpace(st.Proves)

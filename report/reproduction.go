@@ -86,6 +86,10 @@ func buildReproView(f *db.DBFinding) *reproView {
 			}
 		}
 		target, body := requestTargetAndBody(req)
+		// P22：请求侧必须是完整报文。抓包字节优先；转录文本若不是完整 HTTP
+		// 请求（curl、只写请求行的简略形式）则不冒充可重放报文，显式标注缺失。
+		req, _ = RequestForReport(req,
+			"（未采集到完整请求报文：本步骤只记录了命令或简略请求，不可直接重放）")
 		row.Request = truncateText(req, reproPacketLimit)
 		// 响应只留「响应头 + 命中漏洞片段」；没有头体分界的短片段原样保留。
 		row.Response, _ = clipHTTPResponseForReport(f.VulnClass, f.Name, target, body, resp)
