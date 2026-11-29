@@ -11,7 +11,9 @@
   （`selfupdate.AssetName` 查找的名字），导致 v1.6.5–v1.6.8 所有 Release 都只有 3 个部署文件，
   自动更新一直找不到包。修复：release job 依赖 binaries，按 `build.sh package_binary` 结构
   打包 linux/amd64 与 linux/arm64 两个 zip（含 start.sh / skills / config.example.json / README）
-  并上传到 Release。
+  并上传到 Release。同时按 `build.sh write_checksums` 同款格式生成并上传 `SHA256SUMS`——
+  自更新第二道闸门（`selfupdate/stage.go fetchSums`）要求它校验完整性，否则报
+  「该 Release 没有 SHA256SUMS，无法校验完整性，拒绝升级」。
 
 ## [1.6.8] - 2026-11-29
 
