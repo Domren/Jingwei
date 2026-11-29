@@ -15,11 +15,13 @@
 
 ---
 
-## Jingwei 1.6.7
+## Jingwei 1.6.8
 
-> 1.6.7 是**补丁版本**：修复工作空间根路径解析为空串导致的前端面板空白与报告生成链路受影响
-> 问题（os.Root 拒绝空路径）。无数据库迁移，原地升级即可。
-> 上一版 1.6.6 是**高对抗能力大版本**：一次性落地 P1–P20 共 20 项能力，并在 WSL Ubuntu
+> 1.6.8 是**交互与交付治理版本**：主 Agent 对话加代码强制的"继续约束"（还有未测资产/未善终
+> 意图就不许过早收尾，覆盖度+穷尽双闸门），报告 PoC 的请求改为必须是完整可重放的 HTTP 报文
+> （响应仍可裁剪）。同时收拢前序独立修复（webshell 外键 / chisel 代理绑定 / PS EDR 探测）。
+> 无数据库迁移，原地升级即可。
+> 更早的 1.6.6 是**高对抗能力大版本**：一次性落地 P1–P20 共 20 项能力，并在 WSL Ubuntu
 > 靶机上完成 20/20 项端到端验收。全部能力不拆 guard / 审批 / 台账 / 撤离闭环，只服务已授权测试。
 
 ### 功能一览
@@ -49,6 +51,14 @@
 > 对话、任务执行与 Agent 自动规划需要先在「系统 → LLM」配置模型。
 
 ## 版本历史
+
+### 1.6.8 — 2026-11-29
+
+- **主 Agent 继续约束（P21）**：Stop hook 代码闸门——未测资产清零且无未善终意图才允许对话收尾；
+  否则注入 blocking 指令强制续跑（覆盖度+穷尽双闸门，默认开，settings 可关）。
+- **报告 POC 请求完整性（P22）**：请求必须是完整 HTTP 报文（请求行+头+空行+体），curl/简略
+  请求不再当可重放 POC；响应仍裁剪为响应头+命中片段。写入侧同步拒绝 HTTP 类简略请求。
+- 前序独立修复：webshell 家族测试外键、chisel 代理绑定可配、Windows PS EDR 探测口径、前端格式化。
 
 ### 1.6.7 — 2026-11-28
 
@@ -340,7 +350,7 @@
 ### 方式一：使用仓库内 Compose（推荐）
 
 ```bash
-git clone --depth 1 --branch v1.6.7 https://github.com/Domren/Jingwei.git
+git clone --depth 1 --branch v1.6.8 https://github.com/Domren/Jingwei.git
 cd Jingwei/deploy
 cp .env.example .env
 # 编辑 .env：至少修改 POSTGRES_PASSWORD
@@ -352,8 +362,8 @@ docker compose up -d
 
 ```bash
 mkdir jingwei && cd jingwei
-curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v1.6.7/docker-compose.yml
-curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v1.6.7/deploy/.env.example
+curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v1.6.8/docker-compose.yml
+curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v1.6.8/deploy/.env.example
 # 编辑 .env 后启动
 docker compose pull
 docker compose up -d
@@ -367,7 +377,7 @@ docker compose up -d
 镜像发布在 GitHub Container Registry：
 
 ```bash
-docker pull ghcr.io/domren/jingwei:1.6.7
+docker pull ghcr.io/domren/jingwei:1.6.8
 ```
 
 仓库维护者将 Package 设为公开后可直接拉取。若镜像仍为私有，请使用具备
@@ -385,7 +395,7 @@ echo "$GHCR_TOKEN" | docker login ghcr.io -u Domren --password-stdin
 | --- | :---: | --- |
 | `POSTGRES_PASSWORD` | 是 | 数据库密码，建议使用字母数字强随机值 |
 | `POSTGRES_USER` / `POSTGRES_DB` | 否 | 默认均为 `jingwei` |
-| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:1.6.7` |
+| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:1.6.8` |
 | `JINGWEI_WEB_PORT` | 否 | Web/API 宿主端口，默认 `9790` |
 | `JINGWEI_PROXY_PORT` | 否 | 流量代理宿主端口，默认 `9791`，仅绑定 `127.0.0.1` |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 否 | 也可启动后在 UI 配置 |
@@ -460,11 +470,11 @@ cd web && npm ci && npm run build:static && cd ..
 # 2. 嵌入前端并编译 Linux 二进制
 rm -rf server/webui/dist && cp -r web/out server/webui/dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags embedui -trimpath \
-  -ldflags "-s -w -X main.version=1.6.7" -o dist/amd64/jingwei ./cmd/jingwei
+  -ldflags "-s -w -X main.version=1.6.8" -o dist/amd64/jingwei ./cmd/jingwei
 
 # 3. 构建运行镜像
 docker build --network=host --build-arg TARGETARCH=amd64 \
-  -t jingwei:1.6.7 .
+  -t jingwei:1.6.8 .
 ```
 
 本地开发运行后端与前端的方法见 [DEPLOY.md](DEPLOY.md#从源码开发)。
