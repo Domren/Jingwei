@@ -68,20 +68,35 @@ else
   record FAIL "CORS 拒绝跨源" "回了 $aca"
 fi
 
-# ── 4. 登录入口：滑块是必经之路，且不区分「用户不存在」 ─────────────────────
+# ── 4. 登录入口：按配置校验滑块，任何情况下都不区分「用户不存在」 ───────────
+# 滑块默认关闭（JINGWEI_AUTH_CAPTCHA=on 才要求）。两种模式下都要保证：
+# 登录失败不泄漏账号是否存在。
 no_cap=$(curl -s -o /tmp/selfcheck_login1.json -w '%{http_code}' --max-time 8 \
   -H 'Content-Type: application/json' -d '{"username":"selfcheck","password":"x"}' "$BASE/api/auth/login")
 bad_cap=$(curl -s -o /tmp/selfcheck_login2.json -w '%{http_code}' --max-time 8 \
   -H 'Content-Type: application/json' -d '{"username":"selfcheck","password":"x","captcha_id":"deadbeef","captcha_x":10}' "$BASE/api/auth/login")
-if [ "$no_cap" = "400" ] && grep -q '滑块' /tmp/selfcheck_login1.json; then
-  record PASS "登录缺滑块被拒" "400 且提示滑块"
+if [ "${JINGWEI_AUTH_CAPTCHA:-}" = "on" ]; then
+  if [ "$no_cap" = "400" ] && grep -q '滑块' /tmp/selfcheck_login1.json; then
+    record PASS "登录缺滑块被拒" "400 且提示滑块"
+  else
+    record FAIL "登录缺滑块被拒" "返回 $no_cap：$(head -c 120 /tmp/selfcheck_login1.json)"
+  fi
+  if [ "$bad_cap" = "400" ] && ! grep -qiE '用户不存在|用户名不存在|no such user' /tmp/selfcheck_login2.json; then
+    record PASS "伪造滑块被拒" "400，未泄漏账号是否存在"
+  else
+    record FAIL "伪造滑块被拒" "返回 $bad_cap：$(head -c 120 /tmp/selfcheck_login2.json)"
+  fi
 else
-  record FAIL "登录缺滑块被拒" "返回 $no_cap：$(head -c 120 /tmp/selfcheck_login1.json)"
-fi
-if [ "$bad_cap" = "400" ] && ! grep -qiE '用户不存在|用户名不存在|no such user' /tmp/selfcheck_login2.json; then
-  record PASS "伪造滑块被拒" "400，未泄漏账号是否存在"
-else
-  record FAIL "伪造滑块被拒" "返回 $bad_cap：$(head -c 120 /tmp/selfcheck_login2.json)"
+  # 未开滑块：缺验证码的请求应继续走到密码校验（401/403），而不是被 400 拦在门外。
+  case "$no_cap" in
+    401|403) record PASS "登录不强制滑块" "走到密码校验（$no_cap）" ;;
+    *) record FAIL "登录不强制滑块" "返回 $no_cap：$(head -c 120 /tmp/selfcheck_login1.json)" ;;
+  esac
+  if ! grep -qiE '用户不存在|用户名不存在|no such user' /tmp/selfcheck_login2.json; then
+    record PASS "登录不泄漏账号存在性" "未出现用户枚举提示"
+  else
+    record FAIL "登录不泄漏账号存在性" "$(head -c 120 /tmp/selfcheck_login2.json)"
+  fi
 fi
 
 # ── 5. 响应头：不泄漏技术栈 ───────────────────────────────────────────────
