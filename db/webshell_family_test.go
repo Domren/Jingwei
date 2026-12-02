@@ -67,9 +67,9 @@ func TestListWebshellsByFamily(t *testing.T) {
 	}
 
 	// 三只同模板同版本的壳应落在同一族；指纹与族 ID 同时可读。
-	w1 := mk("f-a", "http://t/a.php", 1)
-	w2 := mk("f-b", "http://t/b.php", 1)
-	w3 := mk("f-c", "http://t/c.php", 1)
+	w1 := mk("f-a", "http://t/a.php", 9101)
+	w2 := mk("f-b", "http://t/b.php", 9101)
+	w3 := mk("f-c", "http://t/c.php", 9101)
 	family := w1.FamilyID
 	if family == "" || w2.FamilyID != family || w3.FamilyID != family {
 		t.Fatalf("同族三壳 family_id 不一致: %q %q %q", w1.FamilyID, w2.FamilyID, w3.FamilyID)

@@ -4,16 +4,64 @@
 
 ## [Unreleased]
 
+## [1.6.9] - 2026-12-02
+
+本版集中在「让平台说实话、跑得动」：POC 扫描因参数失效长期空跑、发现合并只在分类表生效、
+任务状态与意图进度脱节、大批量目标被 32 条上限截断。同时把「任务清单即授权范围」接进
+guard——建任务时写明的目标自动成为授权范围，不必再单独维护授权条目；agent 运行期自己
+枚举出的目标不进这条授权，仍按原有规则拦截。
+
+### 新增
+
+- **任务声明即授权**：建任务时 seed 把清单里的 host 写成一条授权（`note=auto:task:<id>`），
+  并登记 `task_scope(kind=target, source=manual)` 的 `host:port` 授权对；任务删除时同收回收。
+  实测 303 个目标的任务建完即跑，worker 不再因「不在授权清单内」被拦。
+- **授权目标支持通配子域**：`*.example.com` 覆盖 `a.example.com`、`a.b.example.com`，
+  不覆盖根域（根域需单独授权）。录入时校验条目必须是 IP / CIDR / 域名，中文单位名称直接
+  拒绝并提示格式。
+- **预扫进度可见**：预扫前把任务置 `running`，活动流播报「预扫开始：N 个目标」与
+  「预扫完成：N 个 Web 服务 / M 个应用系统 / K 个开放端口」。此前 303 个目标预扫的十分钟里
+  页面一直显示 created，看起来像没启动。
+- **任务状态回写**：每 30 秒按意图状态对账——有 running/open 意图置 running，全部终态且
+  引擎无在途模型调用置 done。修复「31 个意图全部完成、状态仍停在 created」。
+- **三层风险分类**：报告开头按 OWASP → CWE → 技术成因聚合，CWE 从类族映射而非文本猜测。
+- **CVE 编号列**：finding 关联命中的 nuclei 模板，报告输出「CVE / CVSS / 核查结论 / 依据」，
+  明确区分「模板命中」与「仅文本提及」。
+- **登录默认不要求滑块**：`JINGWEI_AUTH_CAPTCHA=on` 可恢复；密码校验与 15 分钟内错 5 次
+  锁定始终生效。
+
 ### 修复
 
-- **Release 缺失二进制发布包，页面一键更新不可用**：`release.yml` 的 `binaries` job 只产出
-  裸二进制存进 CI artifact，`release` job 从未打包上传 `jingwei-<版本>-linux-<arch>.zip`
-  （`selfupdate.AssetName` 查找的名字），导致 v1.6.5–v1.6.8 所有 Release 都只有 3 个部署文件，
-  自动更新一直找不到包。修复：release job 依赖 binaries，按 `build.sh package_binary` 结构
-  打包 linux/amd64 与 linux/arm64 两个 zip（含 start.sh / skills / config.example.json / README）
-  并上传到 Release。同时按 `build.sh write_checksums` 同款格式生成并上传 `SHA256SUMS`——
-  自更新第二道闸门（`selfupdate/stage.go fetchSums`）要求它校验完整性，否则报
-  「该 Release 没有 SHA256SUMS，无法校验完整性，拒绝升级」。
+- **nuclei 版本探测参数写错（`-ua` 应为 `-H`）**：所有 POC 批次以 exit status 2 空跑，
+  41 个模板「命中 0 个」却报成功；DAST 模板另需 `-dast`。修复后 POC 扫描首次产出真实命中。
+- **发现合并只生效于分类表**：`MergeFindingsForDelivery` 有定义和测试、全仓库零调用点，
+  报告正文仍逐条渲染同根因的多条上报。接进导出后正文 8 节变 6 节，成员编号保留在摘要开头。
+- **分类误判三处**：phpinfo 因名字含 `id` 被判 IDOR；`exposed-service-mysql` 因裸 `sql`
+  被归 SQL 注入；英文模板名（`Cross-Site Scripting`）落进未归类词表。上传类判定前移到
+  RCE 之前，避免「任意文件上传（→ RCE）」被并入命令注入。
+- **目标解析把 URL 路径当域名**：`/uploads/upload.php` 里的 `upload.php` 会被登记成授权
+  目标，污染范围与授权对；改为整段锚定并拒绝 `/`、`./`、`../` 片段。
+- **POC 加载上限 10000 静默截断**：库内启用模板已达 12859 条，超出部分永远进不了扫描，
+  且 total 与返回行数不等；上限提到 50000。
+- **`prescanPersist` 空指针**：`t.ScopeGranularity` 在 `t == nil` 时 panic（测试即如此调用）。
+- **compaction 空正文直接放弃**：模型偶发返回空就让整块冷节点永久不压缩，长任务更易撞
+  上下文上限；改为重试一次。
+- **`maxSeedTargets` 32**：大批量清单只登记前 32 个目标，其余既不进 scope 也不预扫；
+  上限提到 1024 并保留超出告警。
+- **CI Release 缺失二进制发布包**：`release.yml` 的 `binaries` job 只产出裸二进制存进
+  artifact，`release` job 从未打包上传 `jingwei-<版本>-linux-<arch>.zip`（`selfupdate.AssetName`
+  查找的名字）与 `SHA256SUMS`，导致 v1.6.5–v1.6.8 的一键更新一直找不到包、也过不了完整性
+  校验。修复：release job 依赖 binaries，按 `build.sh package_binary` 结构打包 linux/amd64
+  与 linux/arm64 两个 zip（含 start.sh / skills / config.example.json / README）并上传。
+- **测试隔离**：webshell 族用例与生产数据同族（族键不含目标）导致计数偏移；ask 审批的三条
+  用例随「ask 直接放行」一并调整；cred 用例显式清理自动生成的授权。
+
+### 变更
+
+- **ask 判定不再阻塞人工审批**：判定为 ask 的工具直接放行并留审计（`DecisionSource=model`），
+  仅保留 deny 与目标范围/敏感信息检查作为硬拦截。RCE 阶梯的跳级审批走独立链路，不受影响。
+- **预扫发现自动纳管**：预扫得到的 IP 与服务写入任务 scope。此前只有 Web 服务自动纳管、
+  IP 不纳管，导致任务给了 IP 目标却被判范围外。
 
 ## [1.6.8] - 2026-11-29
 

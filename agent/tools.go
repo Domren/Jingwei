@@ -1296,6 +1296,12 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 					}
 				}
 				if allMet {
+					// 覆盖率闸门（2026-12-01 开发手册附录C）：目标全 met 不等于探透。
+					// 云端实测两个任务 goals 8/8、10/10 全 met，覆盖率却只有 6.18%。
+					// 这里复用 stopgate 的同一份判据，有未测资产时不宣布任务完成。
+					if msg, blocked := t.goalCoverageGate(); blocked {
+						return actool.Text(fmt.Sprintf("goal %d marked met，但本任务尚不能收官：%s", goal, msg)), nil
+					}
 					t.GoalMet = true
 					t.Reason = fmt.Sprintf("所有 %d 个目标均已 met（最后由 goal %d 触发）", len(goals), goal)
 					return actool.Text(fmt.Sprintf("goal %d marked met；本任务所有目标均已达成，任务自动判定完成", goal)), nil
@@ -1311,10 +1317,38 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Reason string }
 			_ = json.Unmarshal(in, &a)
+			// goal_met 绕过逐个 prove_goal，权重大；同样受覆盖率闸门约束。
+			if msg, blocked := t.goalCoverageGate(); blocked {
+				return actool.Text("goal_met 未被接受：" + msg), nil
+			}
 			t.GoalMet = true
 			t.Reason = a.Reason
 			return actool.Text("acknowledged: goal marked met"), nil
 		})
+}
+
+// goalCoverageGate 判定"目标全 met"是否允许收官。
+//
+// 与 Stop hook（agent/stopgate.go）共用 evaluateStopGate 判据：
+//   - coverage 关闭 / 无任务上下文 / DB 抖动 → 放行，gate 绝不因环境问题卡死对话
+//   - 仍有未测资产或未穷尽意图 → 拦截，要求 planner 继续推进
+//
+// 返回 (提示文案, 是否拦截)。
+func (t *ToolSet) goalCoverageGate() (string, bool) {
+	if t == nil || t.taskID <= 0 || (t.as == nil && t.ts == nil) {
+		return "", false
+	}
+	if t.coverageDisabled {
+		return "", false
+	}
+	r := evaluateStopGate(t.as, t.ts, t.taskID)
+	if r.Allow {
+		return "", false
+	}
+	msg := fmt.Sprintf("覆盖率闸门未通过：未测资产 %d 个、未穷尽意图 %d 个（%s）。"+
+		"请继续派发补测意图，或由操作员显式关闭 coverage_enabled 后再收官。",
+		r.Untested, r.Unfinished, r.Reason)
+	return msg, true
 }
 
 // --- worker write tools ---

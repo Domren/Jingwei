@@ -1223,6 +1223,35 @@ ORDER BY priority DESC, id ASC LIMIT $2`, s.expID, limit)
 // a seeded task's intent may already have been claimed (open→running) by a worker
 // before the check, so counting only 'open' (Frontier) races with worker claim and
 // wrongly kicks a redundant first round. Counting open+running is race-proof.
+// IntentStateCounts 按状态统计某任务的意图数量，用于把任务生命周期状态
+// 对齐到真实进度（而不是停在创建时的 created）。
+// 任务没有意图时返回空 map，调用方据此跳过——预扫/规划阶段本来就没意图。
+func (d *DB) IntentStateCounts(taskID int64) (map[string]int, error) {
+	if taskID <= 0 {
+		return nil, nil
+	}
+	rows, err := d.Query(`
+SELECT n.state, count(*)
+FROM exploration_nodes n
+JOIN tasks t ON t.exploration_id = n.exploration_id
+WHERE t.id = $1 AND n.kind = 'intent'
+GROUP BY 1`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var state string
+		var n int
+		if err := rows.Scan(&state, &n); err != nil {
+			return nil, err
+		}
+		out[state] = n
+	}
+	return out, rows.Err()
+}
+
 func (s *ExplorationStore) HasActiveIntent() (bool, error) {
 	var exists bool
 	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes

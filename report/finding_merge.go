@@ -1,6 +1,7 @@
 package report
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
@@ -99,12 +100,42 @@ func MergeFindingsForDelivery(fs []*db.DBFinding) []FindingGroup {
 	return out
 }
 
+// CollapseForDelivery 把合并后的组压成「一条代表 + 合并说明」，供正文逐条
+// 渲染的报告使用：同一根因的多条上报只占一节，但组成员编号全部保留在摘要
+// 开头，读者仍能顺着编号回到原始条目，信息不丢。
+//
+// 返回值顺序与 MergeFindingsForDelivery 一致，调用方不必再排。
+func CollapseForDelivery(fs []*db.DBFinding) []*db.DBFinding {
+	groups := MergeFindingsForDelivery(fs)
+	out := make([]*db.DBFinding, 0, len(groups))
+	for _, g := range groups {
+		if g.Primary == nil {
+			continue
+		}
+		if !g.Merged() {
+			out = append(out, g.Primary)
+			continue
+		}
+		// 复制一份再改摘要：Primary 仍被分类表和成员列表引用，不能就地修改。
+		p := *g.Primary
+		ids := make([]string, 0, len(g.Members))
+		for _, m := range g.Members {
+			ids = append(ids, fmt.Sprintf("#%d", m.ID))
+		}
+		p.Summary = fmt.Sprintf("【已合并 %d 条同类上报：%s】%s",
+			len(g.Members), strings.Join(ids, "、"), p.Summary)
+		out = append(out, &p)
+	}
+	return out
+}
+
 // deliveryGroupKey 构造交付归并键。
 //
 // 用 dedupe_key 里已有的信息（R18 之后它是「类+主机+接口族」）优先；
 // 存量数据里可能是旧格式（含完整 URL），这时按同样规则重新收敛一次。
 func deliveryGroupKey(f *db.DBFinding) string {
-	class := deliveryClassKey(f)
+	// 类族必须与落库身份同源：一律走 db.FindingClassKey，不得另写一份词表。
+	class := db.FindingClassKey(f.VulnClass, f.Name)
 	if class == "" {
 		class = "unknown"
 	}
@@ -117,6 +148,9 @@ func deliveryGroupKey(f *db.DBFinding) string {
 	if family == "" {
 		family = deliveryFamilyFromText(f)
 	}
+	// "补充证据/续报/同族"这类链式上报，dedupe_key 的族常常是 chain:a+b，
+	// 与单证据的 /a 不同 —— 收敛到首个模块根后再比较，否则永远合不掉。
+	family = collapseFamily(family)
 	if host == "no-host" && family == "" {
 		// 什么都拿不到：用标题 slug 兜底，至少同名的会合到一起。
 		family = "title:" + slugify(findingTitle(f))
@@ -124,81 +158,88 @@ func deliveryGroupKey(f *db.DBFinding) string {
 	return class + "|" + host + "|" + family
 }
 
-// deliveryClassKey 取漏洞类族；与 db.findingClassKey 同口径（那边未导出，
-// 这里按同样的关键词表实现，避免为一个纯函数把 db 的内部表暴露出去）。
-func deliveryClassKey(f *db.DBFinding) string {
-	text := strings.ToLower(f.VulnClass + " " + f.Name)
-	has := func(terms ...string) bool {
-		for _, t := range terms {
-			if strings.Contains(text, t) {
-				return true
-			}
+// collapseFamily 把接口族收敛到"模块根"，并让 chain:a+b 与单证据 /a 同族。
+//
+// 2026-12-01 实测：#31（族 /sms）与 #35（族 chain:sms+sms）是同一条存储型 XSS
+// 的初报与补证，却因族名不同被判成两个洞；#7/#8/#4（Django DEBUG 泄露）同理。
+// 合并过度比漏合并更糟，所以这里只做两种保守收敛：
+//   - chain:a+b → /a（只取链的起点，跨接口链本身就是一个洞，见 db.finding_identity.go）
+//   - /emp/employeecontract/search → /emp（只保留第一段模块根）
+func collapseFamily(family string) string {
+	if family == "" {
+		return ""
+	}
+	if strings.HasPrefix(family, "chain:") {
+		rest := strings.TrimPrefix(family, "chain:")
+		if i := strings.Index(rest, "+"); i > 0 {
+			rest = rest[:i]
 		}
-		return false
+		family = "/" + rest
 	}
-	switch {
-	case has("弱口令", "weak password", "weak-password", "默认口令", "default credential"):
-		return "weak-password"
-	case has("csrf", "跨站请求伪造"):
-		return "csrf"
-	case has("ssrf", "服务端请求伪造"):
-		return "ssrf"
-	case has("xxe", "xml external"):
-		return "xxe"
-	case has("反序列化", "deserializ"):
-		return "deserialization"
-	case has("命令执行", "命令注入", "rce", "command injection", "code execution", "代码执行"):
-		return "rce"
-	case has("文件上传", "upload"):
-		return "upload"
-	case has("sql", "注入点", "sqli"):
-		return "sqli"
-	case has("xss", "跨站脚本"):
-		return "xss"
-	case has("文件包含", "lfi", "rfi", "local file inclusion"):
-		return "lfi"
-	case has("目录遍历", "路径穿越", "traversal"):
-		return "traversal"
-	case has("越权", "idor", "unauthorized access", "未授权", "privilege escalation", "提权"):
-		return "idor"
-	case has("信息泄露", "敏感信息", "info disclosure", "information disclosure", "硬编码", "hardcoded"):
-		return "info-disclosure"
-	case has("cors", "跨域"):
-		return "cors"
+	if strings.HasPrefix(family, "name:") || strings.HasPrefix(family, "title:") {
+		return family // 名字兜底族已经足够细，再收会误合
 	}
-	return ""
+	if !strings.HasPrefix(family, "/") {
+		return family
+	}
+	segs := strings.Split(strings.Trim(family, "/"), "/")
+	if len(segs) == 0 || segs[0] == "" {
+		return ""
+	}
+	return "/" + segs[0]
 }
 
 // splitLegacyDedupeKey 从 dedupe_key 里拆出 (主机, 接口族)。
 //
-// 兼容两种格式：
+// 兼容三种格式：
+//   - 当前（含端口）：agent:<task>:<class>:<host>:<port>:<family>
+//     注意 host 本身是 host:port 形式（如 360supplier:8088），所以按冒号切
+//     时必须留足段数，不能简单 SplitN(key,":",5)——那样会把 host 切断、
+//     端口混进 family，导致同主机同族的两条 key 不同（2026-12-01 实测根因）。
 //   - R18 之后：agent:<task>:<class>:<host,host>:<family>
 //   - R18 之前：agent:<task>:<class>:<scheme://host/path?params#method>
-//
-// 旧格式里主机与接口族都在最后一段，这里用「是否含 ://」判断并解析。
 func splitLegacyDedupeKey(key string) (host, family string) {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return "", ""
 	}
-	parts := strings.SplitN(key, ":", 5)
-	if len(parts) < 4 {
+	parts := strings.Split(key, ":")
+	if len(parts) < 5 {
 		return "", ""
 	}
-	tail := parts[len(parts)-1]
-	// 新格式：最后一段是接口族，倒数第二段是主机列表。
-	if len(parts) == 5 && !strings.Contains(tail, "://") {
-		return normalizeHostList(parts[3]), normalizeFamily(tail)
+	// parts[0]=agent, parts[1]=taskID, parts[2]=class，其后是 host[:port] 与 family。
+	// 判断哪一段是 host：从 parts[3] 开始，若后续段是纯数字则视为端口并继续，
+	// 剩下的最后一段才是 family。
+	i := 3
+	if i+1 < len(parts) && isNumeric(parts[i+1]) && !strings.Contains(parts[i+1], "://") {
+		i++ // parts[i+1] 是端口，host = parts[3]
 	}
-	// 旧格式：最后一段是完整 URL（可能带 ?params#METHOD）。
-	if i := strings.Index(tail, "://"); i >= 0 {
-		rest := tail[i+3:]
-		if j := strings.IndexAny(rest, "/?#"); j >= 0 {
-			return strings.ToLower(rest[:j]), normalizeFamily(rest[j:])
+	hostPart := parts[3]
+	familyPart := strings.Join(parts[i+1:], ":")
+
+	// 旧格式：族段是完整 URL（含 ://），host 与路径都在其中。
+	if j := strings.Index(familyPart, "://"); j >= 0 {
+		_ = j
+		full := strings.Join(parts[3:], ":")
+		u := full[strings.Index(full, "://")+3:]
+		if k := strings.IndexAny(u, "/?#"); k >= 0 {
+			return strings.ToLower(u[:k]), normalizeFamily(u[k:])
 		}
-		return strings.ToLower(rest), ""
+		return strings.ToLower(u), ""
 	}
-	return normalizeHostList(tail), ""
+	return normalizeHostList(hostPart), normalizeFamily(familyPart)
+}
+
+func isNumeric(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeHostList(s string) string {
@@ -213,6 +254,12 @@ func normalizeHostList(s string) string {
 
 // normalizeFamily 把 URL 路径收敛到资源根（与 db.resourceRoot 同口径）。
 func normalizeFamily(p string) string {
+	// 特殊族不是 URL 路径，必须原样保留：chain:a+b / name:xxx / title:xxx。
+	// 若在这里给它们加 "/" 前缀，collapseFamily 就无法识别 chain:，
+	// #31(/sms) 与 #35(chain:sms+sms) 这类初报+补证将永远合并不掉。
+	if strings.HasPrefix(p, "chain:") || strings.HasPrefix(p, "name:") || strings.HasPrefix(p, "title:") {
+		return p
+	}
 	if i := strings.IndexAny(p, "?#"); i >= 0 {
 		p = p[:i]
 	}

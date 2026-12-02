@@ -514,10 +514,21 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,NULLIF($10,''),$11,$12) RETURNING id
 	return out, nil
 }
 
-// findingClassKey folds the free-form vulnclass/name an LLM writes into a
+// FindingClassKey folds the free-form vulnclass/name an LLM writes into a
 // stable family, so two workers describing the same weakness with different
 // wording still dedupe.
-func findingClassKey(vulnclass, name string) string {
+//
+// 这是全仓库**唯一**的漏洞类族词表：落库身份（db/finding_identity.go）与导出
+// 归并（report/finding_merge.go）都必须调用它。此前 report 侧另写了一份
+// deliveryClassKey，词表逐渐漂移（缺"访问控制绕过/鉴权/业务逻辑/会话固定/
+// 安全头"等），导致同一根因在两处被判成不同类、合并不掉——2026-12-01 实测
+// 72 条 finding 的 dedupe_key 0 合并即由此而来（见开发手册附录C）。
+//
+// 判定只读 vulnclass + name，**禁止读 summary**：summary 里的宽泛词（"明文"
+// "泄露"）会把"脱敏失效"误判成明文传输、把"DEBUG 泄露"误判成 SQL 注入。
+// 关键词按"具体成因优先"排序，弱口令/CSRF 必须早于 XSS（"pkxss 后台弱口令"
+// 含 xss 子串但不是 XSS）。
+func FindingClassKey(vulnclass, name string) string {
 	text := strings.ToLower(vulnclass + " " + name)
 	has := func(terms ...string) bool {
 		for _, term := range terms {
@@ -530,33 +541,72 @@ func findingClassKey(vulnclass, name string) string {
 	switch {
 	// Weak credentials and CSRF are checked before XSS: a name such as
 	// "pkxss 后台弱口令" contains the substring "xss" but is not XSS.
-	case has("weak password", "weak credential", "default credential", "弱口令"):
+	case has("weak password", "weak credential", "default credential", "弱口令", "默认口令"):
 		return "weak-password"
 	case has("csrf", "cross-site request forgery", "跨站请求伪造"):
 		return "csrf"
+	case has("session fixation", "会话固定", "不轮换"):
+		return "session"
+	// 服务/端口对外暴露必须先于 sql：POC 扫描的 exposed-service-mysql
+	// 带 "sql" 子串，会被下面的注入分支误判成 SQL 注入（实测 #650）。
+	case has("exposed-service", "服务对外暴露", "服务暴露", "对外暴露", "端口开放", "开放端口", "未授权服务"):
+		return "exposed-service"
+	// 裸 "sql" 会误伤 MySQL/MSSQL/PostgreSQL 这类产品名，只保留明确指向注入的写法。
 	case has("sql injection", "sqli", "sql 注入", "sql注入"):
 		return "sqli"
-	case has("command injection", "rce", "命令注入", "命令执行", "代码执行"):
+	// 文件上传必须先于 rce 判定：上传类发现的名字普遍写成
+	// 「任意文件上传（Unrestricted File Upload → RCE）」，先匹配 rce 会把它
+	// 归成命令注入，进而与真正的命令执行发现合并成一条——两者的修复动作
+	// （校验上传类型/隔离执行目录 vs 过滤命令参数）完全不同（实测 #644/#645）。
+	case has("upload", "arbitrary file upload", "unrestricted file upload",
+		"文件上传", "任意文件上传"):
+		return "upload"
+	case has("command injection", "remote code execution", "remote command execution",
+		"rce", "命令注入", "命令执行", "代码执行"):
 		return "rce"
 	case has("file inclusion", "lfi", "文件包含"):
 		return "lfi"
 	case has("path traversal", "directory traversal", "路径穿越", "目录穿越", "目录遍历"):
 		return "traversal"
-	case has("upload", "文件上传"):
-		return "upload"
-	case has("ssrf", "服务端请求伪造"):
+	case has("ssrf", "server-side request forgery", "server side request forgery", "服务端请求伪造"):
 		return "ssrf"
 	case has("xxe", "xml external"):
 		return "xxe"
-	case has("idor", "越权", "insecure direct object"):
+	case has("deserialization", "反序列化"):
+		return "deserialization"
+	case has("cors", "跨域"):
+		return "cors"
+	case has("clickjacking", "x-frame-options", "content-security-policy", "安全头"):
+		return "header"
+	case has("debug", "traceback", "异常回显", "错误页", "调试模式"):
+		return "error-leak"
+	case has("业务逻辑", "数值篡改", "重复提交", "幂等", "金额"):
+		return "business-logic"
+	case has("账号枚举", "用户枚举", "user enumeration", "账号枚举"):
+		return "user-enumeration"
+	case has("免旧密码", "密码重置", "找回密码", "改密", "oldpwd", "密码变更"):
+		return "auth-flow"
+	// 信息泄露先于 IDOR：phpinfo/版本/配置泄露天然「未授权也能看」，但根因是
+	// 信息暴露而非对象级越权。实测靶机 finding「首页与 /admin/ 未授权泄露完整
+	// phpinfo 敏感信息」曾被这里的「未授权」劫持成 idor，把 A01 占比虚高。
+	// 只要文本里有明确的越权/越级字样，仍按访问控制归类。
+	case has("phpinfo", "信息泄露", "information disclosure", "sensitive information", "敏感信息", "脱敏") &&
+		!has("越权", "idor", "insecure direct object", "对象级", "权限绕过", "访问控制", "提权"):
+		return "info-disclosure"
+	case has("idor", "越权", "insecure direct object", "未授权", "访问控制", "鉴权", "权限绕过", "提权"):
 		return "idor"
-	case has("xss", "跨站脚本"):
+	// POC 扫描产出的 finding 常直接沿用模板名（英文），"Cross-Site Scripting"
+	// 这类全称不带 xss 缩写，只认缩写会整类落到「未归类」（实测 #653）。
+	case has("xss", "cross-site scripting", "cross site scripting", "跨站脚本"):
 		return "xss"
-	case has("sensitive information", "information disclosure", "信息泄露", "敏感信息"):
+	case has("sensitive information", "information disclosure", "信息泄露", "敏感信息", "脱敏", "明文"):
 		return "info-disclosure"
 	}
 	return ""
 }
+
+// findingClassKey 是包内历史调用点的包装，新的调用一律用 FindingClassKey。
+func findingClassKey(vulnclass, name string) string { return FindingClassKey(vulnclass, name) }
 
 // agentFindingTargetKey identifies the verified location from captured traffic:
 // host + path + parameter names + method. Payload values are deliberately

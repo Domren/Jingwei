@@ -60,7 +60,7 @@ func AggregateFindingsAcrossTasks(fs []*db.DBFinding) []AggregatedFinding {
 		if !ok {
 			g = &AggregatedFinding{
 				GroupKey: key, Title: findingTitle(f),
-				Class: deliveryClassKey(f), Severity: f.Severity,
+				Class: db.FindingClassKey(f.VulnClass, f.Name), Severity: f.Severity,
 			}
 			groups[key] = g
 			order = append(order, key)

@@ -327,6 +327,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	s.restoreTaskRuntimes()
 	go s.reconcileConcurrency()
+	go s.startTaskStatusReconciler(s.ctx)
 	s.startTaskArchiveWorker()
 	if m.pg != nil {
 		s.seedCredentialProcessor()
@@ -1913,15 +1914,21 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 }
 
 var (
-	reURL    = regexp.MustCompile(`https?://[^\s'"]+`)
-	reIPPort = regexp.MustCompile(`\b((?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?`)
-	reDomain = regexp.MustCompile(`\b((?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})(?::(\d{1,5}))?`)
+	reURL = regexp.MustCompile(`https?://[^\s'"]+`)
+	// 必须整段匹配：早先用 \b 从任意文本里抠子串，会把 URL 路径段
+	// （/uploads/upload.php 里的 upload.php）当成域名登记成授权目标。
+	reIPPort = regexp.MustCompile(`^((?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?$`)
+	reDomain = regexp.MustCompile(`^((?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})(?::(\d{1,5}))?$`)
 )
 
 // parseTarget extracts a target (scheme, host, port) from free text, supporting
 // full URLs, IP[:port] and domain[:port]. ok=false when nothing parseable.
 func parseTarget(text string) (scheme, host string, port int, ok bool) {
 	text = strings.TrimSpace(text)
+	// 路径片段（/uploads/upload.php、./x、../y）不是目标。
+	if strings.HasPrefix(text, "/") || strings.HasPrefix(text, "./") || strings.HasPrefix(text, "../") {
+		return "", "", 0, false
+	}
 	if m := reURL.FindString(text); m != "" {
 		if u, err := url.Parse(m); err == nil && u.Hostname() != "" {
 			scheme = strings.ToLower(u.Scheme)
@@ -1948,7 +1955,11 @@ func parseTarget(text string) (scheme, host string, port int, ok bool) {
 
 // maxSeedTargets 给一次 seed 的目标数封顶：清单是操作员贴进来的，长度不可控；
 // 超出部分明确记日志「未登记」，不静默丢弃。
-const maxSeedTargets = 32
+//
+// 原值 32 对大清单是致命的：演练资产动辄上百条，前 32 条之外的既不进 scope
+// 授权对、也不会被 prescan，等于「贴了但没生效」。放宽到 1024，并在超出时
+// 仍然明确告警。
+const maxSeedTargets = 1024
 
 type seedTarget struct {
 	scheme, host, rawURL string
@@ -2031,6 +2042,9 @@ func (s *Server) seed(t *Task, text string) {
 	cands := parseTargetList(text)
 	if len(cands) == 0 {
 		log.Printf("[seed] task %s: 未能从 %q 解析出目标 host/IP，不创建站点（请手动配置 scope）", t.ID, text)
+		// 页面要能看到「为什么没动」：目标写成单位名称或纯说明文字时，
+		// 任务会建成功但一个主机都解析不出来，此前只有日志里有痕迹。
+		s.prescanLog(t, "seed", "目标解析失败：请填域名、IP 或完整 URL（一行一个），不要填单位名称或说明文字")
 		return
 	}
 	as := s.m.Assets()
@@ -2080,6 +2094,16 @@ func (s *Server) seed(t *Task, text string) {
 			_ = t.Store.Anchor(begin, rootID)
 		}
 		registered++
+	}
+	// 任务清单即范围声明：把写明的 host 登记成一条授权（note 标记归属任务），
+	// 让 guard 的客户授权层对这些目标放行。agent 运行期自己枚举出来的目标
+	// 不在其中，仍按原有授权判定拦。
+	declared := make([]string, 0, len(cands))
+	for _, c := range cands {
+		declared = append(declared, c.host)
+	}
+	if derr := as.UpsertTaskDeclaration(taskID, t.Name, declared); derr != nil {
+		log.Printf("[seed] task %s: 登记任务声明授权失败: %v", t.ID, derr)
 	}
 	log.Printf("[seed] task %s: 登记 %d/%d 个目标站点", t.ID, registered, len(cands))
 	// 不在这里 Notify:首轮是否触发统一由 engine.Run 的 HasActiveIntent 决定(种子意图任务
@@ -2687,14 +2711,22 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		announce(name, rel, saveErr)
 		_, _ = w.Write(data)
 	case "html":
-		data := report.FindingsHTML(fs, report.FindingsHTMLOptions{GeneratedAt: now, ScopeLabel: scopeLabel})
+		// 正文按合并后的条目渲染（同一根因只占一节），分类表仍用合并前的原始
+		// 列表统计，保留「共 N 条上报」的口径。
+		data := report.FindingsHTML(report.CollapseForDelivery(fs), report.FindingsHTMLOptions{
+			GeneratedAt: now, ScopeLabel: scopeLabel,
+			POCMeta: s.findingPOCMetas(fs), TaxonomySource: fs,
+		})
 		name := "findings-" + stamp + ".html"
 		setDownload("text/html; charset=utf-8", name)
 		rel, saveErr := s.saveWorkspaceExportBytes(name, data)
 		announce(name, rel, saveErr)
 		_, _ = w.Write(data)
 	case "docx":
-		data, err := report.FindingsDOCX(fs, report.FindingsDOCXOptions{GeneratedAt: now, ScopeLabel: scopeLabel})
+		data, err := report.FindingsDOCX(report.CollapseForDelivery(fs), report.FindingsDOCXOptions{
+			GeneratedAt: now, ScopeLabel: scopeLabel,
+			POCMeta: s.findingPOCMetas(fs), TaxonomySource: fs,
+		})
 		if err != nil {
 			writeErr(w, 500, "生成 DOCX 报告失败: "+err.Error())
 			return
@@ -4816,4 +4848,24 @@ func atoiDefault(s string, d int) int {
 // queryInt reads an integer query parameter with a fallback.
 func queryInt(r *http.Request, name string, def int) int {
 	return atoiDefault(r.URL.Query().Get(name), def)
+}
+
+// findingPOCMetas 一次性取出报告涉及的 nuclei 模板编号元数据，供报告「已知漏洞
+// 编号核查」表优先采用模板事实（finding → scan_task_results → poc_templates），
+// 而不是从证据文本里正则抠编号。查库失败返回 nil，报告自动降级为纯文本提取。
+func (s *Server) findingPOCMetas(fs []*db.DBFinding) map[int64][]db.FindingPOCMeta {
+	ids := make([]int64, 0, len(fs))
+	for _, f := range fs {
+		if f != nil && f.ID > 0 {
+			ids = append(ids, f.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	metas, err := s.m.pg.FindingPOCMetas(ids)
+	if err != nil {
+		return nil
+	}
+	return metas
 }

@@ -169,7 +169,8 @@ func (p *guardTargetPolicy) Check(taskID int64, urls, hosts []string) (guard.Sco
 		}
 		if len(out) > 0 {
 			return p.deny(taskID, pgdb.GuardDenialOutOfAuthorization,
-				fmt.Sprintf("目标 %s 不在任何有效的客户授权清单内（有效授权: %s）",
+				fmt.Sprintf("目标 %s 不在任何有效的客户授权清单内（有效授权: %s）；"+
+					"如需测试该目标，请先在「设置 · 客户授权」录入授权主体、目标范围与有效期",
 					strings.Join(dedupeStrings(out), ", "), authorizationSummary(auths)))
 		}
 	}

@@ -17,6 +17,10 @@ type FindingsDOCXOptions struct {
 	GeneratedAt time.Time
 	ScopeLabel  string // 例如「当前筛选结果」「全部发现」
 	Title       string
+	// POCMeta 是 finding → 命中 nuclei 模板的漏洞编号元数据，语义同 HTML 版。
+	POCMeta map[int64][]db.FindingPOCMeta
+	// TaxonomySource 语义同 HTML 版：分类表用合并前的原始列表统计。
+	TaxonomySource []*db.DBFinding
 }
 
 const (
@@ -87,6 +91,20 @@ func FindingsDOCX(fs []*db.DBFinding, opts FindingsDOCXOptions) ([]byte, error) 
 		sevRows = append(sevRows, []string{"其他/待评估", fmt.Sprintf("%d", others)})
 	}
 	b.table([]string{"严重等级", "数量"}, sevRows, []int{4680, 4680}, false)
+
+	// 三层风险分类总览 + 已知漏洞编号核查（2026-12-01 开发手册附录C）。
+	taxSrc := items
+	if len(opts.TaxonomySource) > 0 {
+		taxSrc = opts.TaxonomySource
+	}
+	mainRows, cveRows := taxonomyTableRowsWithMeta(taxSrc, opts.POCMeta)
+	b.heading("风险分类总览（OWASP → CWE → 技术成因）", 2, false)
+	b.table([]string{"风险主题 (OWASP)", "弱点类型 (CWE)", "技术成因", "严重度", "数量", "报告完整性", "发现编号"},
+		mainRows, []int{1500, 1300, 1900, 900, 500, 1200, 1460}, false)
+	b.heading("已知漏洞编号核查", 2, false)
+	b.table([]string{"编号", "CVSS", "核查结论", "依据"}, cveRows, []int{1500, 900, 1800, 4560}, false)
+	b.para("CVE 编号是漏洞实例编号，不是技术成因，仅作辅助列。「已确认」需模板命中且人工处置过；"+
+		"「仅文本提及」表示编号只出现在证据描述里，可能只是组件指纹版本号，不等同于本发现复现的漏洞。", "Small")
 
 	b.heading("任务与系统概况", 2, false)
 	taskRows := [][]string{}

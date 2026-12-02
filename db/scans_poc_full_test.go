@@ -38,7 +38,9 @@ func TestListEnabledPOCContentsSeverityFirst(t *testing.T) {
 	seed(2, "critical")
 	seed(3, "info")
 
-	all, total, err := d.ListEnabledPOCContents(10000)
+	// 传 0 表示"不限"，跟的是当前库内启用模板数——写死 10000 会在
+	// 模板库超过一万条后误报（实测 12859）。
+	all, total, err := d.ListEnabledPOCContents(0)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -46,6 +46,12 @@ func newCredTestServer(t *testing.T) (*Server, context.CancelFunc) {
 	if _, err := m.pg.Exec(`DELETE FROM cred_tasks`); err != nil {
 		t.Fatalf("clean cred tasks: %v", err)
 	}
+	// 任务 seed 会把清单目标写成一条自动授权（note=auto:task:<id>），
+	// 而本文件的用例假定「没有任何有效授权」。只清自动生成的那种，
+	// 不动操作员手工维护的授权记录。
+	if _, err := m.pg.Exec(`DELETE FROM authorizations WHERE note LIKE 'auto:task:%'`); err != nil {
+		t.Fatalf("clean auto authorizations: %v", err)
+	}
 	s := newAdmissionTestServer(m, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	s.credMgr = newCredManager(s)

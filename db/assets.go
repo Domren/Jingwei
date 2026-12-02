@@ -94,6 +94,17 @@ type AssetStore struct {
 	tx      *sql.Tx
 }
 
+// UpsertTaskDeclaration 见 DB.UpsertTaskDeclaration；seed 通过资产存储调用，
+// 避免在多处持有 *DB。
+func (s *AssetStore) UpsertTaskDeclaration(taskID int64, taskName string, hosts []string) error {
+	return s.db.UpsertTaskDeclaration(taskID, taskName, hosts)
+}
+
+// DeleteTaskDeclaration 回收任务的声明授权，见 DB.DeleteTaskDeclaration。
+func (s *AssetStore) DeleteTaskDeclaration(taskID int64) error {
+	return s.db.DeleteTaskDeclaration(taskID)
+}
+
 // Assets returns the asset store.
 func (d *DB) Assets() *AssetStore {
 	return &AssetStore{db: d, company: d.Companies()}

@@ -15,6 +15,13 @@ type FindingsHTMLOptions struct {
 	GeneratedAt time.Time
 	ScopeLabel  string // 例如「当前筛选结果」「全部发现」
 	Title       string
+	// POCMeta 是 finding → 命中 nuclei 模板的漏洞编号元数据。
+	// 由调用方一次性查库后传入；为空时回退到「只从证据文本提取编号」。
+	POCMeta map[int64][]db.FindingPOCMeta
+	// TaxonomySource 非空时，报告开头的分类表与 CVE 表用它统计（通常是合并前的
+	// 原始列表），正文仍按 fs 渲染（合并后）。这样「4 条合并成 1 节」既消除正文
+	// 重复，又保留「共 4 条上报」的统计口径。
+	TaxonomySource []*db.DBFinding
 }
 
 type htmlTaskGroup struct {
@@ -196,6 +203,27 @@ summary{cursor:pointer;color:var(--brand);font-weight:600;font-size:9.5pt}
 		fmt.Fprintf(&b, `<tr><td>其他/待评估</td><td>%d</td></tr>`, others)
 	}
 	b.WriteString(`</tbody></table>`)
+
+	// 三层风险分类总览 + 已知漏洞编号核查（2026-12-01 开发手册附录C）。
+	taxSrc := items
+	if len(opts.TaxonomySource) > 0 {
+		taxSrc = opts.TaxonomySource
+	}
+	mainRows, cveRows := taxonomyTableRowsWithMeta(taxSrc, opts.POCMeta)
+	b.WriteString(`<h3>风险分类总览（OWASP → CWE → 技术成因）</h3>`)
+	b.WriteString(`<table><thead><tr><th>风险主题 (OWASP)</th><th>弱点类型 (CWE)</th><th>技术成因</th><th>严重度</th><th>数量</th><th>报告完整性</th><th>发现编号</th></tr></thead><tbody>`)
+	for _, row := range mainRows {
+		fmt.Fprintf(&b, `<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td class="small">%s</td></tr>`,
+			h(row[0]), h(row[1]), h(row[2]), h(row[3]), h(row[4]), h(row[5]), h(row[6]))
+	}
+	b.WriteString(`</tbody></table>`)
+	b.WriteString(`<h3>已知漏洞编号核查</h3>`)
+	b.WriteString(`<table><thead><tr><th>编号</th><th>CVSS</th><th>核查结论</th><th>依据</th></tr></thead><tbody>`)
+	for _, row := range cveRows {
+		fmt.Fprintf(&b, `<tr><td>%s</td><td>%s</td><td>%s</td><td class="small">%s</td></tr>`,
+			h(row[0]), h(row[1]), h(row[2]), h(row[3]))
+	}
+	b.WriteString(`</tbody></table><p class="muted small">CVE 编号是漏洞实例编号，不是技术成因，仅作辅助列。「已确认」需模板命中且人工处置过；「仅文本提及」表示编号只出现在证据描述里，可能只是组件指纹版本号，不等同于本发现复现的漏洞。</p>`)
 
 	b.WriteString(`<h3>任务与系统概况</h3><table><thead><tr><th>任务</th><th>总数</th><th>严重</th><th>高危</th><th>中危</th><th>低危</th><th>最近发现</th></tr></thead><tbody>`)
 	for _, task := range tasks {

@@ -486,7 +486,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if !validateCaptcha(s, r, req.CaptchaID, req.CaptchaX) {
+	if captchaRequired() && !validateCaptcha(s, r, req.CaptchaID, req.CaptchaX) {
 		writeErr(w, 400, "滑块验证失败或已过期，请刷新后重试")
 		return
 	}
@@ -645,6 +645,19 @@ ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, authTok
 	writeJSON(w, 200, map[string]any{"ok": true, "token": tok, "expires_in": int(jwtTTL.Seconds())})
 }
 
+// captchaRequired 报告登录/初始化密码是否要求滑块验证。
+//
+// 默认关闭：部署方通常已在网络层（内网、VPN、反向代理）做了前置鉴权，
+// 滑块只是增加运维与自动化接入的摩擦。密码校验、5 次失败锁定 15 分钟
+// 始终生效，滑块是叠加项而非唯一防线。需要时置 JINGWEI_AUTH_CAPTCHA=on。
+func captchaRequired() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("JINGWEI_AUTH_CAPTCHA"))) {
+	case "on", "1", "true", "yes":
+		return true
+	}
+	return false
+}
+
 // POST /api/auth/login — validates captcha + username/password, sets an HttpOnly
 // session cookie and (for CLI/automation) returns the bearer token.
 func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
@@ -669,14 +682,16 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeAuthDecodeError(w, err)
 		return
 	}
-	if req.CaptchaID == "" {
-		writeErr(w, 400, "请先完成滑块验证")
-		return
-	}
-	if !validateCaptcha(s, r, req.CaptchaID, req.CaptchaX) {
-		log.Printf("[auth] 登录验证码失败 ip=%s", ip)
-		writeErr(w, 400, "滑块验证失败或已过期，请刷新后重试")
-		return
+	if captchaRequired() {
+		if req.CaptchaID == "" {
+			writeErr(w, 400, "请先完成滑块验证")
+			return
+		}
+		if !validateCaptcha(s, r, req.CaptchaID, req.CaptchaX) {
+			log.Printf("[auth] 登录验证码失败 ip=%s", ip)
+			writeErr(w, 400, "滑块验证失败或已过期，请刷新后重试")
+			return
+		}
 	}
 	hash, ok, err := pg.GetSetting(authPassKey)
 	if err != nil {

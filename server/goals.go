@@ -49,6 +49,11 @@ func (s *Server) startTaskEngine(t *Task) {
 		Summary: "第 0 轮目标拆解"})
 	// #96 LLM 前置：规划前先跑一次资产发现 + POC 初筛，结果落资产库和事实节点，
 	// 让 planner 从结构化侦察结果出发，而不是仅凭目标文本猜测（先探测后渗透）。
+	//
+	// 预扫是同步的，目标一多就要跑几分钟到十几分钟。之前这段时间任务状态停在
+	// created、活动流里也没有预扫记录，页面看起来就是「建完没反应」（实测 #709：
+	// 303 个目标预扫 10 分钟，用户以为任务没启动）。这里显式标成运行中并播报。
+	_ = s.m.SetTaskStatus(t.ID, "running")
 	s.prescanTask(ctx, t)
 	goals := s.createGoals(ctx, t, func(r db.Activity) {
 		s.engine.emitActivity(t, r)
@@ -67,6 +72,65 @@ func (s *Server) startTaskEngine(t *Task) {
 		return
 	}
 	s.engine.Run(s.ctx, t)
+}
+
+// reconcileTaskStatuses 把任务生命周期状态对齐到真实进度。
+//
+// 意图状态没有统一的变更回调点（done/running/blocked 分散在引擎与工具层），
+// 定时扫一遍比逐处埋钩子更不容易漏。实测 #710 的 31 个意图全部 done，
+// 任务状态还停在 created；#711/#712 正在跑，状态同样显示 created。
+//
+// 只处理「非暂停、非终态、未删除」的任务：paused/timeout/failed 是人工或
+// 预算的显式结论，不能被意图计数覆盖。
+func (s *Server) reconcileTaskStatuses() {
+	if s == nil || s.m == nil || s.m.pg == nil || s.engine == nil {
+		return
+	}
+	for _, t := range s.m.List() {
+		lc := t.lifecycleSnapshot()
+		if lc.Paused || db.IsTerminal(lc.Status) || s.engine.IsDeleting(t.ID) {
+			continue
+		}
+		id, err := strconv.ParseInt(t.ID, 10, 64)
+		if err != nil || id <= 0 {
+			continue
+		}
+		counts, cerr := s.m.pg.IntentStateCounts(id)
+		if cerr != nil || len(counts) == 0 {
+			// 没有意图：还在预扫/规划阶段，状态已由 launchTask 置为 running。
+			continue
+		}
+		if counts["running"]+counts["open"] > 0 {
+			if lc.Status != "running" {
+				_ = s.m.SetTaskStatus(t.ID, "running")
+			}
+			continue
+		}
+		// 意图全部终态。留一道闸：引擎还有在途模型调用时先不判完成，
+		// 免得抢在覆盖率判定与报告落库之前把状态钉死。
+		if s.engine.ActiveLLMCalls(t.ID) > 0 {
+			continue
+		}
+		if lc.Status != "done" {
+			_ = s.m.SetTaskStatus(t.ID, "done")
+		}
+	}
+}
+
+// startTaskStatusReconciler 周期对账；启动时先跑一次，把历史遗留的
+// created 状态纠正过来。
+func (s *Server) startTaskStatusReconciler(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	s.reconcileTaskStatuses()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.reconcileTaskStatuses()
+		}
+	}
 }
 
 func (s *Server) occupiesConcurrencySlot(t *Task) bool {

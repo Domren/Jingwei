@@ -1,19 +1,18 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useRouter } from "next/navigation";
 
 import { AlertTriangle, ShieldCheck } from "lucide-react";
 
 import { JingweiFooter } from "@/components/jingwei-footer";
-import { SliderCaptcha } from "@/components/slider-captcha";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogClose, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { api, type SliderCaptchaChallenge } from "@/lib/api";
+import { api } from "@/lib/api";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -24,25 +23,7 @@ export default function LoginPage() {
   const [agreed, setAgreed] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
   const [readToEnd, setReadToEnd] = useState(false);
-  const [captcha, setCaptcha] = useState<SliderCaptchaChallenge | null>(null);
-  const [captchaX, setCaptchaX] = useState(0);
-  const [captchaMoved, setCaptchaMoved] = useState(false);
-  const [captchaLoading, setCaptchaLoading] = useState(false);
   const termsBodyRef = useRef<HTMLDivElement>(null);
-
-  const loadCaptcha = useCallback(async () => {
-    setCaptchaLoading(true);
-    setCaptchaMoved(false);
-    setCaptchaX(0);
-    try {
-      setCaptcha(await api.authCaptcha());
-    } catch (err) {
-      setCaptcha(null);
-      setError(err instanceof Error ? err.message : "验证码加载失败");
-    } finally {
-      setCaptchaLoading(false);
-    }
-  }, []);
 
   // 滚动到条款底部（含无需滚动即可完整展示的情况）方可点击「同意」。
   function handleTermsScroll() {
@@ -78,7 +59,6 @@ export default function LoginPage() {
           router.replace("/setup");
           return;
         }
-        await loadCaptcha();
       } catch {
         if (!cancelled) setError("无法连接到后端服务");
       } finally {
@@ -88,7 +68,7 @@ export default function LoginPage() {
     return () => {
       cancelled = true;
     };
-  }, [router, loadCaptcha]);
+  }, [router]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -96,23 +76,13 @@ export default function LoginPage() {
       setError("请先阅读并同意《使用须知》");
       return;
     }
-    if (!captcha) {
-      setError("验证码尚未加载，请刷新后重试");
-      return;
-    }
-    if (!captchaMoved) {
-      setError("请先拖动滑块完成验证");
-      return;
-    }
     setLoading(true);
     setError("");
     try {
-      await api.login(password, { id: captcha.id, x: captchaX });
+      await api.login(password);
       window.location.replace("/function/tasks");
     } catch (err) {
       setError(err instanceof Error ? err.message : "登录失败");
-      // 验证码是一次性的：无论密码是否错误，这次提交都已经消费了它。
-      await loadCaptcha();
     } finally {
       setLoading(false);
     }
@@ -164,21 +134,6 @@ export default function LoginPage() {
                   autoComplete="current-password"
                 />
               </div>
-              <div className="space-y-1.5">
-                <Label>安全验证</Label>
-                <SliderCaptcha
-                  challenge={captcha}
-                  value={captchaX}
-                  onValueChange={setCaptchaX}
-                  onInteract={() => setCaptchaMoved(true)}
-                  onRefresh={() => {
-                    setError("");
-                    void loadCaptcha();
-                  }}
-                  disabled={loading}
-                  refreshing={captchaLoading}
-                />
-              </div>
               <div className="flex items-start gap-2">
                 <Checkbox
                   id="agree-terms"
@@ -201,7 +156,7 @@ export default function LoginPage() {
               <Button
                 type="submit"
                 className="w-full"
-                disabled={loading || !password || !agreed || !captcha || !captchaMoved}
+                disabled={loading || !password || !agreed}
               >
                 {loading ? "登录中..." : "登录"}
               </Button>

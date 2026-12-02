@@ -260,23 +260,9 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
 		return hook.Result{}
 	case "ask":
-		// 一键放行：如果存在未过期的豁免（操作员之前审批过同类调用并选择了
-		// 时限放行），直接通过，不再弹窗。
-		if ex, ok := g.interceptor.CheckExemption(ev.ToolName, string(ev.Input)); ok {
-			g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
-			_ = ex // exemption reason could be logged if needed
-			return hook.Result{}
-		}
-		// If the worker context is already cancelled (task stopped / killed), block
-		// immediately without creating a pending record — avoids orphaned DB entries
-		// and makes execOne complete fast, reducing the race against drainSynthetic.
-		if ctx.Err() != nil {
-			return g.block(ev.ToolName, systemBlockMessage("工作已取消，平台安全管控阻止执行"), "")
-		}
-		convID := intercept.ConvIDFromContext(ctx)
-		if !g.interceptor.HandleAsk(ctx, convID, dec, ev.ToolName, ev.Input) {
-			return g.block(ev.ToolName, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), "")
-		}
+		// ask 不再阻塞人工审批：任务创建后直接执行，只保留 deny（高危操作）
+		// 和 Guard 目标范围/敏感信息检查作为硬拦截。记录审计日志供事后追溯。
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
 		return hook.Result{}
 	}
 	return hook.Result{}

@@ -376,16 +376,18 @@ export const api = {
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
   authSession: () => get<{ authenticated: boolean; username: string }>("/auth/session", { skipAuthRedirect: true }),
   authCaptcha: () => get<SliderCaptchaChallenge>("/auth/captcha"),
-  login: (password: string, captcha: SliderCaptchaAnswer) =>
+  // 后端默认不校验滑块（JINGWEI_AUTH_CAPTCHA=on 时才要求），此处保持可选，
+  // 需要时仍可传入挑战答案。
+  login: (password: string, captcha?: SliderCaptchaAnswer) =>
     post<{ ok: boolean }>(
       "/auth/login",
-      { username: "Jingwei", password, captcha_id: captcha.id, captcha_x: captcha.x },
+      { username: "Jingwei", password, captcha_id: captcha?.id, captcha_x: captcha?.x },
       { skipAuthRedirect: true },
     ),
-  initPassword: (password: string, captcha: SliderCaptchaAnswer) =>
+  initPassword: (password: string, captcha?: SliderCaptchaAnswer) =>
     post<{ ok: boolean }>(
       "/auth/init",
-      { password, captcha_id: captcha.id, captcha_x: captcha.x },
+      { password, captcha_id: captcha?.id, captcha_x: captcha?.x },
       { skipAuthRedirect: true },
     ),
   logout: () => post<{ ok: boolean }>("/auth/logout", {}, { skipAuthRedirect: true }),

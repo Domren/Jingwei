@@ -152,6 +152,7 @@ func (s *Server) prescanTask(ctx context.Context, t *Task) {
 		return
 	}
 	gw := s.llmHost()
+	s.prescanLog(t, "prescan", fmt.Sprintf("预扫开始：%d 个目标（端口探测 → HTTP 探测 → 应用层发现）", len(cands)))
 	rules, ruleErr := s.m.PG().ListAssetInterceptRules()
 	kept := make([]seedTarget, 0, len(cands))
 	for _, c := range cands {
@@ -206,6 +207,8 @@ func (s *Server) prescanTask(ctx context.Context, t *Task) {
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	as := s.m.Assets()
 	summary := prescanPersist(t, as, taskID, kept, merged, apps)
+	s.prescanLog(t, "prescan", fmt.Sprintf("预扫完成：%v 个 Web 服务、%v 个应用系统、%v 个开放端口",
+		summary["services"], summary["app_systems"], summary["open_ports"]))
 	summary["targets"] = len(kept)
 
 	templates := prescanTemplates(s.m.PG(), merged.Services, apps)
@@ -256,6 +259,16 @@ func prescanPersist(t *Task, as *db.AssetStore, taskID int64, seeds []seedTarget
 		id, err := as.UpsertIP(db.UpsertIPReq{IP: ip, OpenPorts: ports, TaskID: taskID})
 		if err == nil && id > 0 {
 			_ = as.SetTaskAssetSource(taskID, id, "task", "预扫端口探测", nil)
+			// 预扫发现的 IP 自动纳入任务测试范围——不AddAutoScope 的话 Guard 会拦掉
+			// 对这些 IP 的后续探测（"不在授权范围内"）。
+			_ = as.AddAutoScope(taskID, "ip", "", "", ip)
+			// ip_port 严格粒度：还要把 (host, port) 登记为 target 授权对，否则
+			// checkIPPortGranularity 会按端口拦截。
+			if t != nil && t.ScopeGranularity == db.ScopeGranularityIPPort {
+				for _, pf := range ports {
+					_ = as.AddTaskTargetScope(taskID, ip, pf.Port)
+				}
+			}
 		}
 	}
 	for _, svc := range res.Services {
@@ -294,6 +307,14 @@ func prescanPersist(t *Task, as *db.AssetStore, taskID int64, seeds []seedTarget
 		_ = as.AddAutoScope(taskID, "service", "", seed.rawURL, seed.host)
 	}
 	return summary
+}
+
+// prescanLog 把预扫阶段写到任务活动流，让页面能看见进度（预扫可能跑十几分钟）。
+func (s *Server) prescanLog(t *Task, worker, summary string) {
+	if s == nil || s.engine == nil || t == nil || summary == "" {
+		return
+	}
+	s.engine.emitActivity(t, db.Activity{Worker: worker, Kind: "text", Summary: summary})
 }
 
 // prescanTemplates selects POC templates by fingerprint match (the same

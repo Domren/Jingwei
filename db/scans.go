@@ -587,8 +587,12 @@ func (d *DB) ListEnabledPOCMetadata() ([]POCTemplate, error) {
 // the cap — exactly the ones a lab backfill adds — so a full scan could lose a
 // whole target's coverage without any trace in the log.
 func (d *DB) ListEnabledPOCContents(limit int) ([]POCTemplate, int, error) {
-	if limit <= 0 || limit > 10000 {
-		limit = 10000
+	// 上限保的是单次装载的内存（模板正文按 KB 计）：50000 条大约 250MB。
+	// 原值 10000 在库内启用模板涨到 12859 后开始静默截断——排在后面的
+	// 低危模板永远进不了扫描，且 total 与返回行数对不上。
+	const pocContentMaxLimit = 50000
+	if limit <= 0 || limit > pocContentMaxLimit {
+		limit = pocContentMaxLimit
 	}
 	rows, err := d.Query(`SELECT `+pocCols+`, content, count(*) OVER () AS total_enabled
 FROM poc_templates WHERE enabled

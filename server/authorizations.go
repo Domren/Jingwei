@@ -18,6 +18,47 @@ import (
 //
 // 排除项优先于包含项：命中任一条排除即视为该授权不覆盖这个目标。
 
+// looksLikeAssetTarget 判断一个授权条目是否是可解析的资产标识。
+//
+// 授权清单回答的是「哪些主机在范围内」，所以条目只能是 IP、CIDR、域名或
+// 通配域名。机构名称（尤其是中文全称）不在这个集合里——它既不能做字符串
+// 匹配，也无法反推出资产，录进去等于没有授权。
+func looksLikeAssetTarget(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	if strings.HasPrefix(s, "*.") {
+		s = s[2:]
+	}
+	if _, _, err := net.ParseCIDR(s); err == nil {
+		return true
+	}
+	if ip := net.ParseIP(s); ip != nil {
+		return true
+	}
+	// 域名/主机名：只允许 ASCII，且不含空白与路径符号。
+	for _, r := range s {
+		if r > 127 {
+			return false // 中文等非 ASCII 一律拒绝
+		}
+	}
+	if strings.ContainsAny(s, " \t/\\?:@") {
+		return false
+	}
+	return true
+}
+
+// firstInvalidAssetTarget 返回第一个不符合格式的条目；全部合法时 ok 为 true。
+func firstInvalidAssetTarget(items []string) (bad string, ok bool) {
+	for _, t := range items {
+		if !looksLikeAssetTarget(t) {
+			return t, false
+		}
+	}
+	return "", true
+}
+
 func authorizationRuleMatches(pattern, host string) bool {
 	pattern = strings.ToLower(strings.TrimSpace(pattern))
 	host = strings.ToLower(strings.TrimSpace(host))
@@ -30,6 +71,12 @@ func authorizationRuleMatches(pattern, host string) bool {
 			return ipnet.Contains(ip)
 		}
 		return false
+	}
+	// 通配子域：*.example.com 覆盖 a.example.com、a.b.example.com，
+	// 但**不**覆盖 example.com 本身——根域通常要单独授权，
+	// 客户合同里写的也多是「其子域名」。
+	if strings.HasPrefix(pattern, "*.") {
+		return strings.HasSuffix(host, pattern[1:])
 	}
 	if ip := net.ParseIP(pattern); ip != nil {
 		return host == pattern
@@ -115,6 +162,16 @@ func (s *Server) createAuthorization(w http.ResponseWriter, r *http.Request) {
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
+	}
+	// targets 是资产标识，不是机构名称：中文单位名永远匹配不上请求里的 host，
+	// 录进去只会让人以为「已授权」，实际一条都放行不了。这里直接拒掉并说明格式。
+	if bad, ok := firstInvalidAssetTarget(req.Targets); !ok {
+		writeErr(w, 400, fmt.Sprintf("授权目标 %q 不是资产标识；请填域名（example.com、*.example.com）、IP 或 CIDR 网段，不要填单位名称", bad))
+		return
+	}
+	if bad, ok := firstInvalidAssetTarget(req.Exclusions); !ok {
+		writeErr(w, 400, fmt.Sprintf("排除项 %q 不是资产标识；请填域名、IP 或 CIDR 网段", bad))
+		return
 	}
 	in := db.AuthorizationInput{Name: req.Name, Targets: req.Targets, Exclusions: req.Exclusions,
 		Enabled: enabled, Note: req.Note}

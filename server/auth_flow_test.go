@@ -76,6 +76,9 @@ func findAuthCookie(cookies []*http.Cookie) *http.Cookie {
 }
 
 func TestAuthLoginRequiresOneShotCaptcha(t *testing.T) {
+	// 滑块默认关闭（JINGWEI_AUTH_CAPTCHA=on 才要求），这里显式打开以保住
+	// 一次性验证码逻辑的覆盖。
+	t.Setenv("JINGWEI_AUTH_CAPTCHA", "on")
 	s := newAuthFlowServer(t, "correct horse battery")
 
 	// 没有验证码：即使密码正确也不能登录。
@@ -217,7 +220,20 @@ func TestAuthChangePasswordRevokesAllSessions(t *testing.T) {
 	}
 }
 
+// 默认部署（未设 JINGWEI_AUTH_CAPTCHA）不要求滑块：只凭密码即可登录，
+// 失败锁定仍由 authLoginLimiter 兜底。
+func TestAuthLoginWithoutCaptchaByDefault(t *testing.T) {
+	t.Setenv("JINGWEI_AUTH_CAPTCHA", "")
+	s := newAuthFlowServer(t, "correct horse battery")
+	w := httptest.NewRecorder()
+	s.authLogin(w, authJSONRequest("POST", "/api/auth/login", loginPayload("correct horse battery", "", 0)))
+	if w.Code != 200 || findAuthCookie(w.Result().Cookies()) == nil {
+		t.Fatalf("无滑块应能登录，得到 %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestAuthInitRequiresCaptcha(t *testing.T) {
+	t.Setenv("JINGWEI_AUTH_CAPTCHA", "on")
 	s := newAuthFlowServer(t, "")
 
 	// 无验证码的初始化请求不能设置密码。

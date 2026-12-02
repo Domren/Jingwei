@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/Domren/jingwei/db"
-	"github.com/Domren/jingwei/guard"
-	"github.com/Domren/jingwei/intercept"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
+	"github.com/Domren/jingwei/db"
+	"github.com/Domren/jingwei/guard"
+	"github.com/Domren/jingwei/intercept"
 )
 
 // preserveNewSettings deletes settings keys the database did not hold when the
@@ -87,9 +87,10 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 		{"model_fallback", "invalid", "allowed", "succeeded", false, false, false},
 		{"model_allow", "allow", "allowed", "succeeded", false, false, false},
 		{"model_deny", "deny", "denied", "not_executed", false, false, false},
-		{"human_allow_tool_error", "ask", "allowed", "failed", true, true, true},
-		{"human_deny", "ask", "denied", "not_executed", true, false, false},
-		{"timeout_allow", "ask", "timeout", "succeeded", false, false, false},
+		// ask 不再进入人工审批队列：判定为 ask 的工具直接放行并只留审计。
+		// 原 human_allow_tool_error / human_deny / timeout_allow 三条测的是
+		// 已经删除的阻塞式审批链路，行为不复存在。
+		{"ask_auto_allow", "ask", "allowed", "succeeded", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ic.SetReviewer(func(context.Context, int64, string, intercept.ReviewInput) (intercept.Decision, error) {
@@ -157,7 +158,8 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 				initialAction = "allow"
 			}
 			wantUserMessage := "record this review"
-			if initialAction == "allow" {
+			// ask 现在也直接放行，审计行与 allow 一样不保留 replay 上下文。
+			if initialAction == "allow" || tc.action == "ask" {
 				// Routine automatic allows keep decision/execution metadata but
 				// intentionally omit the bulky replay context from the audit row.
 				wantUserMessage = ""

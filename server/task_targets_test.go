@@ -34,10 +34,24 @@ func TestParseTargetListCoversEveryTarget(t *testing.T) {
 	}
 }
 
+// 任务描述里常混着路径（"对 http://x 的 /uploads/upload.php 做测试"），
+// 路径段不是目标，不能进授权范围（实测任务 #707 的自动授权里混进 upload.php）。
+func TestParseTargetListIgnoresPathSegments(t *testing.T) {
+	got := parseTargetList("对 http://172.24.31.92 的 /uploads/upload.php 做上传测试，另测 ./x 和 ../y")
+	if len(got) != 1 {
+		t.Fatalf("应只解析出 1 个目标，实际 %d: %+v", len(got), got)
+	}
+	if got[0].host != "172.24.31.92" {
+		t.Errorf("目标 host = %q，期望 172.24.31.92", got[0].host)
+	}
+}
+
 func TestParseTargetListCapsAndDedupes(t *testing.T) {
 	var b strings.Builder
+	// 目标必须两两不同：上限是去重后的条数，重复项会被归并，
+	// 凑不出 maxSeedTargets 行就测不到截断。
 	for i := 1; i <= maxSeedTargets+8; i++ {
-		fmt.Fprintf(&b, "http://10.%d.%d.7:8080\r\n", i%250, i%200)
+		fmt.Fprintf(&b, "http://10.%d.%d.7:8080\r\n", (i>>8)&255, i&255)
 	}
 	got := parseTargetList(b.String())
 	if len(got) != maxSeedTargets {

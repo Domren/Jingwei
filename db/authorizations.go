@@ -77,6 +77,48 @@ func normalizeAuthzPatterns(in []string) []string {
 	return out
 }
 
+// taskDeclarationNotePrefix 标记「由任务目标清单自动登记」的授权行。
+// 这类行的授权来源是操作员建任务时写下的目标，随任务回收，不进人工维护的清单。
+const taskDeclarationNotePrefix = "auto:task:"
+
+// UpsertTaskDeclaration 把任务清单里显式写下的 host 登记成一条授权，
+// 让 guard 的客户授权层对这些目标放行。
+//
+// 边界：只收「任务描述里写明的目标」。agent 运行期自己枚举出来的子域、
+// 关联 IP 不会进来——那些仍走原有授权判定，不会被这次声明覆盖。
+func (d *DB) UpsertTaskDeclaration(taskID int64, taskName string, hosts []string) error {
+	if taskID <= 0 || len(hosts) == 0 {
+		return nil
+	}
+	targets := normalizeAuthzPatterns(hosts)
+	if len(targets) == 0 {
+		return nil
+	}
+	note := fmt.Sprintf("%s%d", taskDeclarationNotePrefix, taskID)
+	name := fmt.Sprintf("[任务 #%d] %s", taskID, strings.TrimSpace(taskName))
+	if r := []rune(name); len(r) > 120 {
+		name = string(r[:120])
+	}
+	// 幂等：同一任务重复 seed 时整条替换，不累积。
+	if _, err := d.Exec(`DELETE FROM authorizations WHERE note=$1`, note); err != nil {
+		return err
+	}
+	_, err := d.Exec(`INSERT INTO authorizations(name, targets, exclusions, enabled, note)
+VALUES ($1, $2, $3, true, $4)`,
+		name, jsonStringArray(targets), jsonStringArray([]string{}), note)
+	return err
+}
+
+// DeleteTaskDeclaration 回收某个任务的声明授权；任务删除时调用。
+func (d *DB) DeleteTaskDeclaration(taskID int64) error {
+	if taskID <= 0 {
+		return nil
+	}
+	_, err := d.Exec(`DELETE FROM authorizations WHERE note=$1`,
+		fmt.Sprintf("%s%d", taskDeclarationNotePrefix, taskID))
+	return err
+}
+
 func (d *DB) CreateAuthorization(in AuthorizationInput) (*Authorization, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" {

@@ -228,11 +228,19 @@ func statusOf(err error) int {
 // task-level timeout, and burning a backup key on it would both waste credit and
 // pollute the run's termination diagnosis. Never on 400 either: a malformed or
 // over-long request fails identically everywhere.
+//
+// 2026-12-01：内容审计命中（content_policy_violation / "内容审计命中风险规则"）
+// 与 400 同性质——**请求内容**被拒，不是某条链路的故障。云端实测 139+68 次
+// 审计命中后仍逐条换链路重试，每条中转站都按同样规则拒绝，最终链耗尽。
+// 这类错误直接返回，不烧其它 key；由调用方决定降低请求敏感度或换 provider 类型。
 func shouldFailover(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
 	}
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if isContentPolicyFailure(err) {
 		return false
 	}
 	switch code := statusOf(err); {
@@ -252,11 +260,31 @@ func shouldFailover(ctx context.Context, err error) bool {
 // keep failing until a human fixes it) rather than transient. Hard failures open
 // the breaker on the first occurrence.
 func isHardFailure(err error) bool {
+	if isContentPolicyFailure(err) {
+		return true // 审计命中不会因为等待而消失
+	}
 	switch statusOf(err) {
 	case 401, 402, 403, 404:
 		return true
 	}
 	return false
+}
+
+// isContentPolicyFailure 识别中转站的内容审计拒绝。
+//
+// 云端实际出现过的两种写法：
+//   - openai-responses: status 403: {"error":{"message":"内容审计命中风险规则","type":"content_policy_violation"}}
+//   - 英文 type=content_policy_violation（Anthropic / OpenAI 兼容响应）
+//
+// 用小写子串匹配而非精确结构，兼容不同中转站的包装层。
+func isContentPolicyFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "content_policy_violation") ||
+		strings.Contains(s, "内容审计命中") ||
+		strings.Contains(s, "content policy violation")
 }
 
 // trimErr shortens an error for logs/UI — provider bodies can be long.

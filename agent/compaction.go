@@ -26,9 +26,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Domren/jingwei/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/Domren/jingwei/db"
 )
 
 // Compactor performs background cold-node compaction for many explorations.
@@ -518,15 +518,25 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 		MaxTokens: 1500,
 		Thinking:  "disabled",
 	}
-	msg, _, _, err := c.prov.Complete(ctx, req)
-	if err != nil {
-		return "", err
+	// 空正文是偶发的上游行为（实测 [compaction] ... empty body from model）。
+	// 不重试的话这块冷节点就永久停在未压缩状态，越积越多最终撑爆上下文。
+	// 这里只重试一次：真持续失败说明模型/提示词有问题，多试无益。
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		msg, _, _, err := c.prov.Complete(ctx, req)
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			continue
+		}
+		if body := strings.TrimSpace(msg.Text()); body != "" {
+			return body, nil
+		}
+		lastErr = fmt.Errorf("empty body from model")
 	}
-	body := strings.TrimSpace(msg.Text())
-	if body == "" {
-		return "", fmt.Errorf("empty body from model")
-	}
-	return body, nil
+	return "", lastErr
 }
 
 // compressionSystemPrompt is the §4 body prompt.

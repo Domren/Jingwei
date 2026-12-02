@@ -23,10 +23,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/Domren/jingwei/agent"
-	"github.com/Domren/jingwei/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
+	"github.com/Domren/jingwei/agent"
+	"github.com/Domren/jingwei/db"
 )
 
 // validSkillName checks the agentskills.io name constraints, widened so a skill can
@@ -205,6 +205,15 @@ func (s *Server) deleteTask(ctx context.Context, id string, opts DeleteTaskOptio
 	// Manager has removed the task from the registry, so no new API operation can
 	// resolve it. Now stop and join every task-owned Engine goroutine and clear its
 	// lifecycle maps before releasing the delete barrier.
+	// 声明授权随任务回收：删掉任务却留下那条自动授权，等于给同名目标
+	// 永久放行，与「范围来自任务声明」的口径不符。
+	if as := s.m.Assets(); as != nil {
+		if tid, perr := strconv.ParseInt(id, 10, 64); perr == nil && tid > 0 {
+			if derr := as.DeleteTaskDeclaration(tid); derr != nil {
+				log.Printf("[task] 回收任务 %s 的声明授权失败: %v", id, derr)
+			}
+		}
+	}
 	s.engine.StopTask(id)
 	s.taskAgentMu.Lock()
 	delete(s.taskAgents, id)

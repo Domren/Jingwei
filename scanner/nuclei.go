@@ -189,6 +189,11 @@ func RunNuclei(ctx context.Context, templates []NucleiTemplate, targets []string
 	// requests keep the configured speed.
 	groups := buildNucleiGroups(templates, targets, conc, rate)
 	for _, g := range groups {
+		// 空组不要交给 nuclei：它会以 "no templates provided for scan"
+		// 退出（exit status 2），把整轮核验判成失败，即使别的组有命中。
+		if len(g.templates) == 0 {
+			continue
+		}
 		if strings.Contains(g.dir, "chains") {
 			run.Chains += len(g.templates)
 		} else {
@@ -232,10 +237,14 @@ func RunNuclei(ctx context.Context, templates []NucleiTemplate, targets []string
 			"-retries", "1",
 			"-store-resp", "-store-resp-dir", rrDir,
 		}
-		// 不注入 -ua 时 nuclei 会用自己的默认串，等于在报文头里署名"这是 nuclei"。
+		// 不注入 UA 时 nuclei 会用自己的默认串，等于在报文头里署名"这是 nuclei"。
 		// 统一走 BrowserUA()；none 口径则不注入（nuclei 自带默认值，此处只覆盖有值的情形）。
+		//
+		// 注意必须用 -H 而不是 -ua：nuclei v3.11 已移除 -ua 简写，传它会以
+		// "flag provided but not defined: -ua" 直接 exit 2，整批模板一个都不执行。
+		// 这正是「指纹命中 41 个 POC，0 个可复现」的根因。
 		if ua := BrowserUA(); ua != "" {
-			args = append(args, "-ua", ua)
+			args = append(args, "-H", "User-Agent: "+ua)
 		}
 		if proxy != "" {
 			args = append(args, "-proxy", proxy)
@@ -268,6 +277,18 @@ const (
 	StatefulChainConcurrency = 4
 	statefulChainRateLimit   = 8
 )
+
+// templateUsesCodeProtocol reports whether a nuclei template declares a
+// top-level `code:` block. Those templates run local interpreter code and are
+// skipped by the loader unless -code is passed.
+func templateUsesCodeProtocol(content string) bool {
+	for _, line := range strings.Split(content, "\n") {
+		if strings.HasPrefix(line, "code:") {
+			return true
+		}
+	}
+	return false
+}
 
 type nucleiGroup struct {
 	templates   []NucleiTemplate
@@ -421,7 +442,14 @@ func analyzeTemplate(content string) templateClass {
 	var top map[string]yaml.Node
 	if err := yaml.Unmarshal([]byte(content), &top); err == nil {
 		_, hasHeadless := top["headless"]
-		tc := templateClass{rawOK: rawCapable(top), dast: httpSectionFuzzing(top["http"]), headless: hasHeadless}
+		// 结构化判定之外再用正则兜一次：`fuzzing:` 写在 http 列表项里时，
+		// 个别写法（pre-condition/payloads 混排）会让 Decode 失败，
+		// 结果整批被当成 legacy 模板塞进不带 -dast 的调用，nuclei 一个都不加载。
+		tc := templateClass{
+			rawOK:    rawCapable(top),
+			dast:     httpSectionFuzzing(top["http"]) || fuzzingKeyRe.MatchString(content),
+			headless: hasHeadless,
+		}
 		tc.stateful = httpSectionStateful(top["http"]) || inputsStateful(top["network"]) ||
 			inputsStateful(top["tcp"])
 		return tc
@@ -441,15 +469,30 @@ func analyzeTemplate(content string) templateClass {
 // lacks a browser, so they are reported instead of being handed to a run that
 // would end with "no templates provided for scan".
 func RunnableTemplates(templates []NucleiTemplate) (runnable []NucleiTemplate, headless int) {
+	runnable, headless, _ = RunnableTemplatesWithCode(templates)
+	return runnable, headless
+}
+
+// RunnableTemplatesWithCode 在 RunnableTemplates 的基础上再剔除 code 协议模板。
+//
+// nuclei v3.11 里 code 模板要求签名，未签名的一律不加载；即使传了 -code，
+// 加载器仍返回 "no templates provided for scan" 并以 exit status 2 退出。
+// 一批模板里只要混入这类，整轮核验就会被判失败（实测 41 个 POC 全部无法复现）。
+// 因此这里把它们摘出来单独计数，让其余模板照常跑。
+func RunnableTemplatesWithCode(templates []NucleiTemplate) (runnable []NucleiTemplate, headless, code int) {
 	runnable = make([]NucleiTemplate, 0, len(templates))
 	for _, tpl := range templates {
 		if analyzeTemplate(tpl.Content).headless {
 			headless++
 			continue
 		}
+		if templateUsesCodeProtocol(tpl.Content) {
+			code++
+			continue
+		}
 		runnable = append(runnable, tpl)
 	}
-	return runnable, headless
+	return runnable, headless, code
 }
 
 // SplitDASTTemplates separates templates that need nuclei's fuzzing loader from
