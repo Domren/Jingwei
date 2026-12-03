@@ -1072,53 +1072,6 @@ CREATE TABLE IF NOT EXISTS scheduler_state (
 );
 
 -- =====================================================================
--- J1. Calendar based task schedules
--- =====================================================================
-CREATE TABLE IF NOT EXISTS task_schedules (
-    id                 BIGSERIAL PRIMARY KEY,
-    name               TEXT NOT NULL,
-    enabled            BOOLEAN NOT NULL DEFAULT true,
-    timezone_mode      TEXT NOT NULL DEFAULT 'beijing'
-                       CHECK (timezone_mode IN ('beijing','system')),
-    schedule_type      TEXT NOT NULL DEFAULT 'weekly'
-                       CHECK (schedule_type IN ('once','weekly')),
-    run_date           DATE,
-    end_date           DATE,
-    weekdays           TEXT NOT NULL DEFAULT '',
-    start_time         TIME NOT NULL,
-    end_time           TIME,
-    start_immediately  BOOLEAN NOT NULL DEFAULT false,
-    status             TEXT NOT NULL DEFAULT 'waiting'
-                       CHECK (status IN ('waiting','running','outside','completed','error','paused')),
-    last_window_key    TEXT NOT NULL DEFAULT '',
-    last_transition_at TIMESTAMPTZ,
-    last_error         TEXT NOT NULL DEFAULT '',
-    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CHECK ((schedule_type = 'once' AND run_date IS NOT NULL) OR
-           (schedule_type = 'weekly' AND run_date IS NULL)),
-    CHECK ((schedule_type = 'once') OR weekdays <> '')
-);
-CREATE INDEX IF NOT EXISTS idx_task_schedules_enabled ON task_schedules(enabled, id);
-ALTER TABLE task_schedules ADD COLUMN IF NOT EXISTS end_date DATE;
-ALTER TABLE task_schedules ADD COLUMN IF NOT EXISTS remark TEXT NOT NULL DEFAULT '';
-DROP TRIGGER IF EXISTS trg_task_schedules_upd ON task_schedules;
-CREATE TRIGGER trg_task_schedules_upd BEFORE UPDATE ON task_schedules
-    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
-
-CREATE TABLE IF NOT EXISTS task_schedule_tasks (
-    schedule_id BIGINT NOT NULL REFERENCES task_schedules(id) ON DELETE CASCADE,
-    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    paused_by_schedule BOOLEAN NOT NULL DEFAULT false,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (schedule_id, task_id)
-);
-ALTER TABLE tasks ADD COLUMN IF NOT EXISTS schedule_paused BOOLEAN NOT NULL DEFAULT false;
-ALTER TABLE tasks ADD COLUMN IF NOT EXISTS schedule_manual_until TIMESTAMPTZ;
-CREATE INDEX IF NOT EXISTS idx_task_schedule_tasks_task ON task_schedule_tasks(task_id);
-ALTER TABLE task_schedule_tasks ADD COLUMN IF NOT EXISTS paused_by_schedule BOOLEAN NOT NULL DEFAULT false;
-
--- =====================================================================
 -- K. 拦截规则
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS intercept_rules (
@@ -1619,15 +1572,6 @@ ALTER TABLE finding_case_review_runs ADD COLUMN IF NOT EXISTS reviewed_ids JSONB
 ALTER TABLE finding_case_review_runs ADD COLUMN IF NOT EXISTS conclusion JSONB NOT NULL DEFAULT '{}';
 CREATE INDEX IF NOT EXISTS idx_finding_case_reviews_active_task ON finding_case_review_runs(task_id) WHERE state IN ('queued','running');
 
-CREATE TABLE IF NOT EXISTS task_schedule_history (
- id BIGSERIAL PRIMARY KEY,
- schedule_id BIGINT NOT NULL REFERENCES task_schedules(id) ON DELETE CASCADE,
- task_id BIGINT,
- action TEXT NOT NULL,
- success BOOLEAN NOT NULL,
- message TEXT NOT NULL DEFAULT '',
- created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
 CREATE INDEX IF NOT EXISTS idx_schedule_history ON task_schedule_history(schedule_id,id DESC);
 
 -- Task intelligence is separate from shared asset authentication and graph compaction.
@@ -2430,3 +2374,27 @@ ALTER TABLE assets ADD COLUMN IF NOT EXISTS cert_fingerprint TEXT NOT NULL DEFAU
 ALTER TABLE assets ADD COLUMN IF NOT EXISTS page_struct_hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE assets ADD COLUMN IF NOT EXISTS cluster_key       TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_assets_cluster_key ON assets(cluster_key) WHERE cluster_key <> '';
+
+-- =====================================================================
+-- V1 · 漏洞报告：报告实体（聚合若干 finding）+ 报告模板（DOCX）
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS report_templates (
+    id          BIGSERIAL PRIMARY KEY,
+    name        TEXT NOT NULL DEFAULT '默认模板',
+    builtin     BOOLEAN NOT NULL DEFAULT false,
+    file_data   BYTEA NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_report_templates_builtin
+    ON report_templates ((builtin)) WHERE builtin;
+
+CREATE TABLE IF NOT EXISTS vuln_reports (
+    id          BIGSERIAL PRIMARY KEY,
+    name        TEXT NOT NULL DEFAULT '未命名漏洞报告',
+    template_id BIGINT REFERENCES report_templates(id) ON DELETE SET NULL,
+    finding_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    status      TEXT NOT NULL DEFAULT 'draft',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_vuln_reports_updated ON vuln_reports(updated_at DESC);

@@ -116,7 +116,6 @@ func (sc *Scheduler) init() {
 }
 
 func (sc *Scheduler) step() {
-	sc.fireTaskSchedules()
 	triggers, err := sc.pg.ListEnabledTriggers()
 	if err != nil {
 		return

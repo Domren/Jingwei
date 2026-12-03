@@ -15,6 +15,7 @@ import {
   ShieldAlertIcon,
   Trash2Icon,
   TriangleAlertIcon,
+  FileTextIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -1248,6 +1249,20 @@ export default function FindingsPage() {
                 </AlertDialogContent>
               </AlertDialog>
             )}
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                if (selectedIds.size === 0) {
+                  toast.error("请先勾选要纳入报告的漏洞");
+                  return;
+                }
+                const ids = [...selectedIds].join(",");
+                window.location.href = `/function/vuln-report?create=1&ids=${ids}`;
+              }}
+            >
+              <FileTextIcon /> 导出到报告
+            </Button>
             <Button size="sm" variant="outline" onClick={openExport}>
               <DownloadIcon /> 导出
             </Button>

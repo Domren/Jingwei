@@ -1,0 +1,420 @@
+package server
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Domren/jingwei/db"
+	"github.com/Domren/jingwei/report"
+)
+
+// ensureBuiltinTemplate seeds the embedded default template into the DB on
+// first use. Idempotent: existing built-in template is left untouched.
+func (s *Server) ensureBuiltinTemplate() {
+	if _, _, err := s.m.pg.BuiltinReportTemplate(); err == nil {
+		return
+	}
+	if len(report.DefaultTemplateDOCX) == 0 {
+		return
+	}
+	if _, err := s.m.pg.UpsertBuiltinTemplate("Jingwei 标准漏洞报告模板", report.DefaultTemplateDOCX); err != nil {
+		log.Printf("[report] 初始化内置模板失败: %v", err)
+	}
+}
+
+func (s *Server) listReportTemplates(w http.ResponseWriter, r *http.Request) {
+	s.ensureBuiltinTemplate()
+	items, err := s.m.pg.ListReportTemplates()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"templates": items})
+}
+
+func (s *Server) uploadReportTemplate(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		writeErr(w, 400, "解析上传失败: "+err.Error())
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" {
+		name = "自定义模板"
+	}
+	f, hdr, err := r.FormFile("file")
+	if err != nil {
+		writeErr(w, 400, "缺少文件: "+err.Error())
+		return
+	}
+	defer f.Close()
+	if hdr.Size <= 0 || hdr.Size > 32<<20 {
+		writeErr(w, 400, "模板文件大小须在 1B ~ 32MB 之间")
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 32<<20))
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	// Validate it is a ZIP-based DOCX with a document.xml part.
+	if !validDOCXTemplate(data) {
+		writeErr(w, 400, "不是有效的 DOCX 模板（缺少 word/document.xml）")
+		return
+	}
+	// 强制结构：缺任何一个锚点都无法产出标准报告，直接拒绝上传。
+	if missing := report.MissingTemplatePlaceholders(data); len(missing) > 0 {
+		writeErr(w, 400, "模板不符合强制输出结构，缺少："+strings.Join(missing, "、"))
+		return
+	}
+	t, err := s.m.pg.CreateReportTemplate(name, data)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 201, t)
+}
+
+func (s *Server) deleteReportTemplate(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "模板编号无效")
+		return
+	}
+	if err := s.m.pg.DeleteReportTemplate(id); err != nil {
+		if errors.Is(err, db.ErrReportTemplateNotFound) {
+			writeErr(w, 404, "模板不存在或不允许删除内置模板")
+			return
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"deleted": true})
+}
+
+func (s *Server) listVulnReports(w http.ResponseWriter, r *http.Request) {
+	items, err := s.m.pg.ListVulnReports()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"reports": items})
+}
+
+func (s *Server) getVulnReport(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "报告编号无效")
+		return
+	}
+	rep, err := s.m.pg.GetVulnReport(id)
+	if err != nil {
+		if errors.Is(err, db.ErrVulnReportNotFound) {
+			writeErr(w, 404, "报告不存在")
+			return
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, rep)
+}
+
+func (s *Server) createVulnReport(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req struct {
+		Name       string  `json:"name"`
+		TemplateID *int64  `json:"template_id"`
+		FindingIDs []int64 `json:"finding_ids"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		// 报告名就是导出文件名里的「企业名」段，留空时给一个可交付的默认值。
+		name = "未命名企业"
+	}
+	rep, err := s.m.pg.CreateVulnReport(name, req.TemplateID, req.FindingIDs)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 201, rep)
+}
+
+func (s *Server) updateVulnReport(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "报告编号无效")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req struct {
+		Name       *string  `json:"name"`
+		TemplateID *int64   `json:"template_id"`
+		FindingIDs *[]int64 `json:"finding_ids"`
+		Status     *string  `json:"status"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	var ids []int64
+	if req.FindingIDs != nil {
+		ids = *req.FindingIDs
+	}
+	rep, err := s.m.pg.UpdateVulnReport(id, req.Name, req.TemplateID, ids, req.Status)
+	if err != nil {
+		if errors.Is(err, db.ErrVulnReportNotFound) {
+			writeErr(w, 404, "报告不存在")
+			return
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, rep)
+}
+
+func (s *Server) deleteVulnReport(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "报告编号无效")
+		return
+	}
+	if err := s.m.pg.DeleteVulnReport(id); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"deleted": true})
+}
+
+// resolveReportTemplate returns the DOCX template used for a report. A template
+// that lacks the mandatory layout anchors is replaced by the built-in one, so
+// every export keeps the fixed report structure regardless of uploads.
+func (s *Server) resolveReportTemplate(rep *db.VulnReport) ([]byte, error) {
+	var data []byte
+	var err error
+	if rep.TemplateID != nil && *rep.TemplateID > 0 {
+		_, data, err = s.m.pg.GetReportTemplateData(*rep.TemplateID)
+		if err != nil {
+			return nil, fmt.Errorf("读取报告模板失败: %w", err)
+		}
+	} else {
+		_, data, err = s.m.pg.BuiltinReportTemplate()
+		if err != nil || len(data) == 0 {
+			data = report.DefaultTemplateDOCX
+		}
+	}
+	if len(data) == 0 {
+		return nil, errors.New("报告模板为空")
+	}
+	if missing := report.MissingTemplatePlaceholders(data); len(missing) > 0 {
+		log.Printf("[report] 模板缺少强制结构锚点，回退内置模板: %v", missing)
+		data = report.DefaultTemplateDOCX
+	}
+	return data, nil
+}
+
+// renderVulnReportDOCX renders one report to DOCX bytes, reusing the same
+// evidence pipeline as the 发现页导出 so URLs and steps come from real traffic.
+func (s *Server) renderVulnReportDOCX(ctx context.Context, rep *db.VulnReport) ([]byte, error) {
+	tplData, err := s.resolveReportTemplate(rep)
+	if err != nil {
+		return nil, err
+	}
+	var fs []*db.DBFinding
+	if len(rep.FindingIDs) > 0 {
+		fs, err = s.m.pg.ListFindingsForExport(db.FindingFilter{}, rep.FindingIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	// Same evidence pipeline as the 发现页导出: load the bound traffic
+	// snapshots and fill any missing raw packets from the captured bytes. This
+	// is what lets the summary table show concrete URL interface links and the
+	// verification section show the platform's real reproduction steps.
+	if len(fs) > 0 {
+		stage, err := os.MkdirTemp("", "jingwei-vuln-report-")
+		if err != nil {
+			return nil, fmt.Errorf("准备证据暂存目录失败: %w", err)
+		}
+		defer os.RemoveAll(stage)
+		if err := s.evidenceStore().StageFindingsExport(ctx, fs, stage, true); err != nil {
+			return nil, fmt.Errorf("加载证据失败: %w", err)
+		}
+		hydrateFindingRawHTTP(fs, stage)
+	}
+	out, err := report.RenderTemplateDOCX(tplData, report.TemplateDOCXInput{
+		ReportName: rep.Name, GeneratedAt: report.Now(), Findings: fs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("生成报告失败: %w", err)
+	}
+	return out, nil
+}
+
+// exportVulnReport renders the report from its template and streams the DOCX.
+func (s *Server) exportVulnReport(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "报告编号无效")
+		return
+	}
+	rep, err := s.m.pg.GetVulnReport(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	out, err := s.renderVulnReportDOCX(r.Context(), rep)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+	w.Header().Set("Content-Disposition", contentDisposition(reportDocxFilename(rep, report.Now(), 1), "report.docx"))
+	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+	w.WriteHeader(200)
+	_, _ = w.Write(out)
+}
+
+// maxBatchReportExport caps one batch so a single request cannot pin the
+// server on dozens of full evidence renders.
+const maxBatchReportExport = 20
+
+// batchExportVulnReports renders the selected reports and streams one ZIP.
+func (s *Server) batchExportVulnReports(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req struct {
+		IDs []int64 `json:"ids"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	ids := make([]int64, 0, len(req.IDs))
+	seen := map[int64]bool{}
+	for _, id := range req.IDs {
+		if id <= 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		writeErr(w, 400, "请选择要下载的报告")
+		return
+	}
+	if len(ids) > maxBatchReportExport {
+		writeErr(w, 400, fmt.Sprintf("一次最多导出 %d 份报告", maxBatchReportExport))
+		return
+	}
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	used := map[string]bool{}
+	at := report.Now()
+	for _, id := range ids {
+		rep, err := s.m.pg.GetVulnReport(id)
+		if err != nil {
+			_ = zw.Close()
+			writeErr(w, 500, fmt.Sprintf("读取报告 %d 失败: %v", id, err))
+			return
+		}
+		data, err := s.renderVulnReportDOCX(r.Context(), rep)
+		if err != nil {
+			_ = zw.Close()
+			writeErr(w, 500, fmt.Sprintf("生成报告「%s」失败: %v", rep.Name, err))
+			return
+		}
+		name := reportDocxFilename(rep, at, 1)
+		for seq := 2; used[name]; seq++ {
+			name = reportDocxFilename(rep, at, seq)
+		}
+		used[name] = true
+		f, err := zw.Create(name)
+		if err != nil {
+			_ = zw.Close()
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if _, err := f.Write(data); err != nil {
+			_ = zw.Close()
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if err := zw.Close(); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", contentDisposition(
+		fmt.Sprintf("漏洞报告-批量-%s.zip", time.Now().Format("20060102")), "reports.zip"))
+	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	w.WriteHeader(200)
+	_, _ = w.Write(buf.Bytes())
+}
+
+var reUnsafeFilename = regexp.MustCompile(`[\\/:*?"<>|\r\n\t]+`)
+
+// contentDisposition keeps the header ASCII-only and carries the real UTF-8
+// filename in filename* (RFC 5987), so Chinese names survive the download.
+func contentDisposition(filename, fallback string) string {
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, fallback, url.PathEscape(filename))
+}
+
+// 报告文件名死约束：时间-企业名-渗透测试报告.docx。企业名取报告名称（创建时可填
+// 企业名或任务名），并去掉名称里重复的「渗透测试报告」后缀；同批重名时在企业名后
+// 追加序号，仍保持「时间-企业名-渗透测试报告」结构。
+const reportFilenameSuffix = "渗透测试报告"
+
+func reportCompanyName(rep *db.VulnReport) string {
+	name := strings.TrimSpace(rep.Name)
+	name = reUnsafeFilename.ReplaceAllString(name, "_")
+	name = strings.Trim(name, " ._-")
+	for _, suffix := range []string{"渗透测试报告", "渗透测试", "测试报告", "报告"} {
+		name = strings.TrimSuffix(name, suffix)
+		name = strings.TrimRight(name, " ._-")
+	}
+	if name == "" {
+		name = "未命名企业"
+	}
+	if r := []rune(name); len(r) > 40 {
+		name = string(r[:40])
+	}
+	return name
+}
+
+// reportDocxFilename builds the mandated export name for one report.
+func reportDocxFilename(rep *db.VulnReport, at time.Time, seq int) string {
+	company := reportCompanyName(rep)
+	if seq > 1 {
+		company = fmt.Sprintf("%s%d", company, seq)
+	}
+	return fmt.Sprintf("%s-%s-%s.docx", at.Format("20060102"), company, reportFilenameSuffix)
+}
+
+func validDOCXTemplate(data []byte) bool {
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return false
+	}
+	for _, f := range zr.File {
+		if f.Name == "word/document.xml" {
+			return true
+		}
+	}
+	return false
+}

@@ -20,10 +20,6 @@ export function RemarkEditor(props: EditorProps) {
   return <InlineTextEditor {...props} multiline fieldName="备注" maxCharacters={2000} emptyLabel="添加备注" />;
 }
 
-export function ScheduleNameEditor(props: EditorProps) {
-  return <InlineTextEditor {...props} multiline={false} fieldName="名称" maxCharacters={200} emptyLabel="未命名" />;
-}
-
 function InlineTextEditor({
   value = "",
   label,

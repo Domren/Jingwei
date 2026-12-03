@@ -807,38 +807,6 @@ export interface AgentTrigger {
   last_fire?: string;
 }
 
-export interface TaskSchedule {
-  id: number;
-  name: string;
-  remark?: string;
-  enabled: boolean;
-  timezone_mode: "beijing" | "system";
-  timezone?: string;
-  schedule_type: "once" | "weekly";
-  run_date?: string;
-  end_date?: string;
-  weekdays: number[];
-  start_time: string;
-  end_time?: string;
-  start_immediately: boolean;
-  status: "waiting" | "running" | "outside" | "completed" | "error" | "paused";
-  last_window_key?: string;
-  last_transition_at?: string;
-  last_error?: string;
-  next_start?: string;
-  next_end?: string;
-  run_count?: number;
-  last_run_at?: string;
-  task_ids: number[];
-  history?: Array<{
-    id: number;
-    task_id?: number;
-    action: string;
-    success: boolean;
-    message: string;
-    created_at: string;
-  }>;
-}
 
 // ---- Conversations (chat page) ----
 export interface ActiveFindingRetest {
@@ -3064,4 +3032,23 @@ export interface SubdomainOptionsInfo {
   default_timeout?: number;
   max_queries?: number;
   note?: string;
+}
+
+// ---- 漏洞报告 ----
+export interface ReportTemplate {
+  id: number;
+  name: string;
+  builtin: boolean;
+  size: number;
+  created_at: string;
+}
+
+export interface VulnReport {
+  id: number;
+  name: string;
+  template_id: number | null;
+  finding_ids: number[];
+  status: string;
+  created_at: string;
+  updated_at: string;
 }

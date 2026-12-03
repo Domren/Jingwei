@@ -49,6 +49,8 @@ import type {
   ExplorationNodePage,
   ExplorationNodeQuery,
   Finding,
+  ReportTemplate,
+  VulnReport,
   FindingAssetTree,
   FindingCaseDetail,
   FindingCasePage,
@@ -163,7 +165,6 @@ import type {
   TaskIntelligence,
   TaskLLMResolutions,
   TaskNode,
-  TaskSchedule,
   TaskScopeRow,
   TaskTemplate,
   TokenTotal,
@@ -338,35 +339,6 @@ function interceptPageQuery(page: number, size: number, filter: InterceptApprova
   return query.toString();
 }
 
-export type ScheduleInput = {
-  name: string;
-  enabled?: boolean;
-  timezone_mode?: "beijing" | "system";
-  schedule_type: "once" | "weekly";
-  run_date?: string;
-  end_date?: string;
-  weekdays?: number[];
-  start_time: string;
-  end_time?: string;
-  start_immediately?: boolean;
-  task_ids: number[];
-};
-
-function schedulePayload(input: ScheduleInput) {
-  return {
-    name: input.name,
-    enabled: input.enabled ?? true,
-    timezone_mode: input.timezone_mode ?? "beijing",
-    schedule_type: input.schedule_type,
-    run_date: input.run_date ?? "",
-    end_date: input.end_date ?? "",
-    weekdays: input.weekdays ?? [],
-    start_time: input.start_time,
-    end_time: input.end_time ?? "",
-    start_immediately: input.start_immediately ?? false,
-    task_ids: input.task_ids,
-  };
-}
 
 export const api = {
   // 后端应用版本号（release 时由 ldflags 注入，默认 "dev"）。
@@ -414,7 +386,6 @@ export const api = {
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
     interceptRules?: AssetInterceptRuleInput[];
-    schedule?: ScheduleInput;
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",
@@ -432,19 +403,7 @@ export const api = {
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
-      schedule: input.schedule ? schedulePayload(input.schedule) : undefined,
     }),
-  schedules: () => get<{ schedules: TaskSchedule[] }>("/schedules").then((r) => arr(r.schedules)),
-  renameSchedule: (id: number, name: string) => patch<TaskSchedule>(`/schedules/${id}/metadata`, { name }),
-  updateScheduleRemark: (id: number, remark: string) => patch<TaskSchedule>(`/schedules/${id}/remark`, { remark }),
-  schedule: (id: number) => get<TaskSchedule>(`/schedules/${id}`),
-  createSchedule: (input: ScheduleInput) => post<TaskSchedule>("/schedules", schedulePayload(input)),
-  updateSchedule: (id: number, input: ScheduleInput) => patch<TaskSchedule>(`/schedules/${id}`, schedulePayload(input)),
-  deleteSchedule: (id: number) => del<{ ok: boolean }>(`/schedules/${id}`),
-  pauseSchedule: (id: number) => post<{ ok: boolean }>(`/schedules/${id}/pause`, {}),
-  resumeSchedule: (id: number) => post<{ ok: boolean }>(`/schedules/${id}/resume`, {}),
-  runScheduleNow: (id: number) =>
-    post<{ ok: boolean; started: number; errors?: string[] }>(`/schedules/${id}/run-now`, {}),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
   updateTask: (id: string, input: { name?: string; pinned?: boolean; remark?: string }) =>
     patch<Task>(`/tasks/${id}`, input),
@@ -1981,4 +1940,38 @@ export const api = {
   // 202 即返回，实际下载在后台跑，进度走 /api/update/stream。
   applyUpdate: () => post<{ ok: boolean; target: string }>(`/update/apply`),
   rollbackUpdate: () => post<{ ok: boolean }>(`/update/rollback`),
+  // ---- 漏洞报告 ----
+  reportTemplates: () => get<{ templates: ReportTemplate[] }>("/report-templates"),
+  uploadReportTemplate: (name: string, file: File) => {
+    const fd = new FormData();
+    fd.append("name", name);
+    fd.append("file", file);
+    return fetch(`/api/report-templates`, { method: "POST", credentials: "same-origin", body: fd }).then(
+      async (r) => {
+        if (!r.ok) throw new Error(`上传模板失败: ${r.status} ${await r.text()}`);
+        return r.json() as Promise<ReportTemplate>;
+      },
+    );
+  },
+  deleteReportTemplate: (id: number) => del<{ deleted: boolean }>(`/report-templates/${id}`),
+  vulnReports: () => get<{ reports: VulnReport[] }>("/vuln-reports"),
+  vulnReport: (id: number) => get<VulnReport>(`/vuln-reports/${id}`),
+  createVulnReport: (input: { name: string; template_id?: number | null; finding_ids: number[] }) =>
+    post<VulnReport>("/vuln-reports", input),
+  updateVulnReport: (
+    id: number,
+    input: { name?: string; template_id?: number | null; finding_ids?: number[]; status?: string },
+  ) => patch<VulnReport>(`/vuln-reports/${id}`, input),
+  deleteVulnReport: (id: number) => del<{ deleted: boolean }>(`/vuln-reports/${id}`),
+  exportVulnReportUrl: (id: number) => `/api/vuln-reports/${id}/export`,
+  batchExportVulnReports: async (ids: number[]): Promise<Blob> => {
+    const r = await fetch("/api/vuln-reports/batch-export", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids }),
+    });
+    if (!r.ok) throw new Error(`批量下载失败: ${r.status} ${await r.text()}`);
+    return r.blob();
+  },
 };
