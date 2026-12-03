@@ -1572,7 +1572,7 @@ ALTER TABLE finding_case_review_runs ADD COLUMN IF NOT EXISTS reviewed_ids JSONB
 ALTER TABLE finding_case_review_runs ADD COLUMN IF NOT EXISTS conclusion JSONB NOT NULL DEFAULT '{}';
 CREATE INDEX IF NOT EXISTS idx_finding_case_reviews_active_task ON finding_case_review_runs(task_id) WHERE state IN ('queued','running');
 
-CREATE INDEX IF NOT EXISTS idx_schedule_history ON task_schedule_history(schedule_id,id DESC);
+-- 计划任务模块已移除：不再创建 task_schedules / task_schedule_history 相关对象。
 
 -- Task intelligence is separate from shared asset authentication and graph compaction.
 CREATE TABLE IF NOT EXISTS task_intelligence (
