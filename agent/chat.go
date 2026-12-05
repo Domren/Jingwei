@@ -6,14 +6,14 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/Domren/jingwei/db"
-	"github.com/Domren/jingwei/guard"
-	"github.com/Domren/jingwei/intercept"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/Domren/jingwei/db"
+	"github.com/Domren/jingwei/guard"
+	"github.com/Domren/jingwei/intercept"
 )
 
 // ChatAgent is the generic, task-independent conversational runner behind the chat
@@ -23,6 +23,10 @@ import (
 // LS/Glob/Grep) plus whatever skills/MCP the key is made visible; NO pentest
 // graph/task context is injected (that stays exclusive to MainAgent).
 type ChatAgent struct {
+	// hostTools 是宿主注入的平台工具（ICP 查询、子域名枚举、发起漏扫等）。
+	// 默认只有 SDK 基础工具，对话里给个企业名它就没法走「备案→域名→扫描」这条链，
+	// 只能靠 Bash 手写查询；由 server 侧注入后对话与任务的侦察口径才一致。
+	hostTools      []actool.CoreTool
 	prov           llm.Provider
 	model          string
 	workDir        string
@@ -36,6 +40,9 @@ type ChatAgent struct {
 	noaEnabledFn   func() bool  // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn    func() int   // resolver: per-reply output cap (nil/0 = send no cap)
 }
+
+// SetHostTools 注入平台工具（可多次调用，后一次覆盖前一次）。
+func (c *ChatAgent) SetHostTools(tools []actool.CoreTool) { c.hostTools = tools }
 
 func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
 	return &ChatAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window}
@@ -85,7 +92,8 @@ func chatWorkDirSpec(workDir, base string) string {
 // chatSystem renders the DB-managed prompt body for agentKey. Custom agents have
 // no per-key in-code default, so DefaultAssistantPrompt is the render fallback.
 func chatSystem(agentKey, dataDir, workDir string) string {
-	return renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec(workDir, dataDir) + untrustedDataRules()
+	return renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) +
+		chatWorkDirSpec(workDir, dataDir) + reconWorkflowSpec + untrustedDataRules()
 }
 
 // chatVars carries the runtime variables a custom agent's prompt may reference.
@@ -120,6 +128,9 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// visible skills/MCP and lets the DB tools table filter/override. DefaultTools
 	// have no tools-table rows, so they always pass through.
 	base := actool.DefaultTools()
+	if len(c.hostTools) > 0 {
+		base = append(base, c.hostTools...)
+	}
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
@@ -189,3 +200,36 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	})
 	return text, err
 }
+
+// reconWorkflowSpec 是对话里的侦察流程硬约束。追加在系统提示末尾（不进 DB 提示词），
+// 这样即使操作员改过某个 agent 的提示词，这条流程也不会被覆盖掉。
+//
+// 为什么必须约束：对话没有任务上下文，模型看到企业名最常见的反应是直接编一个域名，
+// 或者跳过去做「漏洞分析」。这条把它按在「先备案查域名、再枚举、再扫」的顺序上。
+const reconWorkflowSpec = `
+
+━━ 侦察流程（企业名称类请求）━━
+
+**只有一步是强制的：备案查询。**
+当用户给出的是【企业名称】而不是具体域名、IP 时，服务端已经自动执行过 ICP 备案查询，
+结果就附在本条消息里。你的职责是**基于这份真实结果**回答，不要重新查一遍，更不许猜域名。
+
+- 平台没查到备案 → 直接告诉用户「该企业没有备案记录」，不许自己编一个域名、也不许拿
+  企查查/天眼查的结果当备案结果补上。
+
+**拿到域名之后都是可选项，不是必经流程。** 按用户到底想要什么选一步，不要机械地全走一遍：
+
+| 用户意图 | 做什么 |
+|---|---|
+| 只想知道这家企业有哪些域名 | 直接回答，**到此为止**——不枚举、不扫描 |
+| 想看资产面 / 有多少子域 | enumerate_subdomains（子域名枚举） |
+| 想直接看有没有漏洞 | run_automated_scan（先识别指纹再匹配 POC，无全量模式） |
+| 想建正式任务长期跟进 | 提示用户去「任务」里建，把域名填进目标（任务即授权） |
+
+规则：
+- 一次只推进到用户要的那一步；用户没说要下一步，就不要自作主张接着走。
+- enumerate_subdomains / run_automated_scan 都要求目标在授权范围内；被拒时把原因如实告诉用户，
+  并提示「先把该域名加进任务目标」。
+- 只报告工具真实返回的内容：域名列表、子域名条数、扫描任务号。没有就说没有，
+  不要用「通常该企业会有…」这类推测填补。
+`

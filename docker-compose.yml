@@ -91,6 +91,8 @@ services:
       # playwright 模块所在目录（浏览器真实验证 XSS 用）。镜像里已全局安装，通常留空即可；
       # 只有把模块放到非常规位置时才需要填。
       JW_PLAYWRIGHT_MODULE: ${JW_PLAYWRIGHT_MODULE:-}
+      # node 可执行文件绝对路径（ICP 备案滑块脚本用），镜像 PATH 里已有时留空。
+      JW_NODE_BIN: ${JW_NODE_BIN:-}
     ports:
       - "${JINGWEI_WEB_PORT:-9790}:8787"
       - "${JINGWEI_PROXY_BIND:-127.0.0.1}:${JINGWEI_PROXY_PORT:-9791}:8788"

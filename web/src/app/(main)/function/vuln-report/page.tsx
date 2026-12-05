@@ -45,6 +45,8 @@ const SEV: Record<string, { label: string; className: string }> = {
   low: { label: "低危", className: "border-sky-500/30 bg-sky-500/10 text-sky-600" },
 };
 
+const PAGE_SIZE = 20;
+
 export default function VulnReportPage() {
   const [reports, setReports] = React.useState<VulnReport[]>([]);
   const [templates, setTemplates] = React.useState<ReportTemplate[]>([]);
@@ -61,43 +63,53 @@ export default function VulnReportPage() {
   const [tplFile, setTplFile] = React.useState<File | null>(null);
   const [selected, setSelected] = React.useState<number[]>([]);
   const [batchBusy, setBatchBusy] = React.useState(false);
+  // 分页：报告多了以后整页铺开既慢又难找，按 20 份一页翻。
+  const [page, setPage] = React.useState(1);
+  const [total, setTotal] = React.useState(0);
 
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
       const [r, t, f] = await Promise.all([
-        api.vulnReports(),
+        api.vulnReports({ page, size: PAGE_SIZE }),
         api.reportTemplates(),
         api.findings(),
       ]);
       const list = r.reports ?? [];
       setReports(list);
-      setSelected((prev) => prev.filter((id) => list.some((x) => x.id === id)));
+      setTotal(r.total ?? list.length);
+      // 翻页时保留已选：批量导出常常跨页挑。
       setTemplates(t.templates ?? []);
       setFindings(f ?? []);
+      // 当前页被删空时回退一页，避免停在空白页。
+      if (list.length === 0 && page > 1) {
+        setPage((p) => Math.max(1, p - 1));
+      }
     } catch (e) {
       toast.error("加载失败：" + (e as Error).message);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [page]);
 
   React.useEffect(() => {
     void load();
-    // 支持从发现页通过 query 打开并预选：?create=1&ids=1,2,3&name=xxx
-    if (typeof window !== "undefined") {
-      const q = new URLSearchParams(window.location.search);
-      const ids = (q.get("ids") ?? "")
-        .split(",")
-        .map((x) => Number(x))
-        .filter((x) => x > 0);
-      if (ids.length > 0 || q.get("create") === "1") {
-        setNewName(q.get("name") ?? "");
-        setCreating(true);
-        setDraftIDs(ids);
-      }
-    }
   }, [load]);
+
+  // 从发现页带参跳转过来时预选（?create=1&ids=1,2,3&name=xxx）：只跑一次。
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const q = new URLSearchParams(window.location.search);
+    const ids = (q.get("ids") ?? "")
+      .split(",")
+      .map((x) => Number(x))
+      .filter((x) => x > 0);
+    if (ids.length > 0 || q.get("create") === "1") {
+      setNewName(q.get("name") ?? "");
+      setCreating(true);
+      setDraftIDs(ids);
+    }
+  }, []);
 
   const openEdit = (rep: VulnReport) => {
     setEditing(rep);
@@ -326,6 +338,34 @@ export default function VulnReportPage() {
             })}
           </TableBody>
         </Table>
+        {/* 分页条：20 份一页，翻页保留已选（批量导出常跨页挑）。 */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-muted-foreground text-xs">
+          <span>
+            共 {total} 份报告
+            {selected.length > 0 ? ` · 已选 ${selected.length} 份` : ""}
+          </span>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={page <= 1 || loading}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+            >
+              上一页
+            </Button>
+            <span className="tabular-nums">
+              {page}/{Math.max(1, Math.ceil(total / PAGE_SIZE))}
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={page >= Math.max(1, Math.ceil(total / PAGE_SIZE)) || loading}
+              onClick={() => setPage((p) => p + 1)}
+            >
+              下一页
+            </Button>
+          </div>
+        </div>
       </div>
 
       {/* 新建报告 */}

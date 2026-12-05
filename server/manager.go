@@ -317,15 +317,18 @@ const (
 	// defaultWorkers is the concurrent work-agent count when the setting is unset.
 	defaultWorkers = 3
 	// defaultConcurrencyLimit is the simultaneous-running-task cap when the feature
-	// is enabled but no explicit limit was saved.
-	defaultConcurrencyLimit = 5
+	// is enabled but no explicit limit was saved. Defaults to 2: LLM 批量建任务时
+	// 一次拉起十几个任务会把目标、worker 和模型配额同时打满，队列化的默认上限
+	// 能让后续任务按 FIFO 等待，而不是一起上。
+	defaultConcurrencyLimit = 2
 )
 
 // ConcurrencyLimit returns whether the simultaneous-running-task cap is enabled and
-// its limit (default 5 when enabled but unset). limit is always >=1 when enabled.
+// its limit. The cap is on by default (2) so a batch of LLM-created tasks cannot
+// all start at once; an explicit "false" saved from the UI still disables it.
 func (m *Manager) ConcurrencyLimit() (enabled bool, limit int) {
-	on, _, _ := m.pg.GetSetting(settingConcurrencyOn)
-	if strings.TrimSpace(on) != "true" {
+	on, configured, _ := m.pg.GetSetting(settingConcurrencyOn)
+	if configured && strings.TrimSpace(on) != "true" {
 		return false, 0
 	}
 	limit = defaultConcurrencyLimit

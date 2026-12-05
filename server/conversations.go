@@ -13,11 +13,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Autumn-27/norma/llm"
 	"github.com/Domren/jingwei/agent"
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/intercept"
 	"github.com/Domren/jingwei/sidequestion"
-	"github.com/Autumn-27/norma/llm"
 )
 
 const (
@@ -643,6 +643,12 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 			log.Printf("[conv %d] append activity failed: %v", c.ID, err)
 		}
 	}
+	// 死约束：消息里是企业名称且没给域名时，先把精卫自己的 ICP 备案查掉，
+	// 把真实域名拼进消息再交给 agent。顺序由代码保证，不依赖模型自觉。
+	if augmented, done := s.icpFirstForConversation(ctx, c, msg, emit); done {
+		msg = augmented
+	}
+	log.Printf("[conv %d] turn 启动: agent=%s", c.ID, c.AgentKey)
 	// On a manual stop ctx is cancelled; Chat already emits a clean "已手动停止"
 	// step, so skip the raw-error entry — only surface genuine failures.
 	if _, err := ca.Chat(ctx, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit); err != nil {

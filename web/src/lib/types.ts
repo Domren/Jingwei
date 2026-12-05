@@ -2979,6 +2979,30 @@ export interface CredTaskInput {
   dict_profile?: string;
 }
 
+// ── ICP 查询 ─────────────────────────────────────────────────────────────────
+// 企业名 → 工信部 ICP/IP/域名信息备案管理系统 → 备案记录与域名。
+// 三态必须分开：有备案 / 确认无备案（no_record，属正常结果）/ 查询失败（抛错）。
+export interface ICPRecord {
+  unitName: string;
+  unitNature: string;
+  siteLicense: string;
+  siteName: string;
+  siteDomain: string;
+  mainLicense: string;
+  updateDate: string;
+  serviceType: string;
+}
+
+export interface ICPQueryResult {
+  company: string;
+  total: number;
+  no_record: boolean;
+  domains: string[] | null;
+  registered: number;
+  records: ICPRecord[] | null;
+  note?: string;
+}
+
 // ── 子域名枚举（C3）──────────────────────────────────────────────────────────
 export type SubdomainTaskStatus = "queued" | "running" | "done" | "failed" | "canceled";
 

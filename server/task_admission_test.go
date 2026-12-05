@@ -42,6 +42,60 @@ func restoreConcurrencySetting(t *testing.T, m *Manager) func() {
 	}
 }
 
+// 全新部署（没有任何并发设置）时默认就应开启上限 2：LLM 批量建任务不能一起上。
+func TestConcurrencyDefaultsToEnabledTwo(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) - skipping", err)
+	}
+	defer m.Close()
+	if _, err := m.pg.Exec(`DELETE FROM settings WHERE key IN ($1,$2)`,
+		settingConcurrencyOn, settingConcurrencyLimit); err != nil {
+		t.Fatalf("clear concurrency settings: %v", err)
+	}
+	enabled, limit := m.ConcurrencyLimit()
+	if !enabled || limit != 2 {
+		t.Fatalf("default concurrency = (%v,%d), want (true,2)", enabled, limit)
+	}
+	// 恢复默认，避免影响后续用例。
+	if err := m.SetConcurrency(true, 2); err != nil {
+		t.Fatalf("restore default: %v", err)
+	}
+}
+
+// 批量准入 3 个任务时，第 3 个必须排队，不能因为引擎尚未 ReadyFor 就多放一个。
+func TestAdmitQueuesThirdTaskAtDefaultLimit(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) - skipping", err)
+	}
+	defer m.Close()
+	s := newAdmissionTestServer(m, nil)
+	// 两个已准入的任务：不调用 engine.Run，引擎不会 ReadyFor。旧实现按
+	// ReadyFor 计数会把它们算成 0，导致后续任务绕过上限一起启动。
+	for i := 0; i < 2; i++ {
+		task, err := m.CreateTask(fmt.Sprintf("slot-%d", i), "admitted", nil, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func(id string) { _, _ = m.DeleteTask(id, DeleteTaskOptions{}) }(task.ID)
+		if err := m.ApplyTaskAdmission(task.ID, "created", "running", false, "bootstrap", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := s.runningTaskCount(""); got < 2 {
+		t.Fatalf("running count = %d, want >=2 (admitted but not-ready tasks must hold slots)", got)
+	}
+	third, err := m.CreateTask("third", "must wait", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.DeleteTask(third.ID, DeleteTaskOptions{}) }()
+	if got := s.runningTaskCount(third.ID); got < 2 {
+		t.Fatalf("third task sees %d running tasks, want >=2", got)
+	}
+}
+
 func TestAdmitAlreadyRunningTaskDoesNotQueueAfterLimitDecrease(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

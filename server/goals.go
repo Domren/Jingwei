@@ -148,7 +148,13 @@ func (s *Server) occupiesConcurrencySlot(t *Task) bool {
 	if s.engine.IsDeleting(t.ID) {
 		return true
 	}
-	return !s.engine.IsPaused(t.ID) && (s.engine.ReadyFor(t) || s.engine.ActiveLLMCalls(t.ID) > 0)
+	// 非排队、非暂停、非终态就占槽，不再要求引擎已经 ReadyFor 或已经 running：
+	// 批量建任务时，admit 到引擎就绪之间有一段空窗，按 ReadyFor 计数会让第 3 个
+	// 任务误判“还有空位”而跟着启动，并发上限就被绕过了。
+	if !s.engine.IsPaused(t.ID) {
+		return true
+	}
+	return s.engine.ActiveLLMCalls(t.ID) > 0
 }
 
 func (s *Server) runningTaskCount(excludeID string) int {
@@ -243,7 +249,9 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	}
 
 	status := lifecycle.Status
-	if wasTerminal {
+	if wasTerminal || lifecycle.Status == "created" {
+		// 首次准入也立刻落 running：任务已拿到运行槽，引擎随后启动。留在
+		// created 会让并发计数把它当成“没在跑”，批量建任务时第 3 个就能绕过上限。
 		status = "running"
 	}
 	if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued); err != nil {

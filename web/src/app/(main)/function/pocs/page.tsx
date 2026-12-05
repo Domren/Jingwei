@@ -9,6 +9,7 @@ import {
   FlaskConicalIcon,
   Loader2Icon,
   PlayIcon,
+  RefreshCwIcon,
   SearchIcon,
   Trash2Icon,
   UploadIcon,
@@ -93,6 +94,17 @@ export default function POCsPage() {
   const [total, setTotal] = React.useState(0);
   const [stats, setStats] = React.useState<POCStats | null>(null);
   const [loading, setLoading] = React.useState(false);
+  const [syncing, setSyncing] = React.useState(false);
+  const [syncStatus, setSyncStatus] = React.useState<{
+    running: boolean;
+    stage: string;
+    total: number;
+    imported: number;
+    dup: number;
+    failed: number;
+    error?: string;
+    finished_at?: string;
+  } | null>(null);
 
   const [query, setQuery] = React.useState("");
   const [queryQ, setQueryQ] = React.useState("");
@@ -139,9 +151,62 @@ export default function POCsPage() {
       .catch(() => setStats(null));
   }, []);
 
+  // nuclei 官方模板库同步：后台下载+导入可能几分钟，这里只负责启动与轮询。
+  const pollSync = React.useCallback(async () => {
+    try {
+      const st = await api.nucleiSyncStatus();
+      setSyncStatus(st);
+      setSyncing(st.running);
+      if (!st.running && st.finished_at) {
+        if (st.error) {
+          toast.error(`同步失败：${st.error}`);
+        } else {
+          toast.success(
+            `同步完成：新增 ${st.imported}，已存在 ${st.dup}，跳过/失败 ${st.failed}`,
+          );
+          setRefreshKey((k) => k + 1);
+          loadStats();
+        }
+      }
+    } catch {
+      // 轮询失败不打断页面，下一轮继续。
+    }
+  }, [loadStats]);
+
+  React.useEffect(() => {
+    if (!syncing) return;
+    const timer = window.setInterval(() => void pollSync(), 2000);
+    return () => window.clearInterval(timer);
+  }, [syncing, pollSync]);
+
+  async function startSync() {
+    if (syncing) return;
+    try {
+      await api.syncNucleiPocs();
+      setSyncing(true);
+      setSyncStatus({ running: true, stage: "准备下载", total: 0, imported: 0, dup: 0, failed: 0 });
+      toast.info("已开始同步 nuclei 官方模板库，完成后会自动刷新");
+    } catch (e) {
+      toast.error(`启动同步失败：${(e as Error).message}`);
+    }
+  }
+
   React.useEffect(() => {
     loadStats();
   }, [loadStats]);
+
+  // 进页面时若后台已有同步在跑（另一个标签页启动的），直接接上进度。
+  React.useEffect(() => {
+    api
+      .nucleiSyncStatus()
+      .then((st) => {
+        setSyncStatus(st);
+        if (st.running) setSyncing(true);
+      })
+      .catch(() => {
+        // 没有后台同步任务时忽略。
+      });
+  }, []);
 
   React.useEffect(() => {
     let alive = true;
@@ -337,6 +402,24 @@ export default function POCsPage() {
           )}
         </div>
         <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={syncing}
+            onClick={() => void startSync()}
+            title="从 projectdiscovery/nuclei-templates 官方仓库同步模板"
+          >
+            {syncing ? (
+              <Loader2Icon className="size-4 animate-spin" />
+            ) : (
+              <RefreshCwIcon className="size-4" />
+            )}
+            {syncing
+              ? syncStatus && syncStatus.total > 0
+                ? `同步中 ${syncStatus.imported + syncStatus.dup + syncStatus.failed}/${syncStatus.total}`
+                : syncStatus?.stage || "同步中…"
+              : "同步 nuclei 库"}
+          </Button>
           <Button variant="outline" size="sm" onClick={() => setUploadOpen(true)}>
             <UploadIcon className="size-4" />
             上传 POC

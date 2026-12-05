@@ -86,6 +86,12 @@ func mergeDiscoverResults(dst, src *scanner.DiscoverResult) {
 		seenURL[u] = true
 	}
 	dst.Resolved.FixedURLs = appendUniqueStr(dst.Resolved.FixedURLs, seenURL, src.Resolved.FixedURLs...)
+	if dst.Resolved.Unresolved == nil {
+		dst.Resolved.Unresolved = map[string]string{}
+	}
+	for host, why := range src.Resolved.Unresolved {
+		dst.Resolved.Unresolved[host] = why
+	}
 	for ip, ds := range src.Resolved.DomainsByIP {
 		// 去重按「同一 IP 下」的域名清单做：全局 Domains 集合不包含只挂在 DomainsByIP 上的
 		// 域名，用它当闸会把同一条域名重复塞进同一 IP。
@@ -141,14 +147,35 @@ func mergeDiscoverResults(dst, src *scanner.DiscoverResult) {
 // 清单里解析到的每个目标都进预扫（过去只取第一条，12 条授权目标里 11 条开局既不在资产图上
 // 也没被探测，覆盖只能等 planner 一轮轮补）。
 func (s *Server) prescanTask(ctx context.Context, t *Task) {
-	if s.m == nil || s.m.Assets() == nil || t == nil {
+	if t == nil {
+		return
+	}
+	log.Printf("[prescan] task %s: 进入 prescanTask", t.ID)
+	if s.m == nil {
+		log.Printf("[prescan] task %s: manager 为空，跳过", t.ID)
+		return
+	}
+	log.Printf("[prescan] task %s: Assets() 返回 ok=%v", t.ID, s.m.Assets() != nil)
+	if s.m.Assets() == nil {
 		return
 	}
 	cands := parseTargetList(t.Goal)
+	log.Printf("[prescan] task %s: 目标解析 %d 个", t.ID, len(cands))
 	if len(cands) == 0 {
 		cands = parseTargetList(t.Description)
 	}
 	if len(cands) == 0 {
+		// 资产测绘回退：目标写的是企业名称 → 工信部 ICP 备案查询 → 备案域名成为
+		// 种子目标，走完整「资产发现 + POC 初筛」链路。查询失败（OCR 未配置等）
+		// 只播报原因并返回，任务本身不失败。
+		if fallback := s.icpSeedTargets(ctx, t, t.Goal+"\n"+t.Description); len(fallback) > 0 {
+			cands = fallback
+		}
+	}
+	if len(cands) == 0 {
+		// 之前这里静默 return：用户看到的是「任务建了但没扫」，不知道是目标没识别出来。
+		s.prescanLog(t, "prescan", "预扫跳过：未能从任务目标/描述中识别出可扫描目标（请把域名/IP 写进目标，或先在 ICP 查询里补企业域名）")
+		log.Printf("[prescan] task %s: 未识别到扫描目标，跳过预扫", t.ID)
 		return
 	}
 	gw := s.llmHost()
@@ -172,6 +199,7 @@ func (s *Server) prescanTask(ctx context.Context, t *Task) {
 		kept = append(kept, c)
 	}
 	if len(kept) == 0 {
+		s.prescanLog(t, "prescan", "预扫跳过：全部目标都被拦截规则或 LLM 网关过滤")
 		return
 	}
 
@@ -195,13 +223,31 @@ func (s *Server) prescanTask(ctx context.Context, t *Task) {
 			log.Printf("[prescan] task %s: 资产发现失败（端口规格 %s）: %v", t.ID, g.portSpec, err)
 			continue
 		}
-		gapps, _ := scanner.AppDiscover(ctx, res.Services, scanner.AppDiscoverOptions{
+		// 应用层发现加整体超时：单服务候选多、探测慢时会把预扫拖到几十分钟
+		// （实测任务 #2136 卡在这里 2 分钟无进展、无扫描记录）。预扫只做初筛，
+		// 超时就带着已完成的部分往下走，POC 初筛不依赖它跑满。
+		appCtx, appCancel := context.WithTimeout(ctx, 90*time.Second)
+		gapps, _ := scanner.AppDiscover(appCtx, res.Services, scanner.AppDiscoverOptions{
 			MaxCandidates: 240, Concurrency: 8, Timeout: 8 * time.Second,
 			Logf: func(format string, args ...any) { log.Printf("[prescan "+t.ID+"] "+format, args...) },
 		})
+		if appCtx.Err() != nil {
+			s.prescanLog(t, "prescan", "应用层发现超过 90 秒，已截断并按当前结果继续（不影响后续 POC 初筛）")
+		}
+		appCancel()
 		mergeDiscoverResults(merged, res)
 		apps = append(apps, gapps...)
 		allTargets = append(allTargets, targets...)
+	}
+
+	// 解析失败的域名逐条播报：以前整批失败只打一条日志，用户看不出是哪个目标的问题。
+	if merged.Resolved != nil && len(merged.Resolved.Unresolved) > 0 {
+		names := make([]string, 0, len(merged.Resolved.Unresolved))
+		for host := range merged.Resolved.Unresolved {
+			names = append(names, host)
+		}
+		sort.Strings(names)
+		s.prescanLog(t, "prescan", fmt.Sprintf("以下目标解析失败已跳过（不影响其余目标）：%s", strings.Join(names, ", ")))
 	}
 
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
@@ -214,10 +260,19 @@ func (s *Server) prescanTask(ctx context.Context, t *Task) {
 	templates := prescanTemplates(s.m.PG(), merged.Services, apps)
 	pocCandidates := 0
 	if len(templates) > 0 {
+		s.prescanLog(t, "prescan", fmt.Sprintf("POC 初筛开始：%d 个模板（指纹匹配 + dast 回退）", len(templates)))
 		nrun := scanner.RunNuclei(ctx, templates, prescanNucleiTargets(merged, allTargets, apps), scanner.NucleiOptions{
 			RateLimit: 100, Concurrency: 8, TimeoutSeconds: 120,
 		})
 		pocCandidates = prescanPersistCandidates(ctx, t, nrun.Results)
+		// 同步落一条漏扫记录（done 态、不进队列）：漏扫页面由此能看到任务创建
+		// 自动触发的 POC 初筛与命中明细，而不是只在任务探索图里留 fact。
+		s.prescanScanRecord(t, kept, len(templates), nrun.Results)
+	} else {
+		// 指纹没匹配到任何模板：整段 POC 初筛跳过。但记录必须留——否则用户看到
+		// 「任务建了、漏扫页什么都没有」，分不清是没跑还是跑了没命中。
+		s.prescanLog(t, "prescan", "POC 初筛跳过：指纹未匹配到可用模板（0 个模板），已记录本次结果")
+		s.prescanScanRecord(t, kept, 0, nil)
 	}
 
 	summary["poc_candidates"] = pocCandidates
@@ -332,9 +387,9 @@ func prescanTemplates(pg *db.DB, services []scanner.WebService, apps []scanner.A
 		techs = append(techs, tech)
 	}
 	sort.Strings(techs)
-	if len(techs) == 0 {
-		return nil
-	}
+	// 无指纹不再直接放弃：MatchTemplates 自带 dast 回退（反射型 SSTI/XSS 等无需
+	// 特定指纹的通用模板），与完整漏扫管线（scans.go selectTemplates）行为对齐。
+	// 此前 len(techs)==0 直接 return nil，指纹识别失败=预扫一个 POC 都不发。
 	metas, err := pg.ListEnabledPOCMetadata()
 	if err != nil {
 		return nil
@@ -461,6 +516,56 @@ func prescanPersistCandidates(ctx context.Context, t *Task, results []scanner.Nu
 		count++
 	}
 	return count
+}
+
+// prescanScanRecord writes the pre-scan POC pass into scan_tasks/scan_task_results
+// as one finished record, so the 漏扫 page shows every task-creation-triggered POC
+// run with its hit details. Best-effort: a bookkeeping failure only logs — the
+// prescan already served the planner, and a record-write error must not fail the task.
+func (s *Server) prescanScanRecord(t *Task, kept []seedTarget, templateCount int, results []scanner.NucleiResult) {
+	if s == nil || s.m == nil || s.m.PG() == nil || t == nil || len(kept) == 0 {
+		return
+	}
+	targets := make([]string, 0, len(kept))
+	for _, k := range kept {
+		targets = append(targets, k.rawURL)
+	}
+	summary := map[string]any{
+		"prescan":        true,
+		"task_id":        t.ID,
+		"templates":      templateCount,
+		"poc_candidates": len(results),
+		"note":           "任务创建自动预扫：命中为未验证候选，planner 验证后升级为发现",
+	}
+	rec, err := s.m.PG().InsertPrescanScanRecord(
+		fmt.Sprintf("任务 #%s 预扫 POC 初筛", t.ID), targets, summary)
+	if err != nil {
+		log.Printf("[prescan] task %s: 写入漏扫记录失败: %v", t.ID, err)
+		return
+	}
+	stored := 0
+	for _, res := range results {
+		sev := strings.ToLower(strings.TrimSpace(res.Severity))
+		if sev == "" {
+			sev = "info"
+		}
+		if _, err := s.m.PG().AddScanTaskResult(rec.ID, 0, db.ScanTaskResult{
+			TemplateID: res.TemplateID,
+			Name:       res.Name,
+			Severity:   sev,
+			Host:       res.Host,
+			MatchedAt:  res.MatchedAt,
+			Type:       res.Type,
+			Curl:       res.Curl,
+			Extracted:  res.Extracted,
+			Raw:        sanitizeNucleiRaw(res.Raw),
+		}); err != nil {
+			log.Printf("[prescan] task %s: 保存漏扫命中 %s 失败: %v", t.ID, res.TemplateID, err)
+			continue
+		}
+		stored++
+	}
+	s.prescanLog(t, "prescan", fmt.Sprintf("漏扫记录 #%d 已生成：模板 %d 个、命中 %d 条（未验证候选）", rec.ID, templateCount, stored))
 }
 
 // prescanClipPacket bounds one raw packet carried inside a candidate fact; the

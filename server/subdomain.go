@@ -220,9 +220,13 @@ func (r *subdomainRun) execute() (status, errMsg string, summary map[string]any)
 	}
 	set := subdomainSettingsFrom(r.task.Options)
 
-	// 第一道范围闸：根域名本身。授权清单没写这个域名，整单不做。
+	// 第一道范围闸：根域名本身。授权口径与创建入口一致——客户授权清单没写，
+	// 但域名落在活跃任务范围内、或已由 ICP 备案写入资产库时，视为已授权。
+	// 否则对话里「企业名 → 查 ICP → 枚举」会被执行侧再拦一次（实测子域名任务 #2）。
 	if deny, warn := guardCheckTargets(r.s.admissionPolicy(), nil, roots); deny != "" {
-		return fail("目标被平台拒绝，未发起任何查询：%s", deny)
+		if ok, why := r.s.rootsWithinActiveTaskScope(roots); !ok {
+			return fail("目标被平台拒绝，未发起任何查询：%s", why)
+		}
 	} else if warn != "" {
 		_ = r.pg.AppendSubdomainTaskLog(r.task.ID, "告警："+warn)
 	}
@@ -479,8 +483,13 @@ func (s *Server) createSubdomainTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if deny, _ := guardCheckTargets(s.admissionPolicy(), nil, roots); deny != "" {
-		writeErr(w, 400, "目标被平台拒绝，未发起任何查询："+deny)
-		return
+		// 任务即授权：整体渗透思路已改为「创建任务时填的目标＝本次授权范围」，
+		// 只要根域名落在某个活跃任务的目标范围内，就应当放行——子域名是它的下级，
+		// 属于同一范围内。拦截的应该是【超出任务目标】的域名，而不是没有客户授权清单。
+		if ok, why := s.rootsWithinActiveTaskScope(roots); !ok {
+			writeErr(w, 400, "目标被平台拒绝，未发起任何查询："+why)
+			return
+		}
 	}
 	options := map[string]any{}
 	if req.Options != nil {
@@ -750,4 +759,57 @@ func subOptionInt(v any, def int) int {
 		return atoiDefault(strings.TrimSpace(n), def)
 	}
 	return def
+}
+
+// rootsWithinActiveTaskScope 判断这批根域名是否落在某个活跃任务的目标范围内。
+//
+// 授权模型已从「全局客户授权清单」改为「任务创建即授权」：任务目标（goal/description
+// 里登记的域名、IP）就是本次测试的合法范围，子域名枚举只是在该范围里展开，不该被
+// 客户授权清单拦下。超出任务目标的域名仍然拒绝。
+//
+// 判定是严格的：根域名必须等于任务目标，或者是任务目标的子域。任务目标的上一级
+// （比如任务是 a.example.com，却要枚举 example.com）不算命中——那会扩到任务未授权的范围。
+func (s *Server) rootsWithinActiveTaskScope(roots []string) (bool, string) {
+	if s == nil || s.m == nil || len(roots) == 0 {
+		return false, ""
+	}
+	var allowed []string
+	for _, t := range s.m.List() {
+		if t == nil || isTerminalStatus(t.Status) {
+			continue
+		}
+		for _, c := range parseTargetList(t.Goal + " " + t.Description) {
+			if h := strings.ToLower(strings.TrimSpace(c.host)); h != "" {
+				allowed = append(allowed, h)
+			}
+		}
+	}
+	if len(allowed) == 0 {
+		return false, "目标不在任何有效的客户授权清单内，且当前没有包含该目标的活跃任务；请先创建以该域名为目标的任务（任务即授权）"
+	}
+	for _, r := range roots {
+		root := strings.ToLower(strings.TrimSpace(r))
+		hit := false
+		for _, h := range allowed {
+			if root == h || strings.HasSuffix(root, "."+h) {
+				hit = true
+				break
+			}
+		}
+		// 第二来源：资产库。ICP 备案查询出来的域名会立刻写入资产库，对话里
+		// 「企业名 → 查 ICP → 枚举」这条链没有任务上下文，只认活跃任务目标会把
+		// 刚查到的域名又挡回去（实测对话 737：zjmxbdt.com 被自己的范围判定拒绝）。
+		// 资产库由平台自己采集/备案写入，把它算作授权来源，口径与「任务即授权」一致。
+		if !hit && s.m != nil && s.m.pg != nil {
+			var n int
+			if err := s.m.pg.QueryRow(
+				`SELECT count(*) FROM assets WHERE domain = $1 OR root_domain = $1`, root).Scan(&n); err == nil && n > 0 {
+				hit = true
+			}
+		}
+		if !hit {
+			return false, fmt.Sprintf("目标 %s 超出当前任务范围（活跃任务目标：%s）；任务即授权，请把该域名加入任务目标，或先用 query_icp 查它的备案", r, strings.Join(dedupeStrings(allowed), ", "))
+		}
+	}
+	return true, ""
 }

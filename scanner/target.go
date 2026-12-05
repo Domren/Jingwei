@@ -219,6 +219,9 @@ type Resolved struct {
 	DomainsByIP map[string][]string `json:"domains_by_ip"`
 	Domains     []string            `json:"domains"`
 	FixedURLs   []string            `json:"fixed_urls"`
+	// Unresolved 记录解析失败的域名与原因。单个域名解析不了不该让整批目标失败
+	// （实测：3 个目标里 1 个域名不存在，导致预扫 0 服务、0 POC），调用方按需播报。
+	Unresolved map[string]string `json:"unresolved,omitempty"`
 }
 
 // Resolve expands CIDRs, resolves domains and returns a deduplicated IP set.
@@ -227,7 +230,10 @@ func Resolve(ctx context.Context, targets []Target, maxHosts int) (*Resolved, er
 	if maxHosts <= 0 {
 		maxHosts = 256
 	}
-	r := &Resolved{DomainsByIP: map[string][]string{}}
+	r := &Resolved{DomainsByIP: map[string][]string{}, Unresolved: map[string]string{}}
+	markUnresolved := func(host string, err error) {
+		r.Unresolved[host] = err.Error()
+	}
 	ipSeen := map[string]bool{}
 	addIP := func(ip, domain string) error {
 		if !ipSeen[ip] {
@@ -264,7 +270,8 @@ func Resolve(ctx context.Context, targets []Target, maxHosts int) (*Resolved, er
 					r.Domains = append(r.Domains, host)
 					ips, err := resolveHost(ctx, host)
 					if err != nil {
-						return nil, err
+						markUnresolved(host, err)
+						continue
 					}
 					for _, ip := range ips {
 						if err := addIP(ip, host); err != nil {
@@ -281,7 +288,8 @@ func Resolve(ctx context.Context, targets []Target, maxHosts int) (*Resolved, er
 			r.Domains = append(r.Domains, t.Host)
 			ips, err := resolveHost(ctx, t.Host)
 			if err != nil {
-				return nil, err
+				markUnresolved(t.Host, err)
+				continue
 			}
 			for _, ip := range ips {
 				if err := addIP(ip, t.Host); err != nil {
@@ -303,6 +311,15 @@ func Resolve(ctx context.Context, targets []Target, maxHosts int) (*Resolved, er
 	sort.Strings(r.IPs)
 	for ip := range r.DomainsByIP {
 		sort.Strings(r.DomainsByIP[ip])
+	}
+	// 全部域名都失败、且没有固定 URL/IP 可用 → 才算整体失败，错误里带上每个域名的原因。
+	if len(r.IPs) == 0 && len(r.FixedURLs) == 0 && len(r.Unresolved) > 0 {
+		parts := make([]string, 0, len(r.Unresolved))
+		for host, why := range r.Unresolved {
+			parts = append(parts, host+": "+why)
+		}
+		sort.Strings(parts)
+		return nil, fmt.Errorf("全部目标解析失败（%s）", strings.Join(parts, "；"))
 	}
 	return r, nil
 }

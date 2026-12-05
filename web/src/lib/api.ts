@@ -71,6 +71,7 @@ import type {
   GuardDenials,
   IntelligencePage,
   IntentAsset,
+  ICPQueryResult,
   InterceptApprovalFilter,
   InterceptApprovalRow,
   InterceptDetail,
@@ -1525,6 +1526,19 @@ export const api = {
   deletePoc: (id: number) => del<{ deleted: number }>(`/pocs/${id}`),
   runPocs: (input: { ids: number[]; targets: string[]; timeout_seconds?: number }) =>
     post<POCRunResponse>("/pocs/run", input),
+  syncNucleiPocs: () => post<{ started: boolean }>("/pocs/sync-nuclei", {}),
+  nucleiSyncStatus: () =>
+    get<{
+      running: boolean;
+      stage: string;
+      total: number;
+      imported: number;
+      dup: number;
+      failed: number;
+      started_at?: string;
+      finished_at?: string;
+      error?: string;
+    }>("/pocs/sync-nuclei"),
 
   // ---- LLM-free automated scanning ----
   scans: (params?: { limit?: number; offset?: number }) => {
@@ -1588,6 +1602,11 @@ export const api = {
     sp.set("limit", String(params?.limit ?? 500));
     return get<{ results: CredResult[]; total: number }>(`/credscan/tasks/${id}/results?${sp}`);
   },
+
+  // ---- ICP 查询 ----
+  // 企业名 → 工信部备案查询 → 备案记录/域名，命中的域名可直接进资产台账。
+  // 单次实测 8~50s（取决于滑块要试几次），批量请串行并留间隔。
+  icpQuery: (company: string) => post<ICPQueryResult>("/icp/query", { company }),
 
   // ---- 子域名枚举（C3）----
   subdomainOptions: () => get<SubdomainOptionsInfo>("/subdomain/options"),
@@ -1910,21 +1929,9 @@ export const api = {
     post<{ released: boolean; resource?: ManagedResource }>(`/managed-resources/${id}/release`, {}),
   auditLocalPorts: () => get<PortAuditResult>("/managed-resources/audit"),
 
-  // ---- LLM records ----
-  llmRecords: (params?: { model?: string; session?: string; task?: string; page?: number; size?: number }) => {
-    const sp = new URLSearchParams();
-    if (params?.model) sp.set("model", params.model);
-    if (params?.session) sp.set("session", params.session);
-    if (params?.task) sp.set("task", params.task);
-    if (params?.page !== undefined) sp.set("page", String(params.page));
-    sp.set("size", String(params?.size ?? 50));
-    return get<{ records: LLMRecordItem[]; total: number }>(`/llm/records?${sp}`);
-  },
-  llmRecordDetail: (id: number) => get<LLMRecordDetail>(`/llm/records/${id}`),
-  llmTasks: () => get<{ tasks: LLMTask[] }>(`/llm/records/tasks`),
-  llmRecordsDeleteTask: (task: string) => del<{ deleted: number }>(`/llm/records?task=${encodeURIComponent(task)}`),
-  // 按模型聚合本任务的 token 用量（来自常开的 llm_usage 计量账本，逐次调用精确，
-  // per-agent 绑定 / 轮询 / 中断消耗都覆盖）。
+  // LLM 录制（列表/详情/按任务删除）已随功能下线移除。
+  // 按模型聚合本任务的 token 用量：来自常开的 llm_usage 计量账本（逐次调用精确，
+  // per-agent 绑定 / 轮询 / 中断消耗都覆盖），与录制开关无关，因此保留。
   tokensByModel: (task: string) =>
     get<{ models: ModelTokenStat[] }>(`/llm/records/by-model?task=${encodeURIComponent(task)}`),
 
@@ -1954,7 +1961,16 @@ export const api = {
     );
   },
   deleteReportTemplate: (id: number) => del<{ deleted: boolean }>(`/report-templates/${id}`),
-  vulnReports: () => get<{ reports: VulnReport[] }>("/vuln-reports"),
+  // 分页：不传 size 时后端返回全量（兼容旧调用）。
+  vulnReports: (params?: { page?: number; size?: number }) => {
+    const sp = new URLSearchParams();
+    if (params?.page !== undefined) sp.set("page", String(params.page));
+    if (params?.size !== undefined) sp.set("size", String(params.size));
+    const q = sp.toString();
+    return get<{ reports: VulnReport[]; total?: number; page?: number; size?: number }>(
+      "/vuln-reports" + (q ? "?" + q : ""),
+    );
+  },
   vulnReport: (id: number) => get<VulnReport>(`/vuln-reports/${id}`),
   createVulnReport: (input: { name: string; template_id?: number | null; finding_ids: number[] }) =>
     post<VulnReport>("/vuln-reports", input),

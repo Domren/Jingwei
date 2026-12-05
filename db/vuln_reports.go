@@ -201,3 +201,121 @@ func (d *DB) DeleteVulnReport(id int64) error {
 	}
 	return nil
 }
+
+// ListVulnReportsPage 分页列报告（updated_at 倒序），供列表页翻页用。
+// limit<=0 时退回全量，保证老调用方（导出/内部）行为不变。
+func (d *DB) ListVulnReportsPage(limit, offset int) ([]*VulnReport, error) {
+	if limit <= 0 {
+		return d.ListVulnReports()
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	rows, err := d.Query(`SELECT `+vulnReportCols+` FROM vuln_reports ORDER BY updated_at DESC LIMIT $1 OFFSET $2`, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*VulnReport{}
+	for rows.Next() {
+		r, err := scanVulnReport(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// CountVulnReports 报告总数，配合分页算页数。
+func (d *DB) CountVulnReports() (int, error) {
+	var n int
+	err := d.QueryRow(`SELECT count(*) FROM vuln_reports`).Scan(&n)
+	return n, err
+}
+
+// ArchiveUnassignedFindings 把所有「还没被任何报告收录」的有效发现追加到名为
+// autoName 的报告里（不存在则创建）。返回本次新归档的条数。
+//
+// 目的：LLM 查出来的漏洞默认就该出现在漏洞报告栏，不该让用户先去发现页手工勾选。
+// 这里用「懒归档」——列表页请求时顺带补齐，因此不需要在每条 finding 的写入路径
+// 上挂勾子（那条链有 8+ 个调用点，侵入太大）。
+//
+// 误报/忽略/重复三类不进报告：报告是交付物，把噪音写进去只会让人重看一遍。
+func (d *DB) ArchiveUnassignedFindings(autoName string) (int, error) {
+	covered := map[int64]bool{}
+	rrows, err := d.Query(`SELECT finding_ids FROM vuln_reports`)
+	if err != nil {
+		return 0, err
+	}
+	for rrows.Next() {
+		var raw []byte
+		if err := rrows.Scan(&raw); err != nil {
+			rrows.Close()
+			return 0, err
+		}
+		var ids []int64
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &ids)
+		}
+		for _, id := range ids {
+			covered[id] = true
+		}
+	}
+	if err := rrows.Err(); err != nil {
+		rrows.Close()
+		return 0, err
+	}
+	rrows.Close()
+
+	frows, err := d.Query(`
+SELECT id FROM findings
+WHERE status NOT IN ('false_positive','ignored','duplicate')
+ORDER BY id`)
+	if err != nil {
+		return 0, err
+	}
+	var add []int64
+	for frows.Next() {
+		var id int64
+		if err := frows.Scan(&id); err != nil {
+			frows.Close()
+			return 0, err
+		}
+		if !covered[id] {
+			add = append(add, id)
+		}
+	}
+	if err := frows.Err(); err != nil {
+		frows.Close()
+		return 0, err
+	}
+	frows.Close()
+	if len(add) == 0 {
+		return 0, nil
+	}
+
+	// 找同名自动汇总报告；有多条时取最早的一条，避免越滚越多。
+	var rid int64
+	var curRaw []byte
+	err = d.QueryRow(`SELECT id, finding_ids FROM vuln_reports WHERE name=$1 ORDER BY id LIMIT 1`, autoName).Scan(&rid, &curRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, cerr := d.CreateVulnReport(autoName, nil, add); cerr != nil {
+			return 0, cerr
+		}
+		return len(add), nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var cur []int64
+	if len(curRaw) > 0 {
+		_ = json.Unmarshal(curRaw, &cur)
+	}
+	merged := append(cur, add...)
+	mergedJSON, _ := json.Marshal(merged)
+	if _, uerr := d.Exec(`UPDATE vuln_reports SET finding_ids=$2::jsonb, updated_at=now() WHERE id=$1`, rid, string(mergedJSON)); uerr != nil {
+		return 0, uerr
+	}
+	return len(add), nil
+}

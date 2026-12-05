@@ -163,7 +163,19 @@ func AppDiscover(ctx context.Context, services []WebService, opts AppDiscoverOpt
 			opts.Logf("%s 应用层发现：子路径系统 %d 个", svc.URL, len(sys))
 		}()
 	}
-	wg.Wait()
+	// 不在 wg.Wait() 上无限等：某个服务的探测挂住（对端不关连接、慢速响应）时，
+	// 预扫会永远停在这一步且没有任何日志（实测任务 #2136）。ctx 到期就带着已完成
+	// 的部分返回，挂住的 goroutine 随 ctx 取消自然结束。
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		opts.Logf("应用层发现被取消（%v），返回已完成的 %d 个系统", ctx.Err(), len(out))
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].URL < out[j].URL })
 	return out, nil
 }

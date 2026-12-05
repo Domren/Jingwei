@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Domren/jingwei/db"
@@ -103,13 +104,58 @@ func (s *Server) deleteReportTemplate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"deleted": true})
 }
 
+// autoReportName 是懒归档的落点：LLM 查出来的漏洞默认收进这份报告，
+// 用户在「漏洞报告」栏打开就能看到，不必先去发现页手工勾选。
+const autoReportName = "自动汇总（未归档发现）"
+
+// autoArchiveAt 记录上次自动归档时间（unix 秒），30 秒内不重复扫，
+// 避免每次列表请求都全表比对 finding。
+var autoArchiveAt atomic.Int64
+
 func (s *Server) listVulnReports(w http.ResponseWriter, r *http.Request) {
-	items, err := s.m.pg.ListVulnReports()
+	// 懒归档：把还没进任何报告的有效发现收进「自动汇总」报告。
+	// 失败不阻断列表（只是少了自动归档，用户仍可手工建报告）。
+	if now := time.Now().Unix(); now-autoArchiveAt.Load() > 30 {
+		autoArchiveAt.Store(now)
+		if n, err := s.m.pg.ArchiveUnassignedFindings(autoReportName); err != nil {
+			log.Printf("[vuln-report] 自动归档失败: %v", err)
+		} else if n > 0 {
+			log.Printf("[vuln-report] 自动归档 %d 条发现到「%s」", n, autoReportName)
+		}
+	}
+
+	// 分页：?page=1&size=20。size<=0 表示全量（兼容不传参的旧调用方）。
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	size, _ := strconv.Atoi(r.URL.Query().Get("size"))
+	if page < 1 {
+		page = 1
+	}
+	if size < 0 {
+		size = 0
+	}
+	if size > 200 {
+		size = 200
+	}
+
+	var (
+		items []*db.VulnReport
+		total int
+		err   error
+	)
+	if size == 0 {
+		items, err = s.m.pg.ListVulnReports()
+		total = len(items)
+	} else {
+		items, err = s.m.pg.ListVulnReportsPage(size, (page-1)*size)
+		if err == nil {
+			total, err = s.m.pg.CountVulnReports()
+		}
+	}
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"reports": items})
+	writeJSON(w, 200, map[string]any{"reports": items, "total": total, "page": page, "size": size})
 }
 
 func (s *Server) getVulnReport(w http.ResponseWriter, r *http.Request) {

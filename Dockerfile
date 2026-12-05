@@ -52,6 +52,21 @@ RUN curl -fsSL --connect-timeout 8 --max-time 300 "https://github.com/projectdis
     && chmod +x /usr/local/bin/nuclei \
     && rm -f /tmp/nuclei.zip \
     && nuclei -version
+# nuclei 官方模板库：随镜像预置一份快照。POC 库的「同步 nuclei 库」按钮优先导入
+# /opt/nuclei-templates，不再运行时从 GitHub 拉 20MB——国内链路实测只有 ~19KB/s，
+# 按钮会卡在「下载模板库」十几分钟然后超时。构建期由 CI/代理网络下载一次即可。
+ARG NUCLEI_TEMPLATES_REF=main
+RUN curl -fsSL --connect-timeout 10 --max-time 600 \
+      "https://codeload.github.com/projectdiscovery/nuclei-templates/zip/refs/heads/${NUCLEI_TEMPLATES_REF}" \
+      -o /tmp/nuclei-templates.zip \
+    || curl -fsSL --connect-timeout 10 --max-time 600 \
+      "https://gh-proxy.com/https://codeload.github.com/projectdiscovery/nuclei-templates/zip/refs/heads/${NUCLEI_TEMPLATES_REF}" \
+      -o /tmp/nuclei-templates.zip \
+    && mkdir -p /opt/nuclei-templates \
+    && unzip -q /tmp/nuclei-templates.zip -d /tmp/ntpl \
+    && cp -a /tmp/ntpl/nuclei-templates-*/. /opt/nuclei-templates/ \
+    && rm -rf /tmp/nuclei-templates.zip /tmp/ntpl \
+    && find /opt/nuclei-templates -name '*.yaml' | wc -l
 # sqlmap / dalfox：SQL 注入与 XSS 的专项验证器（Jingwei 二开新增）。深度任务的
 # sqli_probe / xss_probe 用它们替代 POC 模板下结论，镜像缺件时任务会直接报「未安装」。
 # sqlmap 走 pip（基础镜像就是 python）；dalfox 官方只发二进制包。

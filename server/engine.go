@@ -11,12 +11,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Autumn-27/norma/harness"
+	"github.com/Autumn-27/norma/llm"
 	"github.com/Domren/jingwei/agent"
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/intercept"
 	"github.com/Domren/jingwei/llmrec"
-	"github.com/Autumn-27/norma/harness"
-	"github.com/Autumn-27/norma/llm"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -213,6 +213,11 @@ func (e *Engine) plannerRoundNo(taskID string) int {
 // 不该把重启前的失败序列继续算在退避里（否则「修好端点后重启」仍要被退避挡住）。
 
 // bumpConsecutiveFail 记一次失败轮并返回连续失败数。
+// maxPlannerConsecutiveFail 是规划连续失败的硬上限：到点即停任务并释放并发槽。
+// 取 5 是因为已有的退避阶梯在前几轮已经覆盖了「临时抖动」，再往后基本都是配置或
+// 上游故障，继续重试只会占着槽位。
+const maxPlannerConsecutiveFail = 5
+
 func (e *Engine) bumpConsecutiveFail(taskID string) int {
 	v, _ := e.consecutiveFail.LoadOrStore(taskID, new(int32))
 	return int(atomic.AddInt32(v.(*int32), 1))
@@ -1219,6 +1224,20 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			// 同一个坏端点每 20–30 秒轰一轮。这里记连续失败并退避，退避期内的心跳
 			// 唤醒直接跳过（不消耗 LLM 调用）。
 			n := e.bumpConsecutiveFail(t.ID)
+			// 连续失败到上限就停：不退避重试了。LLM 配置错 / 上游 502 这类问题不会
+			// 靠重试自愈，而任务一直挂着会占满并发槽（workers=3），后面新建的任务
+			// 全卡在 admitTask 里、连预扫都进不去（实测：一个 502 的 provider 堵死三个槽）。
+			if n >= maxPlannerConsecutiveFail {
+				e.emitActivity(t, db.Activity{Worker: "planner", Kind: "text",
+					Summary: fmt.Sprintf("LLM 连续失败 %d 轮（最后一次: %v），任务已停止以免占住并发槽。请检查「设置 · LLM」的模型配置与上游可用性", n, err)})
+				log.Printf("[planner] task %s 连续失败 %d 轮，标记 failed 释放并发槽: %v", t.ID, n, err)
+				if e.m != nil {
+					_ = e.m.SetTaskStatus(t.ID, "failed")
+				}
+				e.clearConsecutiveFail(t.ID)
+				e.EndLLMCall(t.ID)
+				return
+			}
 			if d := e.plannerBackoff(t.ID, n); d > 0 {
 				e.emitActivity(t, db.Activity{Worker: "planner", Kind: "text",
 					Summary: fmt.Sprintf("规划连续失败 %d 轮，退避 %s 后重试", n, d.Round(time.Second))})

@@ -20,6 +20,7 @@ import (
 // persisted exactly like the scan pipeline) and waits for its result.
 func (s *Server) deepTools() []actool.CoreTool {
 	return append([]actool.CoreTool{
+		s.toolRunAutomatedScan(),
 		s.toolVerifyVulnerability(),
 		s.toolExploitVulnerability(),
 		s.toolVerifySQLI(),
@@ -30,7 +31,7 @@ func (s *Server) deepTools() []actool.CoreTool {
 		s.toolWebshellRegister(),
 		s.toolGetDeepTask(),
 		s.toolSolveSliderCaptcha(),
-	}, append(s.credscanTools(), append(s.intranetTools(), s.resourceTools()...)...)...)
+	}, append(s.credscanTools(), append(s.intranetTools(), append(s.icpTools(), s.resourceTools()...)...)...)...)
 }
 
 type deepToolInput struct {
@@ -257,6 +258,22 @@ func (s *Server) toolWAFBypass() actool.CoreTool {
 			"wait_seconds": map[string]any{"type": "integer", "description": "等待秒数，默认 120，最大 600"},
 		}, "target"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			// 死磕护栏：同目标同路径 30 分钟内最多 2 次。WAF 绕过是典型的
+			// 「再试一次就好了」陷阱，靠 agent 自觉收不住，这里硬拦。
+			var a struct {
+				Target string `json:"target"`
+				Path   string `json:"path"`
+			}
+			_ = json.Unmarshal(in, &a)
+			if strings.TrimSpace(a.Target) != "" {
+				if ok, used, wait := wafGuard.AllowWAFBypass(a.Target, a.Path); !ok {
+					return actool.Errorf(fmt.Sprintf(
+						"该目标同路径已尝试 %d 次 WAF 绕过（上限 %d 次 / 30 分钟），本次不再执行。"+
+							"建议：把 WAF 拦截情况记进发现或任务日志，转向其他路径/参数/子域；"+
+							"确需强制重试请等 %d 分钟，或由人工在界面里操作。",
+						used, maxWAFBypassPerTarget, int(wait.Minutes())+1)), nil
+				}
+			}
 			return s.runDeepTool(ctx, in, db.DeepTaskWAFBypass)
 		})
 }

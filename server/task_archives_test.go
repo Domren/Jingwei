@@ -57,6 +57,11 @@ func TestTaskArchiveAPIQueueListAndLimits(t *testing.T) {
 	if err := m.pg.SetPaused(taskID, true); err != nil {
 		t.Fatal(err)
 	}
+	// 并发上限默认开启后，任务可能已被排队；归档要求既暂停又不在队列里。
+	// 只清排队标记，不启动任务。
+	if err := m.DequeueTask(task.ID, false); err != nil {
+		t.Fatal(err)
+	}
 	recorder = request(http.MethodPost, "/api/tasks/"+task.ID+"/archive", "{}")
 	if recorder.Code != http.StatusAccepted {
 		t.Fatalf("archive queue status=%d body=%s", recorder.Code, recorder.Body.String())

@@ -51,6 +51,8 @@ type Server struct {
 	resourceMgr *resourceManager
 	// tunnels 记着「哪条隧道上现在有几个重任务在跑」，是 F6 并发预算的占用表。
 	tunnels *tunnelBudget
+	// pocSync 是 nuclei 官方模板库同步的进程内状态（单任务、可轮询）。
+	pocSync *pocSyncState
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
@@ -198,6 +200,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	m.pg.UseSealKeys(key, prevKey, rotatedAt)
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key,
+		pocSync:    &pocSyncState{},
 		jwtKeyPrev: prevKey, jwtRotatedAt: rotatedAt, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
@@ -563,6 +566,9 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	// chat agent serves MANY custom agents by key → it holds the GLOBAL opts
 	// (backend/key) and gates Enabled per-conversation-agent at Chat time. 对话始终用激活配置。
 	s.chatAgent = agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, win) // chat page runner
+	// 对话也要能走「企业名 → 备案域名 → 子域名 → 扫描」：把平台侦察工具注入进去，
+	// 否则对话只有 Bash/Read，遇到企业名只能手写查询或凭印象编域名。
+	s.chatAgent.SetHostTools(s.chatReconTools())
 	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	s.chatAgent.SetWebSearch(s.m.WebSearchOpts())
 	s.chatAgent.SetGuard(s.chatGuard())
@@ -724,6 +730,7 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	}
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
+	ca.SetHostTools(s.chatReconTools())
 	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
@@ -962,6 +969,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/pocs/stats", s.pgPOCStats)
 	mux.HandleFunc("POST /api/pocs", s.pgCreatePOC)
 	mux.HandleFunc("POST /api/pocs/run", s.pgRunPOCs)
+	mux.HandleFunc("POST /api/pocs/sync-nuclei", s.pgSyncNucleiPOCs)
+	mux.HandleFunc("GET /api/pocs/sync-nuclei", s.pgNucleiSyncStatus)
 	mux.HandleFunc("GET /api/pocs/{id}", s.pgGetPOC)
 	mux.HandleFunc("PATCH /api/pocs/{id}", s.pgUpdatePOC)
 	mux.HandleFunc("DELETE /api/pocs/{id}", s.pgDeletePOC)
@@ -978,6 +987,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/scans/{id}/results", s.listScanTaskResults)
 	mux.HandleFunc("GET /api/scans/{id}/auto", s.getScanAuto)
 	mux.HandleFunc("GET /api/scans/{id}/diff", s.scanDiffHandler)
+
+	// ICP 备案资产测绘：企业名称 → 工信部备案查询 → 域名/IP（agent 工具 query_icp 与预扫回退共用）
+	mux.HandleFunc("POST /api/icp/query", s.icpQueryHandler)
 
 	// 弱口令检测（独立模块）：任务、结果与协议目录
 	mux.HandleFunc("GET /api/credscan/protocols", s.credProtocols)
@@ -2028,7 +2040,11 @@ func (s *Server) seed(t *Task, text string) {
 		log.Printf("[seed] task %s: 未能从 %q 解析出目标 host/IP，不创建站点（请手动配置 scope）", t.ID, text)
 		// 页面要能看到「为什么没动」：目标写成单位名称或纯说明文字时，
 		// 任务会建成功但一个主机都解析不出来，此前只有日志里有痕迹。
-		s.prescanLog(t, "seed", "目标解析失败：请填域名、IP 或完整 URL（一行一个），不要填单位名称或说明文字")
+		if len(extractCompanyNames(text)) > 0 {
+			s.prescanLog(t, "seed", "目标未解析出域名/IP，但检测到企业名称：预扫阶段将自动做 ICP 备案资产测绘（需已配置 icp_ocr_url）")
+		} else {
+			s.prescanLog(t, "seed", "目标解析失败：请填域名、IP 或完整 URL（一行一个），不要填说明文字")
+		}
 		return
 	}
 	as := s.m.Assets()
@@ -4103,8 +4119,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"passive_leads_enabled":    s.m.PassiveLeadsEnabled(),
 		"python_interpreter":       strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
 		"workers":                  s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
-		"task_concurrency_enabled": concOn,                      // 任务并发上限开关(默认关)
-		"task_concurrency_limit":   concLimit,                   // 同时运行任务上限(开启后默认5)
+		"task_concurrency_enabled": concOn,                      // 任务并发上限开关(默认开)
+		"task_concurrency_limit":   concLimit,                   // 同时运行任务上限(默认 2)
 		// 隧道/代理并发预算(F6)：同一条隧道上同时允许几个重任务，以及隧道内单次运行的
 		// 并发上限。默认开——一条 chisel/ssh 通道被 200 个并发拨号塞爆之后，报出来的
 		// 「端口不开 / POC 不命中」已经不是目标的结论，而是通道的结论。
@@ -4130,6 +4146,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
 		// 确定性目标防护(范围/资产拦截)的运行时模式；敏感信息外防始终开启。
 		"guard_enforcement": s.guardEnforcement(),
+		// ICP 备案资产测绘：点选验证码外部 OCR 服务地址(空=未配置,备案查询会明确报错)。
+		"icp_ocr_url": icpOCRURL(s.m.pg),
 	}
 }
 
@@ -4229,10 +4247,25 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
 		// 运行时目标防护模式:off|warn|strict。每 5 秒重新读取，无需重建 agent。
 		GuardEnforcement *string `json:"guard_enforcement"`
+		// ICP 备案查询的点选验证码外部 OCR 服务地址；null=不改，""=清空。
+		ICPOCRURL *string `json:"icp_ocr_url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	if req.ICPOCRURL != nil {
+		v := strings.TrimSpace(*req.ICPOCRURL)
+		if v != "" {
+			if u, err := url.Parse(v); err != nil || u.Scheme == "" || u.Host == "" {
+				writeErr(w, 400, "icp_ocr_url 必须是形如 http://host:port/ocr 的服务地址")
+				return
+			}
+		}
+		if err := s.m.pg.SetSetting(settingICPOCRURL, v); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
 	}
 	if req.GuardEnforcement != nil {
 		mode := normalizeGuardMode(*req.GuardEnforcement, "")

@@ -168,6 +168,7 @@ func jsonObject(v map[string]any) string {
 }
 
 // CreateScanTask inserts a queued scan task.
+// CreateScanTask inserts one queued scan task for the scan manager to run.
 func (d *DB) CreateScanTask(in ScanTaskInput) (*ScanTask, error) {
 	if in.RateLimit <= 0 {
 		in.RateLimit = 50
@@ -188,6 +189,24 @@ RETURNING `+scanTaskCols,
 		in.Ports, in.MinSeverity, in.Fingerprint, in.CreateFindings,
 		in.WebshellInject, jsonObject(in.WebshellParams), strings.TrimSpace(in.Proxy),
 		in.RateLimit, in.Concurrency, in.TimeoutSeconds)
+	return scanOneScanTask(row)
+}
+
+// InsertPrescanScanRecord writes one already-finished scan_tasks row for a task
+// creation's pre-scan POC pass, so the 漏扫 page shows what ran. The row lands
+// directly in done state — it never enters the queue, so the scan manager will
+// not re-run the full pipeline on the same targets (no duplicate scanning).
+func (d *DB) InsertPrescanScanRecord(name string, targets []string, summary map[string]any) (*ScanTask, error) {
+	row := d.QueryRow(`
+INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
+                       create_findings, webshell_inject, webshell_params, proxy,
+                       rate_limit, concurrency, timeout_seconds,
+                       status, stage, summary, started_at, finished_at)
+VALUES ($1, $2::jsonb, 'auto', '[]'::jsonb, 'web', '', true,
+        false, false, '{}'::jsonb, '', 100, 8, 120,
+        'done', 'done', $3::jsonb, now(), now())
+RETURNING `+scanTaskCols,
+		strings.TrimSpace(name), jsonStringArray(targets), jsonObject(summary))
 	return scanOneScanTask(row)
 }
 
