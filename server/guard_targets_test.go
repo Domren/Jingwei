@@ -129,8 +129,8 @@ func TestScanCreateAllowsTargetOutsideAuthorization(t *testing.T) {
 	})
 	rec := httptest.NewRecorder()
 	s.createScanTask(rec, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(raw)))
-	if rec.Code != 200 {
-		t.Fatalf("任务即授权：不在授权清单内的目标也应创建成功，实际 %d %s", rec.Code, rec.Body.String())
+	if rec.Code != 201 {
+		t.Fatalf("任务即授权：不在授权清单内的目标也应创建成功（201 Created），实际 %d %s", rec.Code, rec.Body.String())
 	}
 	var n int
 	if err := pg.QueryRow(`SELECT count(*) FROM scan_tasks WHERE name='范围外扫描'`).Scan(&n); err != nil || n != 1 {

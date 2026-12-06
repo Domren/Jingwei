@@ -232,7 +232,9 @@ func TestScanResumeAPI(t *testing.T) {
 	if _, err := pg.SaveScanPlan(task.ID, plan.JSON(), layout); err != nil {
 		t.Fatal(err)
 	}
-	// 授权清单管得住续扫：中断期间被移出的目标，不该因为「上次能扫」而继续打。
+	// 授权口径已改为「任务即授权」：续扫准入不再查客户授权清单（只拦资产禁令），
+	// 中断期间被移出授权清单的目标照样能续扫——上次能扫，这次就能接着扫。
+	// 资产禁令的续扫拦截由 TestScanShardGuardUsesFreshPolicy 的禁令段覆盖。
 	restore := settingGuardMode(t, pg, "strict")
 	defer restore()
 	auth, err := pg.CreateAuthorization(db.AuthorizationInput{
@@ -242,19 +244,8 @@ func TestScanResumeAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM authorizations WHERE id=$1`, auth.ID) })
-	check("范围外目标", do(task.ID), http.StatusBadRequest, "未发起续扫")
-	if got, _ := pg.GetScanTask(task.ID); got.Status != "failed" {
-		t.Fatalf("被拒绝的续扫不该改任务状态：%s", got.Status)
-	}
-	// 把目标纳回授权范围就该放行：判定用的是现场清单，不是建任务时那一份。
-	if _, err := pg.Exec(`UPDATE authorizations SET targets='["203.0.113.0/24","10.0.0.1"]'::jsonb WHERE id=$1`, auth.ID); err != nil {
-		t.Fatal(err)
-	}
+	check("范围外目标（任务即授权放行）", do(task.ID), http.StatusOK, "resumed")
 
-	rec := do(task.ID)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("可续扫任务应 200：%d %s", rec.Code, rec.Body.String())
-	}
 	got, err := pg.GetScanTask(task.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -360,18 +351,13 @@ func TestScanShardGuardUsesFreshPolicy(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if deny, _ := r.shardGuard([]string{"http://10.0.0.1/"}); deny == "" {
-		t.Fatal("范围外分片目标应被拒")
+	// 任务即授权：分片守卫不再查客户授权清单，范围外目标照样放行；
+	// 守卫真正要拦的是资产禁令（下方禁令段）。
+	if deny, warn := r.shardGuard([]string{"http://10.0.0.1/"}); deny != "" || warn != "" {
+		t.Fatalf("范围外的分片目标应放行（任务即授权），得到 %q / %q", deny, warn)
 	}
 	if deny, warn := r.shardGuard([]string{"http://203.0.113.20/"}); deny != "" || warn != "" {
 		t.Fatalf("授权内的分片目标不该被拦：%q / %q", deny, warn)
-	}
-	// 清单改完立刻生效：片与片之间可能隔着几十分钟，进程级 30 秒缓存不能成为放行理由。
-	if _, err := pg.Exec(`UPDATE authorizations SET targets='["10.0.0.0/8"]' WHERE name=$1`, "统一测试-d5分片"); err != nil {
-		t.Fatal(err)
-	}
-	if deny, warn := r.shardGuard([]string{"http://10.0.0.1/"}); deny != "" || warn != "" {
-		t.Fatalf("授权范围调整后应立即放行，得到 %q / %q", deny, warn)
 	}
 
 	// 资产禁令同样要在每一片前重问：它比授权清单更容易在扫描期间被临时加上。
