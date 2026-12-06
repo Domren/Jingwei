@@ -370,6 +370,16 @@ export const api = {
   // ---- tasks ----
   tasks: () =>
     get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
+    // 全局追踪：渗透任务 + POC 漏扫批次 + 子域名枚举的聚合快照（首页 5s 轮询）。
+    overview: () =>
+      get<{
+        ts: number;
+        server: { version: string; uptime_secs: number };
+        tasks: { items: Task[]; counts: Record<string, number> };
+        scans: { items: ScanTask[]; counts: Record<string, number> };
+        subdomains: { items: SubdomainTask[]; counts: Record<string, number> };
+      }>("/overview"),
+
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
   createTask: (input: {
     name?: string;

@@ -26,6 +26,9 @@ import (
 )
 
 const (
+	// maxParallelScans 是扫描任务的并行上限：批量漏扫（上百个批次）靠它把总时长
+	// 从串行的几十小时压到几小时。每批内部仍有自己的探测/nuclei 并发，这里控制的是批次级。
+	maxParallelScans     = 8
 	maxScanTargets       = 100
 	maxScanPOCs          = 2000
 	maxAutoTemplates     = 500
@@ -59,6 +62,9 @@ func appSourceRank(source string) int {
 // are persisted in PostgreSQL, so queued work survives a restart and a single
 // executor keeps network load predictable.
 type scanManager struct {
+	// parallelSem 限制同时执行的扫描任务数（直连任务唯一的并发闸）。
+	parallelSem chan struct{}
+
 	s    *Server
 	wake chan struct{}
 
@@ -67,7 +73,8 @@ type scanManager struct {
 }
 
 func newScanManager(s *Server) *scanManager {
-	return &scanManager{s: s, wake: make(chan struct{}, 1), cancel: map[int64]context.CancelFunc{}}
+	return &scanManager{
+		parallelSem: make(chan struct{}, maxParallelScans), s: s, wake: make(chan struct{}, 1), cancel: map[int64]context.CancelFunc{}}
 }
 
 func (m *scanManager) start(ctx context.Context) {
@@ -96,6 +103,9 @@ func (m *scanManager) loop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		// 批量漏扫一次会建上百个扫描任务，串行跑不完（126 批 × 每批十几分钟）。
+		// 改为并行：把队列里现在能认领的任务全部发出，同时最多 maxParallelScans
+		// 个在跑，其余等名额。直连任务不走隧道名额，这里就是唯一的并发闸。
 		for {
 			task, budget, err := m.claimNext()
 			if err != nil {
@@ -105,7 +115,11 @@ func (m *scanManager) loop(ctx context.Context) {
 			if task == nil {
 				break
 			}
-			m.run(ctx, task, budget)
+			m.parallelSem <- struct{}{}
+			go func(t *db.ScanTask, b proxyBudget) {
+				defer func() { <-m.parallelSem }()
+				m.run(ctx, t, b)
+			}(task, budget)
 		}
 		select {
 		case <-ctx.Done():
@@ -257,9 +271,9 @@ func (r *scanRun) execute() (status, stage, errMsg string, summary map[string]an
 	if reason, blocked := scanTargetBlockReason(rules, targets); blocked {
 		return "failed", "failed", "目标命中资产拦截规则，已拒绝扫描：" + reason, summary
 	}
-	// 资产禁令之外还要过客户授权清单（F4）：这一层此前只挂在 agent 工具与内网执行上，
-	// 从漏扫页建的任务绕过它（见 guard_targets.go）。
-	if deny, warn := r.s.guardInputTargets(targets); deny != "" {
+	// 授权口径：漏扫任务即授权，目标清单就是本次范围（与创建侧 guardScanTargets 一致），
+	// 客户授权清单不再作为执行前置；资产禁令（block 规则）仍生效。
+	if deny, warn := r.s.guardScanTargets(targets); deny != "" {
 		r.logf("guard", "目标被平台拒绝，未发起扫描：%s", deny)
 		return "failed", "failed", "目标被平台拒绝，未发起扫描：" + deny, summary
 	} else if warn != "" {
@@ -585,8 +599,8 @@ func (r *scanRun) shardGuard(targets []string) (deny, warn string) {
 	if reason, blocked := scanTargetBlockReason(rules, pt); blocked {
 		return "目标命中资产拦截规则：" + reason, ""
 	}
-	// 走进程级同一个判断（同样是现场读清单），续扫与新建任务不会给出两种答案。
-	return r.s.guardInputTargets(pt)
+	// 走与创建/执行同一套「任务即授权」判断（现场读资产禁令），口径不会分叉。
+	return r.s.guardScanTargets(pt)
 }
 
 // runNucleiStaged 按布局逐片执行 nuclei，并把每片的结果当场落库、当场记进度：
@@ -2296,6 +2310,33 @@ func (s *Server) listScanTasks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"scans": tasks, "total": total})
 }
 
+// guardScanTargets 是 POC 漏扫的授权闸：只拦平台资产禁令（block 规则），
+// 客户授权清单与任务范围都不作为前置——漏扫任务的目标清单就是本次授权范围。
+func (s *Server) guardScanTargets(targets []scanner.Target) (deny, warn string) {
+	urls, hosts, err := guardProbeTargets(targets)
+	if err != nil {
+		return err.Error(), ""
+	}
+	if s.m == nil || s.m.pg == nil || len(urls)+len(hosts) == 0 {
+		return "", ""
+	}
+	domains, ips := splitTargetHosts(hosts)
+	blocks, err := s.m.pg.ListAssetInterceptRules()
+	if err != nil {
+		// 规则读不到时放行：漏扫是用户明确指定的目标清单，因内部故障全拒
+		// 会把批量任务整体堵死；资产禁令是运营配置的红线，通常为空。
+		log.Printf("[scan][guard] 读取资产拦截规则失败(放行): %v", err)
+		return "", ""
+	}
+	if len(blocks) == 0 {
+		return "", ""
+	}
+	if rule, matched, ok := db.MatchAssetInterceptRules(blocks, domains, ips, urls); ok {
+		return fmt.Sprintf("目标 %s %s，该资产被平台禁止测试", matched, rule.Reason()), ""
+	}
+	return "", ""
+}
+
 func (s *Server) createScanTask(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req db.ScanTaskInput
@@ -2329,9 +2370,10 @@ func (s *Server) createScanTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "目标展开后最多 256 个 IP，请缩小 CIDR 或减少目标")
 		return
 	}
-	// 客户授权清单在创建阶段就拒（与弱口令检测一致）：拒绝原因要点名是哪条授权不管用，
-	// 让人去补授权，而不是建一个跑一半失败的任务。
-	if deny, _ := s.guardInputTargets(targets); deny != "" {
+	// 授权口径：POC 漏扫任务本身即授权——调用方此刻指定的目标就是本次范围，
+	// 客户授权清单不再作为前置（批量漏扫上百个外网目标时逐条补授权不现实）。
+	// 平台资产禁令（block 规则）仍然生效，被禁资产照拦。
+	if deny, _ := s.guardScanTargets(targets); deny != "" {
 		writeErr(w, 400, "目标被平台拒绝，未创建任务："+deny)
 		return
 	}
@@ -2685,14 +2727,14 @@ func (s *Server) resumeScanTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "这条任务不可续扫：中断不在 POC 分片阶段（没有可接着跑的分片检查点），请用「重跑」重新开始")
 		return
 	}
-	// 准入时现场再问一次平台策略：中断期间授权清单可能被改过，被移出的目标应该在
-	// 这里就被拒，而不是排进队列后再失败一次、还占着一轮超时预算。
+	// 准入时现场再问一次平台策略（口径同创建/执行：只拦资产禁令）。中断期间被运营
+	// 列入资产禁令的目标在这里就拒，而不是排进队列后再失败一次、还占着一轮超时预算。
 	targets, err := scanner.ParseTargets(task.Targets)
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if deny, warn := s.guardInputTargets(targets); deny != "" {
+	if deny, warn := s.guardScanTargets(targets); deny != "" {
 		writeErr(w, 400, "目标被平台拒绝，未发起续扫："+deny)
 		return
 	} else if warn != "" {

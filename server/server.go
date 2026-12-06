@@ -976,6 +976,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/pocs/{id}", s.pgDeletePOC)
 
 	// 无 LLM 自动化漏扫：资产发现 → 指纹 → POC 匹配 → nuclei
+	mux.HandleFunc("GET /api/overview", s.overviewHandler)
 	mux.HandleFunc("GET /api/scans", s.listScanTasks)
 	mux.HandleFunc("POST /api/scans", s.createScanTask)
 	mux.HandleFunc("GET /api/scans/{id}", s.getScanTask)

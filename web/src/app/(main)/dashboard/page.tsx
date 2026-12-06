@@ -33,6 +33,8 @@ import type {
   Settings,
   SkillItem,
   Stats,
+  ScanTask,
+  SubdomainTask,
   Task,
   TokenTotal,
   Tool,
@@ -48,6 +50,22 @@ const dailyTrendConfig = {
   output: { label: "输出", color: "hsl(263 70% 60%)" },
   cacheRead: { label: "缓存读", color: "hsl(160 60% 45%)" },
 } satisfies ChartConfig;
+
+// 全局追踪快照：来自 /api/overview 的聚合结构（三类工作单元一次拉齐）。
+type ApiOverview = {
+  ts: number;
+  server: { version: string; uptime_secs: number };
+  tasks: { items: Task[]; counts: Record<string, number> };
+  scans: { items: ScanTask[]; counts: Record<string, number> };
+  subdomains: { items: SubdomainTask[]; counts: Record<string, number> };
+};
+
+function fmtDurMs(ms: number): string {
+  if (ms < 0) ms = 0;
+  const m = Math.floor(ms / 60000);
+  const sec = Math.floor((ms % 60000) / 1000);
+  return m > 0 ? `${m}分${sec}秒` : `${sec}秒`;
+}
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -146,6 +164,7 @@ export default function DashboardPage() {
   const [mcpServers, setMcpServers] = React.useState<MCPServer[]>([]);
   const [skills, setSkills] = React.useState<SkillItem[]>([]);
   const [tools, setTools] = React.useState<Tool[]>([]);
+  const [overview, setOverview] = React.useState<ApiOverview | null>(null);
   const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
 
   // The task list is the most expensive dashboard source. Poll it independently
@@ -169,6 +188,25 @@ export default function DashboardPage() {
         /* transient errors — next poll retries */
       } finally {
         loading = false;
+      }
+    };
+    void load();
+    const t = setInterval(load, 5000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, []);
+
+  // 全局追踪：一次拉三类工作单元（渗透/漏扫/子域名），失败静默等下一轮。
+  React.useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const o = await api.overview();
+        if (alive) setOverview(o);
+      } catch {
+        /* transient errors — next poll retries */
       }
     };
     void load();
@@ -585,6 +623,171 @@ export default function DashboardPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* ── Row 1.5: 全局追踪（三类工作单元实时状态，静默轮询） ── */}
+      {overview && (
+        <Card className="p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold">
+              <ActivityIcon className="size-3.5 text-muted-foreground" />
+              全局追踪
+              <span className="text-[10px] font-normal text-muted-foreground">
+                渗透任务 · POC 漏扫 · 子域名枚举 · 更新于{" "}
+                {new Date(overview.ts).toLocaleTimeString("zh-CN")}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 text-[10px] text-muted-foreground">
+              <span>
+                server {overview.server.version} · 已运行{" "}
+                {overview.server.uptime_secs >= 3600
+                  ? `${Math.floor(overview.server.uptime_secs / 3600)}h${Math.floor(
+                      (overview.server.uptime_secs % 3600) / 60,
+                    )}m`
+                  : `${Math.floor(overview.server.uptime_secs / 60)}m`}
+              </span>
+              <Link href="/function/scans" className="hover:text-foreground">
+                漏扫明细 →
+              </Link>
+            </div>
+          </div>
+
+          {(() => {
+            // 口径：只统计「本轮」= 最近 24 小时创建的批次。历史任务全部是终态
+            // （done/failed），把它们混进计数会让进度条虚高（实测：全库 done 17
+            // 里 12 个是历史任务，本轮实际只完成 5/84）。「累计完成」单独展示。
+            const CUTOFF = Date.now() - 24 * 3600 * 1000;
+            const round = overview.scans.items.filter(
+              (s) => s.created_at && Date.parse(s.created_at) >= CUTOFF,
+            );
+            const done = round.filter((s) => s.status === "done").length;
+            const running = round.filter((s) => s.status === "running").length;
+            const queued = round.filter((s) => s.status === "queued").length;
+            const failed = round.filter((s) => s.status === "failed").length;
+            const total = round.length;
+            const pct = total ? Math.round((done / total) * 100) : 0;
+            const cumDone = overview.scans.counts.done || 0;
+            // 分片进度：汇总所有运行中批次的分片
+            let shardDone = 0;
+            let shardTotal = 0;
+            for (const s of round) {
+              if (s.status !== "running") continue;
+              const sh = (s.progress as Record<string, Record<string, number>> | undefined)?.shards;
+              if (sh) {
+                shardDone += sh.done || 0;
+                shardTotal += sh.total || 0;
+              }
+            }
+            // ETA：只用最近 3 小时内创建的完成批次估算速率——更早的批次与本轮
+            // 批量任务无关（历史测试），把它们算进分母会把速率稀释成 0.00，
+            // ETA 就会膨胀成几天（实测 204766 分钟的教训）。
+            let eta = running + queued > 0 ? "样本不足，统计中" : "";
+            {
+              const cutoff = Date.now() - 3 * 3600 * 1000;
+              const recent = round
+                .filter((s) => s.status === "done" && s.created_at)
+                .map((s) => Date.parse(s.created_at as string))
+                .filter((t) => Number.isFinite(t) && t >= cutoff);
+              if (recent.length >= 2) {
+                const first = Math.min(...recent);
+                const rate = recent.length / ((Date.now() - first) / 60000);
+                if (rate > 0.005) {
+                  eta = `约 ${fmtDurMs(((running + queued) / rate) * 60000)}（${rate.toFixed(2)} 批/分钟）`;
+                } else {
+                  eta = "速率过低，暂无法估算";
+                }
+              }
+            }
+            // 活跃渗透任务
+            const activeTasks = overview.tasks.items.filter(
+              (t) => t.status === "running" || t.status === "queued",
+            );
+            return (
+              <>
+                <div className="mb-3 grid grid-cols-2 gap-x-6 gap-y-2 text-[11px] sm:grid-cols-3 lg:grid-cols-6">
+                  {[
+                    { label: "漏扫完成", v: done, cls: "text-green-600" },
+                    { label: "运行中", v: running, cls: "text-blue-600" },
+                    { label: "排队", v: queued, cls: "text-muted-foreground" },
+                    { label: "失败", v: failed, cls: failed ? "text-red-600" : "text-muted-foreground" },
+                    {
+                      label: "POC 命中",
+                      v: round.reduce(
+                        (a, s) => a + ((s.summary as Record<string, number> | undefined)?.results ?? 0),
+                        0,
+                      ),
+                      cls: "",
+                    },
+                    {
+                      label: "已确认发现",
+                      v: round.reduce(
+                        (a, s) => a + ((s.summary as Record<string, number> | undefined)?.findings ?? 0),
+                        0,
+                      ),
+                      cls: "text-green-600",
+                    },
+                  ].map(({ label, v, cls }) => (
+                    <div key={label}>
+                      <div className={`text-lg font-semibold tabular-nums ${cls}`}>{v}</div>
+                      <div className="text-[10px] text-muted-foreground">{label}</div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="mb-2 flex items-center gap-3">
+                  <span className="w-28 shrink-0 text-[10px] text-muted-foreground">
+                    本轮进度 {done}/{total}（{pct}%）· 累计完成 {cumDone}
+                  </span>
+                  <Progress value={pct} className="h-2 flex-1" />
+                </div>
+                {shardTotal > 0 && (
+                  <div className="mb-2 text-[10px] text-muted-foreground">
+                    分片进度 {shardDone}/{shardTotal} 完成
+                    {eta ? ` · 预计剩余 ${eta}` : ""}
+                  </div>
+                )}
+                {eta && shardTotal === 0 && (
+                  <div className="mb-2 text-[10px] text-muted-foreground">预计剩余 {eta}</div>
+                )}
+
+                <div className="border-t pt-2">
+                  <div className="mb-1 text-[10px] text-muted-foreground">
+                    活跃渗透任务 {activeTasks.length}
+                    {overview.subdomains.counts.running
+                      ? ` · 子域名枚举运行 ${overview.subdomains.counts.running}`
+                      : ""}
+                    {overview.subdomains.counts.queued
+                      ? ` · 排队 ${overview.subdomains.counts.queued}`
+                      : ""}
+                  </div>
+                  {activeTasks.length > 0 ? (
+                    <div className="flex flex-col gap-1">
+                      {activeTasks.slice(0, 4).map((t) => (
+                        <Link
+                          key={t.id}
+                          href="/function/tasks"
+                          className="flex flex-wrap items-center gap-2 text-[11px] hover:bg-muted/40"
+                        >
+                          <StatusBadge domain={"task"} value={t.status} />
+                          <span className="text-muted-foreground">#{t.id}</span>
+                          <span className="truncate">{t.goal || t.description}</span>
+                          {t.findings && (
+                            <span className="text-[10px] text-muted-foreground">
+                              发现 {((t.findings as Record<string, number>).critical ?? 0) + ((t.findings as Record<string, number>).high ?? 0)}
+                              严重+高危
+                            </span>
+                          )}
+                        </Link>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-[10px] text-muted-foreground">平台空闲</div>
+                  )}
+                </div>
+              </>
+            );
+          })()}
+        </Card>
+      )}
 
       {/* ── Row 2: LLM Token 消耗 ── */}
       <Card className="p-4">

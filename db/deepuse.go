@@ -222,7 +222,10 @@ func (d *DB) QueuedDeepProxies(limit int) ([]QueuedProxyTask, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 200
 	}
-	rows, err := d.Query(`SELECT id, COALESCE(params->>'proxy','') FROM deep_tasks WHERE status='queued' ORDER BY id LIMIT $1`, limit)
+	// 优先级队列：核验类（exploit=LLM 核验 POC 命中、waf_bypass=高危路径验证）排在
+	// 基线探测（sqli_probe/xss_probe）前面——critical/high 命中的核验不该
+	// 排在几十个基线探测后面慢慢等。
+	rows, err := d.Query(`SELECT id, COALESCE(params->>'proxy','') FROM deep_tasks WHERE status='queued' ORDER BY CASE WHEN kind IN ('exploit','waf_bypass') THEN 0 ELSE 1 END, id LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}

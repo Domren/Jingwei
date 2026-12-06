@@ -109,12 +109,14 @@ func TestCredscanCreateRejectsTargetOutsideAuthorization(t *testing.T) {
 	}
 }
 
-// 同一道闸也要挡在漏扫前面：一次 POC 全量扫描对未授权主机是几千次请求，
-// 而弱口令那侧单独测过——两处 wiring 不一样（一个 400、一个执行器直接失败），各测一次。
-func TestScanCreateRejectsTargetOutsideAuthorization(t *testing.T) {
+// 授权口径已改为「任务即授权」：漏扫任务的目标清单就是本次授权范围，客户授权清单
+// 不再作为创建前置（批量漏扫上百个外网目标时逐条补授权不现实）。这里断言
+// 不在授权清单内的目标也能创建成功；命中平台资产禁令的目标仍会被 guardScanTargets 拒。
+func TestScanCreateAllowsTargetOutsideAuthorization(t *testing.T) {
 	s, _ := newCredTestServer(t)
 	pg := s.m.pg
 	defer func() { _, _ = pg.Exec(`DELETE FROM authorizations`) }()
+	defer func() { _, _ = pg.Exec(`DELETE FROM scan_tasks WHERE name='范围外扫描'`) }()
 	restore := settingGuardMode(t, pg, "strict")
 	defer restore()
 	if _, err := pg.CreateAuthorization(db.AuthorizationInput{
@@ -127,12 +129,12 @@ func TestScanCreateRejectsTargetOutsideAuthorization(t *testing.T) {
 	})
 	rec := httptest.NewRecorder()
 	s.createScanTask(rec, httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(raw)))
-	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "未创建任务") {
-		t.Fatalf("范围外目标应 400 且不建任务：%d %s", rec.Code, rec.Body.String())
+	if rec.Code != 200 {
+		t.Fatalf("任务即授权：不在授权清单内的目标也应创建成功，实际 %d %s", rec.Code, rec.Body.String())
 	}
 	var n int
-	if err := pg.QueryRow(`SELECT count(*) FROM scan_tasks WHERE name='范围外扫描'`).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("被拒的扫描请求留下了 %d 条任务（err=%v）", n, err)
+	if err := pg.QueryRow(`SELECT count(*) FROM scan_tasks WHERE name='范围外扫描'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("任务应落库（err=%v，n=%d）", err, n)
 	}
 }
 
