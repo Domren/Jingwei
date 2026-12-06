@@ -2894,6 +2894,18 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     }
   }
 
+  // 全局追踪聚合：形状必须完整，dashboard 板块直接下钻
+  // overview.scans.counts 等字段，给 {} 会在 mock 爬虫里渲染崩溃。
+  if (path === "/overview" && m === "GET") {
+    return {
+      ts: Date.now(),
+      server: { version: "mock", uptime_secs: 60 },
+      tasks: { items: [], counts: {} },
+      scans: { items: [], counts: {} },
+      subdomains: { items: [], counts: {} },
+    };
+  }
+
   // ── 写操作兜底：成功但不落库 ──
   if (["POST", "PUT", "PATCH", "DELETE"].includes(m)) return { ok: true };
 
