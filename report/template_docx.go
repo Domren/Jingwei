@@ -236,8 +236,8 @@ func findingStepCards(f *db.DBFinding) []stepCard {
 			cards = append(cards, stepCard{
 				expected:    strings.TrimSpace(s.Expected),
 				proves:      strings.TrimSpace(s.Proves),
-				request:     truncateForTemplate(req, 8000),
-				response:    truncateForTemplate(resp, 8000),
+				request:     truncateForTemplate(req, 16000),
+				response:    truncateForTemplate(resp, 16000),
 				reqMissing:  wantReq && req == "",
 				respMissing: wantResp && resp == "",
 			})
@@ -1017,6 +1017,14 @@ func renderTemplateDOCXOnce(template []byte, in TemplateDOCXInput) ([]byte, erro
 			} else {
 				sec = replaceTextExact(sec, "POC", "（暂无复现步骤）")
 			}
+			// 证据摘录：发现详情页「证据」全文（含核验判定逻辑与中间证据）此前
+			// 在模板报告里整段缺失——步骤卡片只有报文，判定「为什么算/不算漏洞」
+			// 的过程跟着丢了。插在修复建议之前，与发现详情页的阅读顺序一致。
+			if ev := strings.TrimSpace(sanitizeEvidence(f.Evidence)); ev != "" {
+				sec = insertParaBeforeHeading(sec, fmt.Sprintf("2.%d.3 修复建议", n),
+					docxSmallLabel("证据摘录（完整核验过程，逐条请求响应的判定依据）")+
+						docxCodeBlock(truncateForTemplate(ev, 20000)))
+			}
 			sec = setParagraphAfterHeading(sec, fmt.Sprintf("2.%d.3 修复建议", n), findingRemediation(f))
 			rebuilt.WriteString(sec)
 		}
@@ -1160,6 +1168,21 @@ func removeParagraphsWithText(doc, txt string) string {
 
 // setParagraphAfterHeading fills the first empty paragraph following a heading
 // whose text equals marker, with newText.
+// insertParaBeforeHeading inserts raw paragraphs immediately before the
+// heading paragraph whose visible text equals marker. Heading not found →
+// block unchanged (the caller decides whether that is acceptable).
+func insertParaBeforeHeading(block, marker, paragraphs string) string {
+	paras := reParaBlock.FindAllStringIndex(block, -1)
+	for _, rng := range paras {
+		p := block[rng[0]:rng[1]]
+		if strings.TrimSpace(textOf(p)) != marker {
+			continue
+		}
+		return block[:rng[0]] + paragraphs + block[rng[0]:]
+	}
+	return block
+}
+
 func setParagraphAfterHeading(block, marker, newText string) string {
 	paras := reParaBlock.FindAllStringIndex(block, -1)
 	for i, rng := range paras {
