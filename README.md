@@ -15,14 +15,16 @@
 
 ---
 
-## Jingwei 1.6.8
+## Jingwei 1.8.1
 
-> 1.6.8 是**交互与交付治理版本**：主 Agent 对话加代码强制的"继续约束"（还有未测资产/未善终
-> 意图就不许过早收尾，覆盖度+穷尽双闸门），报告 PoC 的请求改为必须是完整可重放的 HTTP 报文
-> （响应仍可裁剪）。同时收拢前序独立修复（webshell 外键 / chisel 代理绑定 / PS EDR 探测）。
+> 1.8.1 是**批量作业与交付证据版本**：首页新增「全局追踪」实时板块（渗透任务 / POC 漏扫 /
+> 子域名枚举一屏可见，含批次进度、分片进度与 ETA）；POC 漏扫改为批次级并行，授权口径改为
+> 「任务即授权」（任务目标清单即本次授权范围，资产禁令仍生效）；深挖核验队列给 critical/high
+> 命中插队；模板版漏洞报告补上「证据摘录」章节，发现详情页里的完整核验过程不再丢进 Word。
 > 无数据库迁移，原地升级即可。
-> 更早的 1.6.6 是**高对抗能力大版本**：一次性落地 P1–P20 共 20 项能力，并在 WSL Ubuntu
-> 靶机上完成 20/20 项端到端验收。全部能力不拆 guard / 审批 / 台账 / 撤离闭环，只服务已授权测试。
+> 更早的 1.8.0 引入 ICP 资产测绘与对话侦察工具链，1.7.0 引入漏洞报告与模板管理，
+> 1.6.6 是**高对抗能力大版本**（P1–P20 共 20 项能力，WSL Ubuntu 靶机 20/20 端到端验收）。
+> 全部能力不拆 guard / 审批 / 台账 / 撤离闭环，只服务已授权测试。
 
 ### 功能一览
 
@@ -51,6 +53,37 @@
 > 对话、任务执行与 Agent 自动规划需要先在「系统 → LLM」配置模型。
 
 ## 版本历史
+
+### 1.8.1 — 2026-12-06
+
+- **全局追踪**：首页新增实时板块，聚合渗透任务、POC 漏扫批次、子域名枚举三类工作单元，
+  每 5 秒轮询；含本轮口径的批次进度条、分片进度、按完成速率估算的剩余时间。
+- **漏扫并行与授权口径**：批次级并行（`maxParallelScans=8`）；创建 / 执行 / 分片 / 续扫
+  四处统一走 `guardScanTargets`，任务目标清单即本次授权范围，客户授权清单不再作为漏扫前置，
+  资产禁令仍然生效。
+- **核验优先级队列**：`exploit` / `waf_bypass`（LLM 验证/利用）排在 SQL/XSS 基线探测之前，
+  critical/high 命中的核验不再压在队尾。
+- **报告证据链修复**：模板版漏洞报告补「证据摘录（完整核验过程）」章节，步骤报文截断
+  8000→16000 字符；请求报文 / 判定响应报文 / 核验结论依据与发现详情页一致。
+
+### 1.8.0 — 2026-12-05
+
+- **ICP 资产测绘**：内置 `query_icp` 按主办单位查工信部备案，批量串行+频控，结果自动入资产库；
+  企业名写进任务目标时预扫自动回退到备案查询拿域名。
+- **对话侦察工具链**：`query_icp` / `enumerate_subdomains` / `run_automated_scan` 注入对话 agent，
+  服务端保证「只有企业名时先查备案、拼出真实域名再交给模型」的顺序。
+- **POC 库同步 nuclei 官方模板**：按 template_id 幂等导入，重复同步不产生副本。
+- **WAF / CDN 处置约束**：新增 `waf-cdn` skill 与 worker 红线，同目标同路径最多试 2 次、
+  CDN 之后不猜源站；`test_waf_bypass` 30 分钟 2 次硬上限。
+- 授权模型调整：子域名枚举创建与执行两套口径统一。
+
+### 1.7.0 — 2026-12-03
+
+- **漏洞报告功能栏**：从「发现」勾选漏洞一键带入报告，选模板保存，导出 Word（DOCX）；
+  模板内置随程序打包，支持上传自定义 DOCX 模板，报告列表批量下载（单次最多 20 份）。
+- **内网拓扑图重做**：按企业分组的四层网络递进——外部边界 → 暴露面 → 内网 → 核心，
+  支持企业筛选、层级折叠与节点统计。
+- 报告文件名固定为「时间-企业名-渗透测试报告.docx」，导出为强制结构锚点校验。
 
 ### 1.6.8 — 2026-11-29
 
@@ -350,7 +383,7 @@
 ### 方式一：使用仓库内 Compose（推荐）
 
 ```bash
-git clone --depth 1 --branch v1.6.8 https://github.com/Domren/Jingwei.git
+git clone --depth 1 --branch v1.8.1 https://github.com/Domren/Jingwei.git
 cd Jingwei/deploy
 cp .env.example .env
 # 编辑 .env：至少修改 POSTGRES_PASSWORD
@@ -362,8 +395,8 @@ docker compose up -d
 
 ```bash
 mkdir jingwei && cd jingwei
-curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v1.6.8/docker-compose.yml
-curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v1.6.8/deploy/.env.example
+curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v1.8.1/docker-compose.yml
+curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v1.8.1/deploy/.env.example
 # 编辑 .env 后启动
 docker compose pull
 docker compose up -d
@@ -377,7 +410,7 @@ docker compose up -d
 镜像发布在 GitHub Container Registry：
 
 ```bash
-docker pull ghcr.io/domren/jingwei:1.6.8
+docker pull ghcr.io/domren/jingwei:1.8.1
 ```
 
 仓库维护者将 Package 设为公开后可直接拉取。若镜像仍为私有，请使用具备
@@ -395,7 +428,7 @@ echo "$GHCR_TOKEN" | docker login ghcr.io -u Domren --password-stdin
 | --- | :---: | --- |
 | `POSTGRES_PASSWORD` | 是 | 数据库密码，建议使用字母数字强随机值 |
 | `POSTGRES_USER` / `POSTGRES_DB` | 否 | 默认均为 `jingwei` |
-| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:1.6.8` |
+| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:1.8.1` |
 | `JINGWEI_WEB_PORT` | 否 | Web/API 宿主端口，默认 `9790` |
 | `JINGWEI_PROXY_PORT` | 否 | 流量代理宿主端口，默认 `9791`，仅绑定 `127.0.0.1` |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 否 | 也可启动后在 UI 配置 |
@@ -470,11 +503,11 @@ cd web && npm ci && npm run build:static && cd ..
 # 2. 嵌入前端并编译 Linux 二进制
 rm -rf server/webui/dist && cp -r web/out server/webui/dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags embedui -trimpath \
-  -ldflags "-s -w -X main.version=1.6.8" -o dist/amd64/jingwei ./cmd/jingwei
+  -ldflags "-s -w -X main.version=1.8.1" -o dist/amd64/jingwei ./cmd/jingwei
 
 # 3. 构建运行镜像
 docker build --network=host --build-arg TARGETARCH=amd64 \
-  -t jingwei:1.6.8 .
+  -t jingwei:1.8.1 .
 ```
 
 本地开发运行后端与前端的方法见 [DEPLOY.md](DEPLOY.md#从源码开发)。
