@@ -991,6 +991,7 @@ func (s *Server) Handler() http.Handler {
 
 	// ICP 备案资产测绘：企业名称 → 工信部备案查询 → 域名/IP（agent 工具 query_icp 与预扫回退共用）
 	mux.HandleFunc("POST /api/icp/query", s.icpQueryHandler)
+	mux.HandleFunc("GET /api/icp/queries", s.icpQueriesHandler) // 历史查询回放（ICP 页进页面即铺）
 
 	// 弱口令检测（独立模块）：任务、结果与协议目录
 	mux.HandleFunc("GET /api/credscan/protocols", s.credProtocols)

@@ -2993,6 +2993,21 @@ export interface ICPRecord {
   serviceType: string;
 }
 
+// ICP 查询历史（icp_queries 行）：每家企业取最新一条。
+export interface ICPQueryHistory {
+  id: number;
+  company: string;
+  query_name: string;
+  total: number;
+  no_record: boolean;
+  domains: string[] | null;
+  registered: number;
+  records: ICPRecord[] | null;
+  note?: string;
+  error?: string;
+  created_at: string;
+}
+
 export interface ICPQueryResult {
   company: string;
   total: number;

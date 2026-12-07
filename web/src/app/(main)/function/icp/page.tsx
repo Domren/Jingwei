@@ -17,8 +17,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
+import Link from "next/link";
+
 import { api } from "@/lib/api";
-import type { ICPQueryResult } from "@/lib/types";
+import type { ICPQueryHistory, ICPQueryResult, Task } from "@/lib/types";
 
 // ICP 查询：企业名 → 工信部 ICP/IP/域名信息备案管理系统 → 备案记录与域名。
 //
@@ -36,6 +38,7 @@ interface Row {
   state: RowState;
   result?: ICPQueryResult;
   error?: string;
+  fromHistory?: boolean; // 来自库内历史回放，不是本次会话刚查的
 }
 
 const STATE_META: Record<RowState, { label: string; className: string }> = {
@@ -47,6 +50,11 @@ const STATE_META: Record<RowState, { label: string; className: string }> = {
 };
 
 const BATCH_GAP_MS = 3000;
+
+// 企业名归一化：任务描述里的企业名与 ICP 输入框里的写法可能差空格/全半角括号。
+function normCompany(s: string): string {
+  return (s || "").replace(/\s+/g, "").replace(/（/g, "(").replace(/）/g, ")").trim();
+}
 
 function splitCompanies(text: string): string[] {
   return Array.from(
@@ -64,7 +72,85 @@ export default function ICPQueryPage() {
   const [rows, setRows] = React.useState<Row[]>([]);
   const [busy, setBusy] = React.useState(false);
   const [expanded, setExpanded] = React.useState<string | null>(null);
+  const [tasksByCompany, setTasksByCompany] = React.useState<Record<string, Task[]>>({});
   const cancelRef = React.useRef(false);
+
+  // 历史回放：查询结果与资产登记都已在库里（icp_queries / companies / assets），
+  // 进页面就铺出来——刷新不丢，别人查过的也看得见。
+  React.useEffect(() => {
+    let alive = true;
+    const loadHistory = async () => {
+      try {
+        const items = await api.icpQueries(200);
+        if (!alive) return;
+        setRows((prev) => {
+          const seen = new Set(prev.map((r) => r.company));
+          const restored: Row[] = [];
+          for (const h of [...items].reverse()) {
+            if (seen.has(h.company)) continue;
+            seen.add(h.company);
+            if (h.error) {
+              restored.push({ company: h.company, state: "error", error: h.error, fromHistory: true });
+              continue;
+            }
+            const result: ICPQueryResult = {
+              company: h.query_name || h.company,
+              total: h.total,
+              no_record: h.no_record,
+              domains: h.domains ?? [],
+              registered: h.registered ?? 0,
+              records: h.records ?? [],
+              note: h.note,
+            };
+            restored.push({
+              company: h.company,
+              state: h.no_record || (h.total ?? 0) === 0 ? "empty" : "done",
+              result,
+              fromHistory: true,
+            });
+          }
+          return [...restored, ...prev];
+        });
+      } catch {
+        // 历史拿不到不影响当场查询
+      }
+    };
+    void loadHistory();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // 任务面板：页面上直接看到「这家企业有没有在跑的任务」，不必再切去任务页找。
+  // 15 秒轮询一次，跑动中的状态与漏洞数是活的。
+  React.useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const r = await api.tasks();
+        if (!alive) return;
+        const map: Record<string, Task[]> = {};
+        for (const t of r.tasks) {
+          const key = normCompany((t.description || "").split("|")[0]);
+          if (!key) continue;
+          if (!map[key]) map[key] = [];
+          map[key].push(t);
+        }
+        for (const k of Object.keys(map)) {
+          map[k].sort((a, b) => Number(b.id) - Number(a.id));
+        }
+        setTasksByCompany(map);
+      } catch {
+        // 任务列表取不到不影响查询本身
+      }
+    };
+    void load();
+    const timer = setInterval(load, 15000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
 
   const companies = React.useMemo(() => splitCompanies(input), [input]);
   const stats = React.useMemo(() => {
@@ -88,7 +174,12 @@ export default function ICPQueryPage() {
     }
     cancelRef.current = false;
     setBusy(true);
-    setRows(companies.map((c) => ({ company: c, state: "pending" })));
+    // 保留上一轮/历史里没有被本次覆盖的行，避免"一查询历史就消失"
+    setRows((prev) => {
+      const keep = prev.filter((r) => !companies.includes(r.company));
+      const fresh = companies.map((c) => ({ company: c, state: "pending" as RowState }));
+      return [...keep, ...fresh];
+    });
     const failed: string[] = [];
     for (let i = 0; i < companies.length; i++) {
       const company = companies[i];
@@ -300,13 +391,14 @@ export default function ICPQueryPage() {
             <TableHead>域名</TableHead>
             <TableHead>备案号</TableHead>
             <TableHead className="w-28">入资产</TableHead>
+            <TableHead className="w-32">任务</TableHead>
             <TableHead className="w-20">详情</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {rows.length === 0 ? (
             <TableRow>
-              <TableCell colSpan={6} className="py-8 text-center text-muted-foreground text-sm">
+              <TableCell colSpan={7} className="py-8 text-center text-muted-foreground text-sm">
                 还没有查询记录。填企业全称后点「开始查询」。
               </TableCell>
             </TableRow>
@@ -338,6 +430,49 @@ export default function ICPQueryPage() {
                         <span className="text-muted-foreground">—</span>
                       )}
                     </TableCell>
+                    <TableCell className="text-xs">
+                      {(() => {
+                        // 输入名与工信部返回的规范名都可能与任务描述里的写法不同，两个键都试
+                        const altKey = r.result?.company ? normCompany(r.result.company) : "";
+                        const list =
+                          tasksByCompany[normCompany(r.company)] ??
+                          (altKey ? tasksByCompany[altKey] : undefined) ??
+                          [];
+                        if (list.length === 0) {
+                          return <span className="text-muted-foreground">—</span>;
+                        }
+                        const t = list[0];
+                        const f = t.findings ?? { critical: 0, high: 0, medium: 0, low: 0 };
+                        const nf = (f.critical ?? 0) + (f.high ?? 0) + (f.medium ?? 0) + (f.low ?? 0);
+                        const live = t.status === "running" || t.status === "created" || t.status === "queued";
+                        const label = t.paused ? "已暂停" : live ? "运行中" : t.status === "failed" ? "失败" : "已完成";
+                        const cls = live && !t.paused
+                          ? "border-sky-500/30 bg-sky-500/10 text-sky-600 dark:text-sky-400"
+                          : t.paused
+                            ? "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                            : t.status === "failed"
+                              ? "border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400"
+                              : "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400";
+                        return (
+                          <div className="flex flex-col gap-1">
+                            <span className="flex items-center gap-1">
+                              <Badge variant="outline" className={cls}>
+                                {live && !t.paused ? <Loader2Icon className="mr-1 size-3 animate-spin" /> : null}
+                                {label}
+                              </Badge>
+                              {list.length > 1 ? <span className="text-muted-foreground">×{list.length}</span> : null}
+                            </span>
+                            <Link
+                              href={`/function/tasks/detail?id=${encodeURIComponent(t.id)}`}
+                              className="text-primary hover:underline"
+                            >
+                              #{t.id}
+                              {nf > 0 ? ` · 漏洞 ${nf}` : ""}
+                            </Link>
+                          </div>
+                        );
+                      })()}
+                    </TableCell>
                     <TableCell>
                       {r.state === "error" ? (
                         <span className="text-red-600 text-xs dark:text-red-400" title={r.error}>
@@ -358,7 +493,7 @@ export default function ICPQueryPage() {
                   </TableRow>
                   {r.state === "error" ? (
                     <TableRow>
-                      <TableCell colSpan={6} className="bg-red-500/5 text-red-600 text-xs dark:text-red-400">
+                      <TableCell colSpan={7} className="bg-red-500/5 text-red-600 text-xs dark:text-red-400">
                         <span className="flex items-center gap-1">
                           <XCircleIcon className="size-3" /> {r.error}
                         </span>
@@ -367,7 +502,7 @@ export default function ICPQueryPage() {
                   ) : null}
                   {expanded === r.company && r.result?.records && r.result.records.length > 0 ? (
                     <TableRow>
-                      <TableCell colSpan={6} className="bg-muted/30 p-0">
+                      <TableCell colSpan={7} className="bg-muted/30 p-0">
                         <Table>
                           <TableHeader>
                             <TableRow>

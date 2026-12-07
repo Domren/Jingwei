@@ -1,0 +1,154 @@
+package db
+
+// ICP 备案查询历史。
+//
+// 背景（2026-12-07）：ICP 查询页原本是纯前端工具，查询结果只活在浏览器内存里，
+// 刷新即丢；而查询本身已经落库（companies / assets），于是"查到的企业资产不出现在
+// ICP 功能里"。这张表把每次查询留痕，页面进来先回放历史，前端与库内是同一份事实。
+
+import (
+	"database/sql"
+	"encoding/json"
+	"strings"
+	"time"
+)
+
+// ICPQueryRecord is one persisted ICP lookup for a company.
+type ICPQueryRecord struct {
+	ID         int64           `json:"id"`
+	Company    string          `json:"company"`    // 查询时用的企业名
+	QueryName  string          `json:"query_name"` // 工信部返回的规范名（可能与输入不同）
+	Total      int             `json:"total"`
+	NoRecord   bool            `json:"no_record"`
+	Domains    []string        `json:"domains"`
+	Registered int             `json:"registered"` // 本次落库的资产条数
+	Records    json.RawMessage `json:"records,omitempty"`
+	Note       string          `json:"note,omitempty"`
+	Error      string          `json:"error,omitempty"`
+	CreatedAt  string          `json:"created_at"`
+}
+
+const icpQueriesMigrate = `
+ALTER TABLE icp_queries ADD COLUMN IF NOT EXISTS query_name TEXT;
+ALTER TABLE icp_queries ADD COLUMN IF NOT EXISTS registered INTEGER NOT NULL DEFAULT 0;
+`
+
+// SaveICPQuery appends one lookup result (success or failure) to the history.
+func (d *DB) SaveICPQuery(rec *ICPQueryRecord) error {
+	if d == nil || rec == nil || strings.TrimSpace(rec.Company) == "" {
+		return nil
+	}
+	nkey := companyNKey(rec.Company)
+	domains := rec.Domains
+	if domains == nil {
+		domains = []string{}
+	}
+	var records any
+	if len(rec.Records) > 0 {
+		records = string(rec.Records)
+	}
+	_, err := d.Exec(`
+INSERT INTO icp_queries (company, nkey, query_name, total, no_record, domains, registered, records, note, error)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)`,
+		strings.TrimSpace(rec.Company), nkey, rec.QueryName, rec.Total, rec.NoRecord,
+		pqTextArray(domains), rec.Registered, records, rec.Note, rec.Error)
+	return err
+}
+
+// ListICPQueries returns the freshest lookup per company, newest first.
+func (d *DB) ListICPQueries(limit int) ([]ICPQueryRecord, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	rows, err := d.Query(`
+SELECT id, company, COALESCE(query_name, ''), total, no_record, domains,
+       COALESCE(registered, 0), COALESCE(records::text, ''), COALESCE(note, ''),
+       COALESCE(error, ''), created_at
+FROM (
+    SELECT DISTINCT ON (nkey) *
+    FROM icp_queries
+    ORDER BY nkey, created_at DESC
+) t
+ORDER BY created_at DESC
+LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]ICPQueryRecord, 0, limit)
+	for rows.Next() {
+		var (
+			rec                 ICPQueryRecord
+			domains             sql.NullString
+			records, note, qerr sql.NullString
+			total, registered   int
+			noRecord            bool
+			createdAt           time.Time
+		)
+		if err := rows.Scan(&rec.ID, &rec.Company, &rec.QueryName, &total, &noRecord, &domains,
+			&registered, &records, &note, &qerr, &createdAt); err != nil {
+			return nil, err
+		}
+		rec.Total, rec.NoRecord, rec.Registered = total, noRecord, registered
+		rec.Domains = parsePQTextArray(domains.String)
+		rec.Note, rec.Error = note.String, qerr.String
+		if records.String != "" {
+			rec.Records = json.RawMessage(records.String)
+		}
+		rec.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// pqTextArray renders a Go string slice as a PostgreSQL text[] literal.
+func pqTextArray(items []string) string {
+	parts := make([]string, 0, len(items))
+	for _, it := range items {
+		parts = append(parts, `"`+strings.ReplaceAll(strings.ReplaceAll(it, `\`, `\\`), `"`, `\"`)+`"`)
+	}
+	return "{" + strings.Join(parts, ",") + "}"
+}
+
+// parsePQTextArray parses a PostgreSQL text[] literal back into a slice.
+func parsePQTextArray(s string) []string {
+	out := []string{}
+	s = strings.TrimSpace(s)
+	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
+		return out
+	}
+	body := s[1 : len(s)-1]
+	if strings.TrimSpace(body) == "" {
+		return out
+	}
+	var (
+		cur    strings.Builder
+		quoted bool
+		esc    bool
+	)
+	flush := func() {
+		out = append(out, cur.String())
+		cur.Reset()
+	}
+	for _, r := range body {
+		switch {
+		case esc:
+			cur.WriteRune(r)
+			esc = false
+		case r == '\\':
+			esc = true
+		case r == '"':
+			quoted = !quoted
+			if !quoted {
+				// 闭合引号：后面紧跟逗号即分隔
+			}
+		case r == ',' && !quoted:
+			flush()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	flush()
+	return out
+}

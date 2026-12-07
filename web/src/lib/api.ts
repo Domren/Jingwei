@@ -71,6 +71,7 @@ import type {
   GuardDenials,
   IntelligencePage,
   IntentAsset,
+  ICPQueryHistory,
   ICPQueryResult,
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -1617,6 +1618,9 @@ export const api = {
   // 企业名 → 工信部备案查询 → 备案记录/域名，命中的域名可直接进资产台账。
   // 单次实测 8~50s（取决于滑块要试几次），批量请串行并留间隔。
   icpQuery: (company: string) => post<ICPQueryResult>("/icp/query", { company }),
+  // 历史查询回放：ICP 页进页面先把"查过谁、查到什么"铺出来（库内留痕，不是浏览器内存）
+  icpQueries: (limit = 200) =>
+    get<{ items: ICPQueryHistory[] }>(`/icp/queries?limit=${limit}`).then((r) => arr(r.items)),
 
   // ---- 子域名枚举（C3）----
   subdomainOptions: () => get<SubdomainOptionsInfo>("/subdomain/options"),

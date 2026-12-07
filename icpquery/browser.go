@@ -58,6 +58,22 @@ const path = require('path');
 const { chromium } = require('playwright');
 
 const input = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+
+// pickList：工信部查询接口的形状不固定（params.list / list / records / data.*），
+// 2026-12 起观察到 params.list 有时缺失，按优先级逐个试，拿到数组即用。
+function pickList(j) {
+  if (!j) return null;
+  const cands = [
+    j.list, j.records,
+    j.params && j.params.list, j.params && j.params.records,
+    j.data && j.data.list, j.data && j.data.records,
+    j.params && j.params.data && j.params.data.list,
+    j.params && j.params.data && j.params.data.records,
+    Array.isArray(j.params) ? j.params : null,
+  ];
+  for (const c of cands) if (Array.isArray(c)) return c;
+  return null;
+}
 const OUT = process.argv[3] || '.';
 const jlog = (...a) => console.error('[beian]', ...a);
 const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
@@ -268,10 +284,11 @@ async function solveAndDrag(page, company, tries) {
         const j = await resp.json().catch(() => null);
         if (j && j.params && j.params.uuid) page.__uuid = j.params.uuid;
       }
-      if (resp.url().includes('/icpAbbreviateInfo/queryByCondition')) {
+      if (resp.url().includes('queryByCondition') || resp.url().includes('/icpAbbreviateInfo/')) {
         const j = await resp.json().catch(() => null);
-        page.__qBody = j ? JSON.stringify(j).slice(0, 400) : null;
-        page.__qList = (j && j.params && Array.isArray(j.params.list)) ? j.params.list : null;
+        page.__qBody = j ? JSON.stringify(j).slice(0, 600) : null;
+        const picked = pickList(j);
+        if (picked) page.__qList = picked;
       }
       if (resp.url().includes('/api/image/checkImage')) {
         const j = await resp.json().catch(() => null);
@@ -610,6 +627,22 @@ async function queryOne(context, company, budgetMs, sliderTries) {
         const ml = body.match(/ICP备案\/许可证号：\s*\n?\s*([^\n]+)/);
         if (ml && ml[1]) for (const rec of records) rec.mainLicense = ml[1].trim();
       } catch (e) { jlog(company + ' 详情页抓取失败（不影响记录）: ' + e.message); }
+    }
+    if (records.length === 0) {
+      // 接口响应没抓到（或被改版）时，用页面空态文案判定「确认无备案」。
+      // 没有空态标记就是真的没查到东西（查询失败），不能猜。
+      const emptyTxt = await page.evaluate(() => {
+        const el = document.querySelector('.el-table__empty-text, .ant-empty-description, .empty-text, .no-data');
+        if (el && el.innerText && el.innerText.trim()) return el.innerText.trim();
+        const body = document.body ? document.body.innerText : '';
+        const m = body.match(/暂无数据|暂无查询结果|没有找到|未查询到|无相关数据|查询结果为空/);
+        return m ? m[0] : '';
+      }).catch(() => '');
+      if (emptyTxt) {
+        jlog(company + ' 表格空态（' + emptyTxt + '）→ 判定确认无备案');
+        return { records: [], noRecord: true };
+      }
+      jlog(company + ' 无接口响应且无空态标记，响应体片段=' + String(page.__qBody || '(null)').slice(0, 200));
     }
     return { records, noRecord: false };
   } finally {

@@ -419,10 +419,22 @@ func (s *Server) icpQueryHandler(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	res, err := s.icpQuery(ctx, company)
 	if err != nil {
+		// 失败也留痕：页面上要能看到"这家查过、这次失败了、可以重试"，
+		// 而不是刷新之后连查过什么都找不到。
+		s.saveICPQueryRecord(&db.ICPQueryRecord{Company: company, Error: err.Error()})
 		writeErr(w, 502, "ICP 备案查询失败: "+err.Error())
 		return
 	}
 	domains, registered := s.icpPersistAssets(res, 0)
+	var recJSON json.RawMessage
+	if b, mErr := json.Marshal(res.Records); mErr == nil {
+		recJSON = b
+	}
+	s.saveICPQueryRecord(&db.ICPQueryRecord{
+		Company: company, QueryName: res.Company, Total: res.Total,
+		NoRecord: res.Total == 0, Domains: domains, Registered: registered,
+		Records: recJSON, Note: res.Note,
+	})
 	writeJSON(w, 200, map[string]any{
 		"company":    res.Company,
 		"total":      res.Total,
@@ -432,6 +444,41 @@ func (s *Server) icpQueryHandler(w http.ResponseWriter, r *http.Request) {
 		"records":    res.Records,
 		"note":       res.Note,
 	})
+}
+
+// saveICPQueryRecord 把一次查询留痕到 icp_queries；失败只记日志，不影响查询本身。
+func (s *Server) saveICPQueryRecord(rec *db.ICPQueryRecord) {
+	if s == nil || s.m == nil || rec == nil {
+		return
+	}
+	pg := s.m.PG()
+	if pg == nil {
+		return
+	}
+	if err := pg.SaveICPQuery(rec); err != nil {
+		log.Printf("[icp] 查询留痕失败: %v", err)
+	}
+}
+
+// icpQueriesHandler GET /api/icp/queries?limit=200
+// 回放历史查询（每家企业取最新一条，新的在前），ICP 页进页面就把这些铺出来。
+func (s *Server) icpQueriesHandler(w http.ResponseWriter, r *http.Request) {
+	if s.m == nil || s.m.PG() == nil {
+		writeErr(w, 503, "database unavailable")
+		return
+	}
+	limit := 200
+	if v := strings.TrimSpace(r.URL.Query().Get("limit")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	items, err := s.m.PG().ListICPQueries(limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"items": items})
 }
 
 // ── 预扫回退：企业名 → ICP 域名 → 种子目标 ─────────────────────────────

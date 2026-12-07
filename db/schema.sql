@@ -2398,3 +2398,26 @@ CREATE TABLE IF NOT EXISTS vuln_reports (
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_vuln_reports_updated ON vuln_reports(updated_at DESC);
+
+-- =====================================================================
+-- N. ICP 备案查询历史（2026-12-07）
+-- 功能页可见性：ICP 查询页必须能回放"查过谁、查到什么、落了哪些资产"，
+-- 不能只存在浏览器内存里（刷新即丢，等于前端看不见功能结果）。
+-- =====================================================================
+
+CREATE TABLE IF NOT EXISTS icp_queries (
+    id          BIGSERIAL PRIMARY KEY,
+    company     TEXT NOT NULL,
+    nkey        TEXT NOT NULL,
+    query_name  TEXT,
+    total       INTEGER NOT NULL DEFAULT 0,
+    no_record   BOOLEAN NOT NULL DEFAULT false,
+    domains     TEXT[] NOT NULL DEFAULT '{}',
+    registered  INTEGER NOT NULL DEFAULT 0,
+    records     JSONB,
+    note        TEXT,
+    error       TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS icp_queries_nkey_idx ON icp_queries (nkey, created_at DESC);
+CREATE INDEX IF NOT EXISTS icp_queries_created_idx ON icp_queries (created_at DESC);
