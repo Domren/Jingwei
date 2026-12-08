@@ -3159,6 +3159,14 @@ func (s *Server) deleteFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad finding id")
 		return
 	}
+	// 删前收集截图 blob_hash：截图行会随 finding 被 CASCADE 清掉，但 blob 字节
+	// 还得显式 Release 才能把 ref_count 降下去、归零回收（F 核对表第 10 项）。
+	var shotHashes []string
+	if s.m.blobs != nil {
+		if hs, herr := s.m.pg.FindingScreenshotBlobHashes([]int64{id}); herr == nil {
+			shotHashes = hs
+		}
+	}
 	n, err := s.m.pg.DeleteFinding(id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -3167,6 +3175,9 @@ func (s *Server) deleteFinding(w http.ResponseWriter, r *http.Request) {
 	if n == 0 {
 		writeErr(w, 404, "finding not found")
 		return
+	}
+	for _, h := range shotHashes {
+		_ = s.m.blobs.Release(h)
 	}
 	writeJSON(w, 200, map[string]any{"deleted": true, "id": id})
 }
@@ -3210,10 +3221,19 @@ func (s *Server) deleteFindingsBatch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	var shotHashes []string
+	if s.m.blobs != nil {
+		if hs, herr := store.FindingScreenshotBlobHashes(ids); herr == nil {
+			shotHashes = hs
+		}
+	}
 	deleted, err := store.DeleteFindings(ids)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	for _, h := range shotHashes {
+		_ = s.m.blobs.Release(h)
 	}
 	writeJSON(w, 200, map[string]any{"deleted": deleted, "requested": len(ids)})
 }

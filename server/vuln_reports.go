@@ -299,9 +299,19 @@ func (s *Server) deleteVulnReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "报告编号无效")
 		return
 	}
-	if err := s.m.pg.DeleteVulnReport(id); err != nil {
+	hashes, err := s.m.pg.DeleteVulnReportBlobs(id)
+	if err != nil {
+		if errors.Is(err, db.ErrVulnReportNotFound) {
+			writeErr(w, 404, "报告不存在")
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
+	}
+	for _, h := range hashes {
+		if s.m.blobs != nil {
+			_ = s.m.blobs.Release(h)
+		}
 	}
 	writeJSON(w, 200, map[string]any{"deleted": true})
 }

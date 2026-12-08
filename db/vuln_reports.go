@@ -226,15 +226,39 @@ WHERE id=$1 RETURNING `+vulnReportCols, id, cur.Name, cur.TemplateID, string(ids
 }
 
 func (d *DB) DeleteVulnReport(id int64) error {
+	_, err := d.DeleteVulnReportBlobs(id)
+	return err
+}
+
+// DeleteVulnReportBlobs 删报告并返回其 report_artifacts 的 blob_hash（去重），
+// 供调用方在删行后逐个 Release。旧 DeleteVulnReport 只删 vuln_reports 行，
+// 留 report_artifacts 与 blob 引用成孤儿（F 核对表第 10 项）。
+func (d *DB) DeleteVulnReportBlobs(id int64) ([]string, error) {
+	rows, err := d.Query(`SELECT DISTINCT blob_hash FROM report_artifacts WHERE report_id=$1`, id)
+	if err != nil {
+		return nil, err
+	}
+	var hashes []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		hashes = append(hashes, h)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	res, err := d.Exec(`DELETE FROM vuln_reports WHERE id=$1`, id)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrVulnReportNotFound
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrVulnReportNotFound
 	}
-	return nil
+	return hashes, nil
 }
 
 // ListVulnReportsPage 分页列报告（updated_at 倒序），供列表页翻页用。

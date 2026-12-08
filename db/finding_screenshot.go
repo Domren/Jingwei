@@ -72,6 +72,37 @@ func (d *DB) ListFindingScreenshots(findingID int64, withData bool) ([]FindingSc
 // ListFindingScreenshotsForFindings bulk-loads evidence screenshots for a set
 // of findings, keyed by finding id. Used by the HTML/DOCX report export to
 // inline screenshots; blob 行的字节由调用方按 hash 补进来。
+// FindingScreenshotBlobHashes 返回这些 finding 关联截图的非空 blob_hash（去重）。
+// 删 finding 时，截图行被 ON DELETE CASCADE 级联清掉，但 blob 字节还占着引用——
+// 调用方删完行后要拿这份 hash 逐个 Release，否则 blob_objects 里 ref_count 虚高、
+// 字节永不回收（F 核对表第 10 项）。
+func (d *DB) FindingScreenshotBlobHashes(findingIDs []int64) ([]string, error) {
+	if len(findingIDs) == 0 {
+		return nil, nil
+	}
+	ph := make([]string, len(findingIDs))
+	args := make([]any, len(findingIDs))
+	for i, id := range findingIDs {
+		ph[i] = fmt.Sprintf("$%d", i+1)
+		args[i] = id
+	}
+	rows, err := d.Query(`SELECT DISTINCT blob_hash FROM finding_screenshots
+		WHERE blob_hash <> '' AND finding_id IN (`+strings.Join(ph, ",")+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
 func (d *DB) ListFindingScreenshotsForFindings(findingIDs []int64) (map[int64][]FindingScreenshot, error) {
 	out := map[int64][]FindingScreenshot{}
 	if len(findingIDs) == 0 {
