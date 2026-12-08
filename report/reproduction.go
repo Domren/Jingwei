@@ -99,10 +99,17 @@ func buildReproView(f *db.DBFinding) *reproView {
 }
 
 // paramSourceWhere 渲染一个参数的「来源」列：url/detail 或「无来源（模型推断）」。
+//
+// 推断条目要带理由（B5）：只写「无来源」等于告诉复核人「这事没人查」，写上
+// 「字典生成、无来源页面」才是台账。JS 来源带文件名与片段，人能点开对上。
 func paramSourceWhere(ps db.ParamSource) string {
 	if ps.Inferred {
-		if ps.Detail != "" {
-			return "无来源（模型推断）：" + ps.Detail
+		reason := strings.TrimSpace(ps.InferredReason)
+		if reason == "" {
+			reason = strings.TrimSpace(ps.Detail)
+		}
+		if reason != "" {
+			return "无来源（模型推断）：" + reason
 		}
 		return "无来源（模型推断）"
 	}
@@ -110,7 +117,19 @@ func paramSourceWhere(ps db.ParamSource) string {
 	if ps.Detail != "" {
 		where += " " + ps.Detail
 	}
-	return where
+	if ps.Source == "js" && ps.JSFile != "" {
+		where = ps.JSFile
+		if ps.URL != "" && ps.URL != ps.JSFile {
+			where += "（页面 " + ps.URL + "）"
+		}
+		if ps.Detail != "" {
+			where += " " + ps.Detail
+		}
+		if ps.Snippet != "" {
+			where += "；片段：" + ps.Snippet
+		}
+	}
+	return strings.TrimSpace(where)
 }
 
 // requestTargetAndBody pulls the request-target and body out of a raw request

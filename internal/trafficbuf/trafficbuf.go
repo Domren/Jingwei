@@ -62,7 +62,10 @@ type EntryMeta struct {
 	ReqTruncated  bool   `json:"req_truncated,omitempty"`
 	RespTruncated bool   `json:"resp_truncated,omitempty"`
 	HasResponse   bool   `json:"has_response"`
-	Referred      bool   `json:"referred,omitempty"` // 被提升为证据（不参与清理）
+	// ContentType 是响应头里的 Content-Type：参数来源反推（B6）要靠它区分
+	// JS / JSON / HTML 文档，缺了就只能按后缀猜。
+	ContentType string `json:"content_type,omitempty"`
+	Referred    bool   `json:"referred,omitempty"` // 被提升为证据（不参与清理）
 }
 
 // Buffer 是落盘的缓冲实现，同时实现 httpc.Recorder。
@@ -233,6 +236,7 @@ func (b *Buffer) Record(req *http.Request, resp *http.Response, err error) {
 	if resp != nil {
 		meta.Status = resp.StatusCode
 		meta.HasResponse = true
+		meta.ContentType = resp.Header.Get("Content-Type")
 		meta.RespLen = resp.ContentLength
 	}
 	shard := shardName(task, session)

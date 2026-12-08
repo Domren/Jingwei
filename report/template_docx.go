@@ -415,8 +415,92 @@ func stepPackets(f *db.DBFinding, step db.ReproStep) (string, string) {
 	return req, resp
 }
 
+// docxCellParagraph 渲染表格单元格里的一个段落（小字号，允许换行）。
+func docxCellParagraph(text string) string {
+	rPr := `<w:rFonts w:ascii="微软雅黑" w:hAnsi="微软雅黑" w:eastAsia="微软雅黑"/>` +
+		`<w:color w:val="262626"/><w:sz w:val="18"/><w:szCs w:val="18"/>`
+	return `<w:p><w:pPr><w:spacing w:before="20" w:after="20" w:line="240" w:lineRule="auto"/><w:rPr>` +
+		rPr + `</w:rPr></w:pPr><w:r><w:rPr>` + rPr +
+		`</w:rPr><w:t xml:space="preserve">` + docxEscape(text) + `</w:t></w:r></w:p>`
+}
+
+// docxTable 渲染一张固定列宽的边框表格。
+//
+// 参数来源表要求排版确定：同一份数据两次导出必须逐字节一致（D1），所以列宽、
+// 边距、字号全部写死，不做自适应。
+func docxTable(headers []string, rows [][]string, widths []int) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(`<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblBorders>`)
+	for _, side := range []string{"top", "left", "bottom", "right", "insideH", "insideV"} {
+		fmt.Fprintf(&b, `<w:%s w:val="single" w:sz="4" w:space="0" w:color="D9D9D9"/>`, side)
+	}
+	b.WriteString(`</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar>` +
+		`<w:top w:w="60" w:type="dxa"/><w:left w:w="100" w:type="dxa"/>` +
+		`<w:bottom w:w="60" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>`)
+	for _, w := range widths {
+		fmt.Fprintf(&b, `<w:gridCol w:w="%d"/>`, w)
+	}
+	b.WriteString(`</w:tblGrid><w:tr>`)
+	for i, htxt := range headers {
+		fmt.Fprintf(&b, `<w:tc><w:tcPr><w:tcW w:w="%d" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="F2F2F2"/></w:tcPr>%s</w:tc>`,
+			widths[i], docxCellParagraph(htxt))
+	}
+	b.WriteString(`</w:tr>`)
+	for _, row := range rows {
+		b.WriteString(`<w:tr>`)
+		for i, cell := range row {
+			width := 0
+			if i < len(widths) {
+				width = widths[i]
+			}
+			fmt.Fprintf(&b, `<w:tc><w:tcPr><w:tcW w:w="%d" w:type="dxa"/></w:tcPr>%s</w:tc>`, width, docxCellParagraph(cell))
+		}
+		b.WriteString(`</w:tr>`)
+	}
+	b.WriteString(`</w:tbl>`)
+	return b.String()
+}
+
+// docxParamSources 渲染参数来源：有来源的进表格，推断参数单独成节标红说明。
+//
+// 为什么推断要单列：把「无来源（模型推断）」混在表格里，读者会以为它和别的行
+// 一样是查证过的。单列一节等于在报告里明确写「这几项没有出处，复核时优先看」。
+func docxParamSources(f *db.DBFinding) string {
+	if f == nil || f.Reproduction == nil || len(f.Reproduction.ParamSources) == 0 {
+		return ""
+	}
+	var rows [][]string
+	var inferred []string
+	for _, ps := range f.Reproduction.ParamSources {
+		if ps.Inferred {
+			reason := strings.TrimSpace(ps.InferredReason)
+			if reason == "" {
+				reason = "未说明理由"
+			}
+			inferred = append(inferred, fmt.Sprintf("%s = %s（%s）", ps.Name, orDefault(ps.Value, "空"), reason))
+			continue
+		}
+		where := paramSourceWhere(ps)
+		rows = append(rows, []string{ps.Name, orDefault(ps.Value, "（空）"), ps.Source, where})
+	}
+	var b strings.Builder
+	if len(rows) > 0 {
+		b.WriteString(docxTable([]string{"参数", "取值", "位置", "来源"}, rows, []int{1500, 1800, 1100, 3900}))
+	}
+	if len(inferred) > 0 {
+		b.WriteString(docxSmallLabel("无来源参数（模型推断，复核时优先核对）"))
+		for _, line := range inferred {
+			b.WriteString(docxCellParagraph("· " + line))
+		}
+	}
+	return b.String()
+}
+
 // docxCodeParagraph renders one packet line as a monospace paragraph inside the
-// shaded code block.
+// step card table.
 func docxCodeParagraph(line string) string {
 	if strings.TrimSpace(line) == "" {
 		line = " "
@@ -1017,6 +1101,12 @@ func renderTemplateDOCXOnce(template []byte, in TemplateDOCXInput) ([]byte, erro
 			} else {
 				sec = replaceTextExact(sec, "POC", "（暂无复现步骤）")
 			}
+			// 参数来源表：每个 POC 参数的出处，推断项单列成节。放在修复建议之前，
+			// 与「验证 → 来源 → 修复」的阅读顺序一致。
+			if psTable := docxParamSources(f); psTable != "" {
+				sec = insertParaBeforeHeading(sec, fmt.Sprintf("2.%d.3 修复建议", n),
+					docxSmallLabel("参数来源（POC 中每个参数的取值出处，操作员逐项核对）")+psTable)
+			}
 			// 证据摘录：发现详情页「证据」全文（含核验判定逻辑与中间证据）此前
 			// 在模板报告里整段缺失——步骤卡片只有报文，判定「为什么算/不算漏洞」
 			// 的过程跟着丢了。插在修复建议之前，与发现详情页的阅读顺序一致。
@@ -1212,4 +1302,12 @@ func setParagraphAfterHeading(block, marker, newText string) string {
 		return block
 	}
 	return block
+}
+
+// orDefault 返回 s，空串时用默认值（表格里不能留空白单元格）。
+func orDefault(s, def string) string {
+	if strings.TrimSpace(s) == "" {
+		return def
+	}
+	return s
 }

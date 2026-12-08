@@ -355,6 +355,9 @@ func (s *Store) prepare(ctx context.Context, taskID int64, refs []db.TrafficRef)
 }
 
 func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.TrafficRef) (out *db.RecordedFinding, err error) {
+	// B6：落库前补全参数来源（机械解析 + 流量反推），模型填的 inferred 能被真实
+	// 来源替换。放在事务外：反推要读缓冲文件，不该占着证据锁。
+	s.enrichParamSources(ctx, in.TaskID, in.Reproduction)
 	err = s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		if err := db.LockTaskEvidenceTx(tx, in.TaskID); err != nil {
 			return err
