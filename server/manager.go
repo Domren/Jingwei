@@ -16,6 +16,7 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Domren/jingwei/agent"
+	"github.com/Domren/jingwei/assets"
 	pgdb "github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/enrich"
 	"github.com/Domren/jingwei/guard"
@@ -406,6 +407,13 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	pg, err := pgdb.Open(dsn)
 	if err != nil {
 		return nil, err
+	}
+	// 指纹库自愈：库为空时用二进制内置的 finger.yaml 补齐。全新部署若缺这一步，
+	// 指纹识别会静默失效（扫描照跑、命中恒为零），是 S1 的唯一硬依赖。
+	if n, err := pg.SeedFingerprintRules(assets.FingerprintYAML); err != nil {
+		log.Printf("[fingerprint] 内置规则库初始化失败: %v", err)
+	} else if n > 0 {
+		log.Printf("[fingerprint] 指纹库为空，已导入内置规则 %d 条", n)
 	}
 	if err := pg.RecoverFindingRetests(); err != nil {
 		pg.Close()

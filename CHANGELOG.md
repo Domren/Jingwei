@@ -2,6 +2,17 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.8.3] - 2026-12-08
+
+### 修复
+
+- **指纹库不在镜像里 → 指纹驱动漏扫静默失效**：`assets/fingerprint/finger.yaml`（9,962 条，
+  Apache-2.0）此前只提交到仓库，镜像只带编译好的二进制，规则进不去；全新部署的空库意味着
+  扫描照跑、指纹命中恒为零，而界面上看不出任何异常。现在用 `go:embed` 把规则嵌进二进制
+  （新增 `assets` 包导出 `FingerprintYAML`），启动时 `db.SeedFingerprintRules` 检测
+  `fingerprint_rules` 为空即导入——200 条一批的单事务多值 INSERT，实测 9,962 条约 3 秒；
+  库内已有数据则跳过并保持原样，不会被重启覆盖。二次启动验证不重复导入。
+
 ## [1.8.2] - 2026-12-07
 
 ### 指纹驱动漏扫（S1/S2/S4）

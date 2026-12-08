@@ -15,14 +15,15 @@
 
 ---
 
-## Jingwei 1.8.1
+## Jingwei 1.8.3
 
-> 1.8.1 是**批量作业与交付证据版本**：首页新增「全局追踪」实时板块（渗透任务 / POC 漏扫 /
-> 子域名枚举一屏可见，含批次进度、分片进度与 ETA）；POC 漏扫改为批次级并行，授权口径改为
-> 「任务即授权」（任务目标清单即本次授权范围，资产禁令仍生效）；深挖核验队列给 critical/high
-> 命中插队；模板版漏洞报告补上「证据摘录」章节，发现详情页里的完整核验过程不再丢进 Word。
-> 无数据库迁移，原地升级即可。
-> 更早的 1.8.0 引入 ICP 资产测绘与对话侦察工具链，1.7.0 引入漏洞报告与模板管理，
+> 1.8.3 是**指纹库自愈版本**：Hephaestus 的 9,962 条指纹规则（Apache-2.0）改为 `go:embed`
+> 打进二进制，服务启动时若 `fingerprint_rules` 为空即自动导入（约 3 秒，单事务分批），
+> 全新部署不再需要手工跑导入命令——此前规则只躺在仓库里，镜像里没有，空库会让指纹识别
+> 静默失效。承接 1.8.2 的**指纹驱动漏扫**（S1 识别 / S2 按版本区间选 POC / S4 扫描独立并发）、
+> 交付口径（不收低危、SQL 注入须取到库名）与 ICP 双流水线。
+> 更早的 1.8.1 是批量作业与交付证据版本（全局追踪、漏扫批次并行、报告证据摘录），
+> 1.8.0 引入 ICP 资产测绘与对话侦察工具链，1.7.0 引入漏洞报告与模板管理，
 > 1.6.6 是**高对抗能力大版本**（P1–P20 共 20 项能力，WSL Ubuntu 靶机 20/20 端到端验收）。
 > 全部能力不拆 guard / 审批 / 台账 / 撤离闭环，只服务已授权测试。
 
@@ -53,6 +54,29 @@
 > 对话、任务执行与 Agent 自动规划需要先在「系统 → LLM」配置模型。
 
 ## 版本历史
+
+### 1.8.3 — 2026-12-08
+
+- **指纹库随二进制分发**：`assets/fingerprint/finger.yaml` 通过 `go:embed` 嵌入，
+  新增 `assets` 包导出原文；镜像与单二进制自带完整规则库。
+- **空库启动自愈**：`db.SeedFingerprintRules` 在 `fingerprint_rules` 为空时导入内置规则
+  （200 条一批的单事务多值 INSERT，9,962 条约 3 秒），库内已有数据则只打日志不覆盖；
+  实测空库首启 `已导入内置规则 9962 条`，二次启动不重复导入。
+- 不再需要在新部署上手跑 `cmd/fingerprint-import`（保留该命令用于用外部规则文件覆盖）。
+
+### 1.8.2 — 2026-12-07
+
+- **指纹驱动漏扫**：S1 指纹识别（ARL/fofa 方言，`body/header/title/status/banner/icon_hash`，
+  `&&` / `||` / `!` 与括号，favicon MMH3 + MD5 双哈希，落 `asset_fingerprints`）；
+  S2 按 `version_min` / `version_max` 双向过滤 POC；S4 扫描独立 worker
+  （`scan_concurrency_limit`，1–32，默认 8），与 LLM 任务槽解耦。
+- **交付口径固化**：漏扫默认不收低危（medium 起，要 `info` 须显式指定）；
+  SQL 注入必须取到数据库名才算确认，否则判「待复核」。
+- **轮次不设上限**：只看空跑与超范围——空跑判据看流量（`tool_usage` 出站计数不涨），
+  连续 12 轮或 25 分钟无推进才收尾；测完确认无漏洞同样算结果。
+- **ICP 闭环**：`icp_queries` 留痕与回放（成功/失败都记）、结果筛选 + 分页、
+  「最新登记时间」与「查询时间（精卫）」双列、按查询时间倒序；ICP 查询与建任务双流水线解耦。
+- **各页面筛选**：漏扫状态 + 关键字、资产 `has_finding`、报告列表与选漏洞弹窗筛选。
 
 ### 1.8.1 — 2026-12-06
 
@@ -383,7 +407,7 @@
 ### 方式一：使用仓库内 Compose（推荐）
 
 ```bash
-git clone --depth 1 --branch v1.8.1 https://github.com/Domren/Jingwei.git
+git clone --depth 1 --branch v1.8.3 https://github.com/Domren/Jingwei.git
 cd Jingwei/deploy
 cp .env.example .env
 # 编辑 .env：至少修改 POSTGRES_PASSWORD
@@ -395,8 +419,8 @@ docker compose up -d
 
 ```bash
 mkdir jingwei && cd jingwei
-curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v1.8.1/docker-compose.yml
-curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v1.8.1/deploy/.env.example
+curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v1.8.3/docker-compose.yml
+curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v1.8.3/deploy/.env.example
 # 编辑 .env 后启动
 docker compose pull
 docker compose up -d
@@ -410,7 +434,7 @@ docker compose up -d
 镜像发布在 GitHub Container Registry：
 
 ```bash
-docker pull ghcr.io/domren/jingwei:1.8.1
+docker pull ghcr.io/domren/jingwei:1.8.3
 ```
 
 仓库维护者将 Package 设为公开后可直接拉取。若镜像仍为私有，请使用具备
@@ -428,7 +452,7 @@ echo "$GHCR_TOKEN" | docker login ghcr.io -u Domren --password-stdin
 | --- | :---: | --- |
 | `POSTGRES_PASSWORD` | 是 | 数据库密码，建议使用字母数字强随机值 |
 | `POSTGRES_USER` / `POSTGRES_DB` | 否 | 默认均为 `jingwei` |
-| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:1.8.1` |
+| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:1.8.3` |
 | `JINGWEI_WEB_PORT` | 否 | Web/API 宿主端口，默认 `9790` |
 | `JINGWEI_PROXY_PORT` | 否 | 流量代理宿主端口，默认 `9791`，仅绑定 `127.0.0.1` |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 否 | 也可启动后在 UI 配置 |
