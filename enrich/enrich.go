@@ -27,6 +27,8 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/projectdiscovery/dnsx/libs/dnsx"
+
+	"github.com/Domren/jingwei/internal/httpc"
 )
 
 type jobKind int
@@ -130,12 +132,12 @@ func buildClient(proxy func() string) *http.Client {
 			return url.Parse(p)
 		}
 	}
-	return &http.Client{
+	return httpc.WrapClient(&http.Client{
 		Transport: tr,
 		Timeout:   httpTimeout,
 		// cap redirects; keep them within scope by re-checking at probe time
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	})
 }
 
 // ResolveDomain enqueues a DNS resolution for a domain asset (ungated). host is the

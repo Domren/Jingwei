@@ -15,10 +15,40 @@
 package httpc
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"sync"
 )
+
+// Run 标识一次请求属于哪个任务（或哪个对话会话）。
+//
+// 为什么把归属放在 ctx 而不是 Record 的参数里：Record 拿到的是 *http.Request，
+// 而请求从发起处一路带下来的 ctx 是唯一能证明「谁发的」的东西。任务 ID 写进
+// 出口目录名，就回答了「这条请求是不是本次任务产生的」——判定漏洞时最需要的
+// 恰恰是这个归属，代理索引给不了。
+type Run struct {
+	TaskID    int64
+	SessionID string
+}
+
+type runKey struct{}
+
+// WithRun 给 ctx 附加请求归属。
+func WithRun(ctx context.Context, r Run) context.Context {
+	return context.WithValue(ctx, runKey{}, r)
+}
+
+// TaskOf 读取 ctx 里的归属（无归属返回零值）。
+func TaskOf(ctx context.Context) (taskID int64, sessionID string) {
+	if ctx == nil {
+		return 0, ""
+	}
+	if r, ok := ctx.Value(runKey{}).(Run); ok {
+		return r.TaskID, r.SessionID
+	}
+	return 0, ""
+}
 
 // Recorder 拿到一次完整往返（含失败）的通知。
 //

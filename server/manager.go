@@ -22,6 +22,8 @@ import (
 	"github.com/Domren/jingwei/guard"
 	"github.com/Domren/jingwei/icpquery"
 	"github.com/Domren/jingwei/intercept"
+	"github.com/Domren/jingwei/internal/httpc"
+	"github.com/Domren/jingwei/internal/trafficbuf"
 	"github.com/Domren/jingwei/traffic"
 )
 
@@ -236,6 +238,7 @@ type Manager struct {
 	pg          *pgdb.DB
 	assets      *pgdb.AssetStore
 	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
+	trafficBuf  *trafficbuf.Buffer     // 任务窗口流量缓冲（HTTP 出口落盘，任务结束即清）
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
 	egress      *guard.EgressGuard     // process-wide platform-secret fingerprints
@@ -451,6 +454,20 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
 	m.egress = guard.NewEgressGuard()
 	m.guardPolicy = newGuardTargetPolicy(pg)
+	// 任务窗口流量缓冲：挂在 HTTP 出口上，按任务分目录落盘。
+	// 它是「这条请求是不是本任务发的」的唯一来源——录制代理的索引是全量长期的，
+	// 回答不了归属。启动时先做一次 24h 兜底清理，把上次异常退出留下的残留收掉。
+	if buf, err := trafficbuf.New(filepath.Join(dir, "tmp", "traffic-buffer")); err != nil {
+		log.Printf("[trafficbuf] 未启用: %v", err)
+	} else {
+		m.trafficBuf = buf
+		httpc.SetRecorder(buf)
+		if n, err := buf.Sweep(24 * time.Hour); err != nil {
+			log.Printf("[trafficbuf] 启动清理失败: %v", err)
+		} else if n > 0 {
+			log.Printf("[trafficbuf] 启动清理：回收 %d 个过期任务窗口", n)
+		}
+	}
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
@@ -987,6 +1004,10 @@ func (m *Manager) Close() error {
 	defer m.mu.Unlock()
 	if m.traffic != nil {
 		m.traffic.Close()
+	}
+	if m.trafficBuf != nil {
+		_ = m.trafficBuf.Close() // 等队列落盘完再关库，避免最后几条记录半写
+		httpc.SetRecorder(nil)
 	}
 	return m.pg.Close()
 }
@@ -1605,6 +1626,21 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 	return dlUnix, nil
 }
 
+// clearTrafficWindow 在任务进入终态时清掉它的流量窗口。
+//
+// 异步执行：清理是文件 I/O，不该拖慢状态写入（前端在等这个状态刷新）。
+// 被提升为证据的条目带 .ref 标记，clearTask 会跳过——清理只收未使用的候选。
+func (m *Manager) clearTrafficWindow(taskID int64) {
+	if m == nil || m.trafficBuf == nil || taskID <= 0 {
+		return
+	}
+	go func() {
+		if err := m.trafficBuf.ClearTask(taskID); err != nil {
+			log.Printf("[trafficbuf] 清理任务 %d 窗口失败: %v", taskID, err)
+		}
+	}()
+}
+
 // SetTaskStatusGuarded sets a TERMINAL status only if the task isn't already terminal
 // (resolves the completed↔timeout race — first terminal writer wins). Reflects the
 // won status on the live handle. won=false means another terminal already stuck.
@@ -1618,6 +1654,9 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	won, err = m.pg.SetTerminalStatusGuarded(n, status)
 	if err != nil || !won {
 		return won, err
+	}
+	if pgdb.IsTerminal(status) {
+		m.clearTrafficWindow(n)
 	}
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
@@ -1643,6 +1682,9 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 	}
 	if err := m.pg.SetStatus(n, status); err != nil {
 		return err
+	}
+	if pgdb.IsTerminal(status) {
+		m.clearTrafficWindow(n)
 	}
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {

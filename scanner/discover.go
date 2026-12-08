@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Domren/jingwei/internal/httpc"
 )
 
 // PortFinding is one open TCP port with optional passive fingerprint data.
@@ -398,7 +400,9 @@ func NewProberWithProxy(timeout time.Duration, proxy string) *Prober {
 		}
 	}
 	return &Prober{
-		client: &http.Client{
+		// 出口统一走 httpc：探测请求同样要进任务窗口缓冲，否则「探测到但没证据」
+		// 又会成为无法复现的结论。
+		client: httpc.WrapClient(&http.Client{
 			Transport: tr,
 			Timeout:   timeout,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -410,7 +414,7 @@ func NewProberWithProxy(timeout time.Duration, proxy string) *Prober {
 				}
 				return nil
 			},
-		},
+		}),
 		faviconCache: map[string]faviconCacheEntry{},
 	}
 }

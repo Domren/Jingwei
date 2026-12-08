@@ -17,9 +17,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Domren/jingwei/db"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/Domren/jingwei/db"
+
+	"github.com/Domren/jingwei/internal/httpc"
 )
 
 // 本文件实现自定义工具执行器(docs/自定义工具设计.md)。system=false 的 tools 行按
@@ -441,7 +443,9 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
-	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
+	// 自定义工具同样要对目标发请求：走统一出口才能进任务窗口缓冲，
+	// 否则「工具命中但拿不出报文」的老问题会从这条路复发。
+	client := httpc.WrapClient(&http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)})
 	if tr := s.httpProxyTransport(spec); tr != nil {
 		client.Transport = tr
 	}

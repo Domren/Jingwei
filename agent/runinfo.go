@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/Domren/jingwei/db"
+	"github.com/Domren/jingwei/internal/httpc"
 )
 
 // RunInfo identifies WHICH run a tool call belongs to. Tool assembly only receives
@@ -34,8 +35,12 @@ func explorationID(ts *db.ExplorationStore) int64 {
 type runInfoKey struct{}
 
 // WithRunInfo attaches run attribution to ctx.
+//
+// 同时写一份到 HTTP 出口的 ctx（httpc.WithRun）：出口层只有 ctx，拿不到本包
+// 的 RunInfo，而「这条请求是本任务发的」正是任务窗口缓冲的分目录依据。
 func WithRunInfo(ctx context.Context, ri RunInfo) context.Context {
-	return context.WithValue(ctx, runInfoKey{}, ri)
+	ctx = context.WithValue(ctx, runInfoKey{}, ri)
+	return httpc.WithRun(ctx, httpc.Run{TaskID: ri.TaskID, SessionID: ri.SessionID})
 }
 
 // RunInfoFrom reads the RunInfo (zero value if none attached).

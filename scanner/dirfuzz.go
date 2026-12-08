@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Domren/jingwei/internal/httpc"
 )
 
 // 目录枚举（C1）：字典 + 扩展名 + 状态码/长度过滤 + 每行可复现的请求与响应字节。
@@ -192,12 +194,12 @@ func dirClient(proxy string) (*http.Client, error) {
 		}
 		tr.Proxy = http.ProxyURL(pu)
 	}
-	return &http.Client{
+	return httpc.WrapClient(&http.Client{
 		Transport: tr,
 		Timeout:   10 * time.Second,
 		// 重定向本身就是枚举结果（301/302 指向哪里是重要信号），不能被客户端悄悄跟走。
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, nil
+	}), nil
 }
 
 // DirFuzz 枚举 base 下的路径。返回的每一项都带请求与响应字节。
