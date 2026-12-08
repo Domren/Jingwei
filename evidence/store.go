@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Domren/jingwei/blob"
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/internal/trafficbuf"
 	"github.com/Domren/jingwei/report"
@@ -29,7 +30,10 @@ type Store struct {
 	// Buf 是任务窗口缓冲（可为 nil）：缓冲里的请求没走录制代理，需要单独提升
 	// 成证据快照，见 evidence/buffer.go。
 	Buf *trafficbuf.Buffer
-	Dir string
+	// Blobs 是大对象存储（截图等）。nil 时截图退回 base64 入库——
+	// 只在极端降级场景出现，正常启动一定有值。
+	Blobs *blob.Store
+	Dir   string
 }
 
 func New(pg *db.DB, tr *traffic.Traffic, dir string) *Store {

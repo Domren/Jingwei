@@ -21,18 +21,58 @@ import (
 	"github.com/Domren/jingwei/report"
 )
 
+// templateMime 是报告模板的字节类型（DOCX）。
+const templateMime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
 // ensureBuiltinTemplate seeds the embedded default template into the DB on
-// first use. Idempotent: existing built-in template is left untouched.
+// first use. Idempotent: an existing built-in template is left untouched.
+//
+// 空库自愈（D6 的口子）：二进制里的模板是唯一可靠来源，库里没有就补一份。
+// 存量行还带着 bytea 时顺手迁到 blob——迁完 file_data 置 NULL，此后列表与导出
+// 都不再从 PG 拉大字段。
 func (s *Server) ensureBuiltinTemplate() {
-	if _, _, err := s.m.pg.BuiltinReportTemplate(); err == nil {
+	if _, hash, legacy, err := s.m.pg.BuiltinReportTemplateRef(); err == nil {
+		if hash == "" && len(legacy) > 0 && s.m.blobs != nil {
+			if obj, perr := s.m.blobs.Put(legacy, templateMime); perr == nil {
+				if _, uerr := s.m.pg.UpsertBuiltinTemplateBlob("Jingwei 标准漏洞报告模板", obj.Hash, obj.Size); uerr != nil {
+					_ = s.m.blobs.Release(obj.Hash)
+					log.Printf("[report] 内置模板迁移到 blob 失败: %v", uerr)
+				}
+			}
+		}
 		return
 	}
-	if len(report.DefaultTemplateDOCX) == 0 {
+	if len(report.DefaultTemplateDOCX) == 0 || s.m.blobs == nil {
 		return
 	}
-	if _, err := s.m.pg.UpsertBuiltinTemplate("Jingwei 标准漏洞报告模板", report.DefaultTemplateDOCX); err != nil {
+	obj, err := s.m.blobs.Put(report.DefaultTemplateDOCX, templateMime)
+	if err != nil {
+		log.Printf("[report] 初始化内置模板失败: %v", err)
+		return
+	}
+	if _, err := s.m.pg.UpsertBuiltinTemplateBlob("Jingwei 标准漏洞报告模板", obj.Hash, obj.Size); err != nil {
+		_ = s.m.blobs.Release(obj.Hash)
 		log.Printf("[report] 初始化内置模板失败: %v", err)
 	}
+}
+
+// templateBytes 按引用取出模板字节：hash 走 blob，存量行回退 bytea。
+//
+// 两者都没有时返回 nil（调用方据此回退内置模板），不返回错误——
+// 「模板被删了」和「模板读不出来」在导出层的处理是一样的：用内置的重出。
+func (s *Server) templateBytes(hash string, legacy []byte) []byte {
+	if hash != "" && s.m.blobs != nil {
+		rc, _, err := s.m.blobs.Open(hash)
+		if err == nil {
+			defer rc.Close()
+			if data, rerr := io.ReadAll(rc); rerr == nil {
+				return data
+			}
+		} else {
+			log.Printf("[report] 模板字节缺失（hash=%s）: %v", hash, err)
+		}
+	}
+	return legacy
 }
 
 func (s *Server) listReportTemplates(w http.ResponseWriter, r *http.Request) {
@@ -79,8 +119,15 @@ func (s *Server) uploadReportTemplate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "模板不符合强制输出结构，缺少："+strings.Join(missing, "、"))
 		return
 	}
-	t, err := s.m.pg.CreateReportTemplate(name, data)
+	obj, err := s.m.blobs.Put(data, templateMime)
 	if err != nil {
+		writeErr(w, 500, "模板入库失败: "+err.Error())
+		return
+	}
+	t, err := s.m.pg.CreateReportTemplateBlob(name, obj.Hash, obj.Size)
+	if err != nil {
+		// 行没写成，刚写的字节就是孤儿：立刻撤销引用，别留在盘上说不清。
+		_ = s.m.blobs.Release(obj.Hash)
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -253,13 +300,22 @@ func (s *Server) resolveReportTemplate(rep *db.VulnReport) ([]byte, error) {
 	var data []byte
 	var err error
 	if rep.TemplateID != nil && *rep.TemplateID > 0 {
-		_, data, err = s.m.pg.GetReportTemplateData(*rep.TemplateID)
+		var hash string
+		var legacy []byte
+		_, hash, legacy, _, err = s.m.pg.GetReportTemplateRef(*rep.TemplateID)
 		if err != nil {
 			return nil, fmt.Errorf("读取报告模板失败: %w", err)
 		}
+		data = s.templateBytes(hash, legacy)
+		if len(data) == 0 {
+			data = report.DefaultTemplateDOCX
+		}
 	} else {
-		_, data, err = s.m.pg.BuiltinReportTemplate()
-		if err != nil || len(data) == 0 {
+		_, hash, legacy, refErr := s.m.pg.BuiltinReportTemplateRef()
+		if refErr == nil {
+			data = s.templateBytes(hash, legacy)
+		}
+		if len(data) == 0 {
 			data = report.DefaultTemplateDOCX
 		}
 	}

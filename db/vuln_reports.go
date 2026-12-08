@@ -11,11 +11,15 @@ var ErrVulnReportNotFound = errors.New("vuln report not found")
 var ErrReportTemplateNotFound = errors.New("report template not found")
 
 // ReportTemplate is a DOCX template used to render vulnerability reports.
+//
+// 字节住在 blob（BlobHash），Size 是字节数。FileData 只在存量行里还有值：
+// 1.9.0 清库之后新上传一律不带 bytea，读路径先看 BlobHash 再退回 FileData。
 type ReportTemplate struct {
 	ID        int64     `json:"id"`
 	Name      string    `json:"name"`
 	Builtin   bool      `json:"builtin"`
 	Size      int       `json:"size"`
+	BlobHash  string    `json:"blob_hash,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -32,7 +36,9 @@ type VulnReport struct {
 
 func (d *DB) ListReportTemplates() ([]*ReportTemplate, error) {
 	rows, err := d.Query(`
-SELECT id, name, builtin, octet_length(file_data), created_at
+SELECT id, name, builtin,
+       CASE WHEN blob_hash <> '' THEN size ELSE COALESCE(octet_length(file_data), 0) END,
+       COALESCE(blob_hash, ''), created_at
 FROM report_templates ORDER BY builtin DESC, id ASC`)
 	if err != nil {
 		return nil, err
@@ -41,7 +47,7 @@ FROM report_templates ORDER BY builtin DESC, id ASC`)
 	out := []*ReportTemplate{}
 	for rows.Next() {
 		var t ReportTemplate
-		if err := rows.Scan(&t.ID, &t.Name, &t.Builtin, &t.Size, &t.CreatedAt); err != nil {
+		if err := rows.Scan(&t.ID, &t.Name, &t.Builtin, &t.Size, &t.BlobHash, &t.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, &t)
@@ -49,40 +55,69 @@ FROM report_templates ORDER BY builtin DESC, id ASC`)
 	return out, rows.Err()
 }
 
-func (d *DB) GetReportTemplateData(id int64) (name string, data []byte, err error) {
-	err = d.QueryRow(`SELECT name, file_data FROM report_templates WHERE id=$1`, id).Scan(&name, &data)
+// GetReportTemplateRef 读取模板引用：BlobHash 非空时字节在 blob 里，
+// Legacy 只在存量行里给值。
+//
+// 为什么不再直接返回 []byte：模板是二进制大对象，每次都从 PG 读出来会让
+// 列表/导出都背着几 MB 的 bytea 走；改由调用方按 hash 去 blob 取，并按需缓存。
+func (d *DB) GetReportTemplateRef(id int64) (name, hash string, legacy []byte, size int64, err error) {
+	var data []byte
+	var h sql.NullString
+	var sz sql.NullInt64
+	err = d.QueryRow(`SELECT name, COALESCE(blob_hash, ''),
+		file_data, CASE WHEN blob_hash <> '' THEN size ELSE COALESCE(octet_length(file_data),0) END
+		FROM report_templates WHERE id=$1`, id).Scan(&name, &h, &data, &sz)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil, ErrReportTemplateNotFound
+		return "", "", nil, 0, ErrReportTemplateNotFound
 	}
-	return name, data, err
+	if err != nil {
+		return "", "", nil, 0, err
+	}
+	if h.Valid {
+		hash = h.String
+	}
+	if sz.Valid {
+		size = sz.Int64
+	}
+	return name, hash, data, size, nil
 }
 
-// BuiltinReportTemplate returns the built-in template, if present.
-func (d *DB) BuiltinReportTemplate() (id int64, data []byte, err error) {
-	err = d.QueryRow(`SELECT id, file_data FROM report_templates WHERE builtin=true LIMIT 1`).Scan(&id, &data)
+// BuiltinReportTemplateRef returns the built-in template reference, if present.
+func (d *DB) BuiltinReportTemplateRef() (id int64, hash string, legacy []byte, err error) {
+	var data []byte
+	var h sql.NullString
+	err = d.QueryRow(`SELECT id, COALESCE(blob_hash, ''), file_data
+		FROM report_templates WHERE builtin=true LIMIT 1`).Scan(&id, &h, &data)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil, ErrReportTemplateNotFound
+		return 0, "", nil, ErrReportTemplateNotFound
 	}
-	return id, data, err
+	if h.Valid {
+		hash = h.String
+	}
+	return id, hash, data, err
 }
 
-func (d *DB) UpsertBuiltinTemplate(name string, data []byte) (int64, error) {
+// UpsertBuiltinTemplateBlob 写入内置默认模板（幂等）。内置模板只可能有一行，
+// 由 idx_report_templates_builtin 的部分唯一索引保证。
+func (d *DB) UpsertBuiltinTemplateBlob(name, hash string, size int64) (int64, error) {
 	var id int64
 	err := d.QueryRow(`
-INSERT INTO report_templates(name, builtin, file_data)
-VALUES ($1, true, $2)
-ON CONFLICT ((builtin)) WHERE builtin DO UPDATE SET name=EXCLUDED.name, file_data=EXCLUDED.file_data
-RETURNING id`, name, data).Scan(&id)
+INSERT INTO report_templates(name, builtin, blob_hash, size)
+VALUES ($1, true, $2, $3)
+ON CONFLICT ((builtin)) WHERE builtin DO UPDATE
+SET name=EXCLUDED.name, blob_hash=EXCLUDED.blob_hash, size=EXCLUDED.size, file_data=NULL
+RETURNING id`, name, hash, size).Scan(&id)
 	return id, err
 }
 
-func (d *DB) CreateReportTemplate(name string, data []byte) (*ReportTemplate, error) {
+// CreateReportTemplateBlob 新增一份上传模板（非内置）。
+func (d *DB) CreateReportTemplateBlob(name, hash string, size int64) (*ReportTemplate, error) {
 	var t ReportTemplate
 	err := d.QueryRow(`
-INSERT INTO report_templates(name, builtin, file_data)
-VALUES ($1, false, $2)
-RETURNING id, name, builtin, octet_length(file_data), created_at`, name, data).
-		Scan(&t.ID, &t.Name, &t.Builtin, &t.Size, &t.CreatedAt)
+INSERT INTO report_templates(name, builtin, blob_hash, size)
+VALUES ($1, false, $2, $3)
+RETURNING id, name, builtin, size, blob_hash, created_at`, name, hash, size).
+		Scan(&t.ID, &t.Name, &t.Builtin, &t.Size, &t.BlobHash, &t.CreatedAt)
 	if err != nil {
 		return nil, err
 	}

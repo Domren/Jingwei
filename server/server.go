@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3005,6 +3006,9 @@ func (s *Server) listFindingScreenshots(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 500, err.Error())
 		return
 	}
+	if withData {
+		s.fillShotData(shots)
+	}
 	writeJSON(w, 200, map[string]any{"screenshots": shots})
 }
 
@@ -3031,12 +3035,64 @@ func (s *Server) addFindingScreenshot(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "截图过大（上限 8MB base64）")
 		return
 	}
-	sid, err := s.m.pg.AddFindingScreenshot(id, body.Caption, body.Data)
+	png, err := base64.StdEncoding.DecodeString(strings.TrimSpace(body.Data))
+	if err != nil {
+		writeErr(w, 400, "data 不是合法的 base64 PNG")
+		return
+	}
+	if !bytes.HasPrefix(png, []byte("\x89PNG\r\n\x1a\n")) {
+		writeErr(w, 400, "data 不是 PNG 图片")
+		return
+	}
+	sid, err := s.saveFindingScreenshot(id, body.Caption, png)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 201, map[string]any{"id": sid})
+}
+
+// saveFindingScreenshot 把 PNG 写进 blob 并登记（D4）。库只留 hash + size，
+// 不再把 base64 塞进 bytea：列表页不该为了显示标题就把整张图读进内存。
+func (s *Server) saveFindingScreenshot(findingID int64, caption string, png []byte) (int64, error) {
+	if s.m.blobs == nil {
+		return s.m.pg.AddFindingScreenshotLegacy(findingID, caption, base64.StdEncoding.EncodeToString(png))
+	}
+	obj, err := s.m.blobs.Put(png, "image/png")
+	if err != nil {
+		return 0, err
+	}
+	id, err := s.m.pg.AddFindingScreenshotRef(findingID, caption, obj.Hash, obj.Size)
+	if err != nil {
+		_ = s.m.blobs.Release(obj.Hash)
+		return 0, err
+	}
+	return id, nil
+}
+
+// fillShotData 给 blob 行补上 base64 字节（存量行本来就带 data，原样保留）。
+// 读不到字节时只记日志并跳过这一张：一张图缺失不该让整页 500。
+func (s *Server) fillShotData(shots []db.FindingScreenshot) {
+	if s.m.blobs == nil {
+		return
+	}
+	for i := range shots {
+		if shots[i].BlobHash == "" || shots[i].Data != "" {
+			continue
+		}
+		rc, _, err := s.m.blobs.Open(shots[i].BlobHash)
+		if err != nil {
+			log.Printf("[evidence] 截图字节缺失（id=%d hash=%s）: %v", shots[i].ID, shots[i].BlobHash, err)
+			continue
+		}
+		data, rerr := io.ReadAll(rc)
+		rc.Close()
+		if rerr != nil {
+			log.Printf("[evidence] 读取截图失败（id=%d）: %v", shots[i].ID, rerr)
+			continue
+		}
+		shots[i].Data = base64.StdEncoding.EncodeToString(data)
+	}
 }
 
 // attachFindingScreenshots bulk-loads evidence screenshots (base64 PNG) for a
@@ -3054,6 +3110,9 @@ func (s *Server) attachFindingScreenshots(fs []*db.DBFinding) error {
 	byID, err := s.m.pg.ListFindingScreenshotsForFindings(ids)
 	if err != nil {
 		return err
+	}
+	for fid := range byID {
+		s.fillShotData(byID[fid])
 	}
 	for _, f := range fs {
 		if shots, ok := byID[f.ID]; ok {

@@ -1183,6 +1183,10 @@ CREATE TABLE IF NOT EXISTS finding_screenshots (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_finding_screenshots_finding ON finding_screenshots(finding_id);
+-- 截图同理：base64 进 bytea 会让每次查询都把整张图读进内存，列表页也跟着慢。
+-- 新截图只写 blob_hash + size，data 留给存量行，读路径先看 hash。
+ALTER TABLE finding_screenshots ADD COLUMN IF NOT EXISTS blob_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE finding_screenshots ADD COLUMN IF NOT EXISTS size BIGINT NOT NULL DEFAULT 0;
 -- 原始 HTTP 请求/响应报文(PoC 原文)；由 nuclei -irr 或深度利用记录写入。
 -- 非 HTTP 漏洞或未采集时为空字符串，与「空报告」区分开。
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS http_request  TEXT NOT NULL DEFAULT '';
@@ -2445,6 +2449,12 @@ CREATE TABLE IF NOT EXISTS report_templates (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_report_templates_builtin
     ON report_templates ((builtin)) WHERE builtin;
+-- 模板字节改走 blob（D4）：file_data 只留给存量行，新上传一律写 blob_hash + size。
+-- 留住 file_data 而不是直接删列，是为了让旧库启动时不至于读不到模板；读路径
+-- 先看 blob_hash，为空再退回 file_data。
+ALTER TABLE report_templates ADD COLUMN IF NOT EXISTS blob_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE report_templates ADD COLUMN IF NOT EXISTS size BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE report_templates ALTER COLUMN file_data DROP NOT NULL;
 
 CREATE TABLE IF NOT EXISTS vuln_reports (
     id          BIGSERIAL PRIMARY KEY,

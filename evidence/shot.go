@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -286,7 +287,29 @@ func (s *Store) CaptureFindingShot(ctx context.Context, findingID int64) (int64,
 	}
 	caption := fmt.Sprintf("自动取证 %s %s · %s", binding.Snapshot.Method, binding.Snapshot.URL,
 		spec.CapturedAt.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05"))
-	return s.DB.AddFindingScreenshot(findingID, caption, base64.StdEncoding.EncodeToString(png))
+	return s.saveShot(findingID, caption, png)
+}
+
+// saveShot 把 PNG 写进 blob，库里只留指针（D4）。
+//
+// blob 不可用时退回 base64 入库并打日志：截图是证据，宁可库胖一点也不能丢，
+// 但要留下「这次退化过了」的痕迹，免得以后查不清为什么库里又出现大字段。
+func (s *Store) saveShot(findingID int64, caption string, png []byte) (int64, error) {
+	if s.Blobs != nil {
+		obj, err := s.Blobs.Put(png, "image/png")
+		if err != nil {
+			return 0, err
+		}
+		id, err := s.DB.AddFindingScreenshotRef(findingID, caption, obj.Hash, obj.Size)
+		if err != nil {
+			// 行没落成，字节就是孤儿：立刻撤销引用，别留在盘上说不清。
+			_ = s.Blobs.Release(obj.Hash)
+			return 0, err
+		}
+		return id, nil
+	}
+	log.Printf("[evidence] blob 存储不可用，截图退回 base64 入库（finding=%d）", findingID)
+	return s.DB.AddFindingScreenshotLegacy(findingID, caption, base64.StdEncoding.EncodeToString(png))
 }
 
 // RenderPagePNG opens a URL in the headless browser and screenshots the
@@ -372,7 +395,7 @@ func (s *Store) CapturePageShot(ctx context.Context, findingID int64) (int64, er
 	}
 	caption := fmt.Sprintf("页面取证 %s · %s", target,
 		time.Now().In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05"))
-	return s.DB.AddFindingScreenshot(findingID, caption, base64.StdEncoding.EncodeToString(png))
+	return s.saveShot(findingID, caption, png)
 }
 
 // CaptureShot renders and stores the forensic panel of a finding. It is the

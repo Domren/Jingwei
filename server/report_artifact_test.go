@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Domren/jingwei/blob"
 	"github.com/Domren/jingwei/db"
@@ -43,7 +45,10 @@ func TestReportArtifactRecordedWithBytes(t *testing.T) {
 	m.blobs = bs
 	s := &Server{m: m}
 
-	rep, err := pg.CreateVulnReport("留档验证报告", nil, []int64{fid})
+	// 报告名带纳秒后缀：让这份报告的字节与历史任何一次都不同，从而拿到一个
+	// 全新的 blob hash。blob_objects 是跨测试运行持久的，只有 hash 唯一才能断言
+	// 绝对引用数，否则只能看增量，测不出「多引用被撤销」。
+	rep, err := pg.CreateVulnReport(fmt.Sprintf("留档验证报告-%d", time.Now().UnixNano()), nil, []int64{fid})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +85,15 @@ func TestReportArtifactRecordedWithBytes(t *testing.T) {
 		t.Fatal("on-disk bytes do not match the recorded hash")
 	}
 
-	// 再导一次：字节相同 → 不新增行，引用计数也不该虚高。
+	// 再导一次：字节相同 → 不新增行，引用计数也不该再涨。
+	// blob_objects 跨测试运行持久，所以不比绝对值，只比「第二次有没有多算」。
+	firstRefs := 0
+	if obj, serr := bs.Stat(wantHash); serr == nil {
+		firstRefs = obj.Refs
+	}
+	if firstRefs < 1 {
+		t.Fatalf("blob refs after first export = %d, want >=1", firstRefs)
+	}
 	if _, err := s.renderVulnReportDOCX(context.Background(), rep); err != nil {
 		t.Fatalf("second render: %v", err)
 	}
@@ -95,7 +108,7 @@ func TestReportArtifactRecordedWithBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if obj.Refs != 1 {
-		t.Fatalf("blob refs = %d, want 1（重复导出必须撤销多余引用）", obj.Refs)
+	if obj.Refs != firstRefs {
+		t.Fatalf("blob refs = %d, want %d（重复导出必须撤销多余引用）", obj.Refs, firstRefs)
 	}
 }

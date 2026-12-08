@@ -24,6 +24,8 @@ func (s *Server) evidenceStore() *evidence.Store {
 	// 缓冲条目（buf: 前缀）需要由证据库提升为快照，否则「未走代理的请求」永远
 	// 进不了报告。
 	st.SetBuffer(s.m.trafficBuf)
+	// 截图写 blob（D4）：库里只留 hash，列表页不再拖着 base64 走。
+	st.Blobs = s.m.blobs
 	return st
 }
 
