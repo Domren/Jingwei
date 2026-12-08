@@ -351,7 +351,50 @@ func (s *Server) renderVulnReportDOCX(ctx context.Context, rep *db.VulnReport) (
 	if err != nil {
 		return nil, fmt.Errorf("生成报告失败: %w", err)
 	}
+	// D3：字节进 blob，库里留一行指针。正文条目数单独统计——附录里的未验证
+	// 发现不构成交付结论，不能算进「这份报告写了几个漏洞」。
+	verified := 0
+	for _, f := range fs {
+		if f != nil && f.EvidenceVerdict == "verified" {
+			verified++
+		}
+	}
+	s.recordReportArtifact(rep, out, verified)
 	return out, nil
+}
+
+// reportArtifactMime 是报告留档的字节类型（DOCX）。
+const reportArtifactMime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+// recordReportArtifact 把刚渲染出来的报告字节写进 blob 并登记一行（D3）。
+//
+// 失败只记日志：报告已经渲染成功，不能因为留档失败让操作员拿不到报告；
+// 但反过来也绝不允许「先登记后写字节」——那会留下指向空路径的行。
+func (s *Server) recordReportArtifact(rep *db.VulnReport, data []byte, findingCount int) {
+	if s.m.blobs == nil || rep == nil {
+		return
+	}
+	obj, err := s.m.blobs.Put(data, reportArtifactMime)
+	if err != nil {
+		log.Printf("[report] 报告留档失败（导出不受影响）: %v", err)
+		return
+	}
+	_, err = s.m.pg.RecordReportArtifact(db.ReportArtifact{
+		ReportID:     rep.ID,
+		BlobHash:     obj.Hash,
+		Size:         obj.Size,
+		FindingCount: findingCount,
+		TemplateID:   rep.TemplateID,
+		GeneratedAt:  reportGeneratedAt(rep),
+	})
+	switch {
+	case errors.Is(err, db.ErrReportArtifactExists):
+		// 同一份字节已经留过档：撤销这次多出来的引用，避免引用计数虚高后永不归零。
+		_ = s.m.blobs.Release(obj.Hash)
+	case err != nil:
+		_ = s.m.blobs.Release(obj.Hash)
+		log.Printf("[report] 报告留档失败（导出不受影响）: %v", err)
+	}
 }
 
 // exportVulnReport renders the report from its template and streams the DOCX.

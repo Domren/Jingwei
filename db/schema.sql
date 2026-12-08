@@ -2457,6 +2457,23 @@ CREATE TABLE IF NOT EXISTS vuln_reports (
 );
 CREATE INDEX IF NOT EXISTS idx_vuln_reports_updated ON vuln_reports(updated_at DESC);
 
+-- 报告产物留档：导出的 DOCX 字节进 blob，这里只留指针。
+-- 报告一旦交付就是对客户的结论，必须能回答「当时给他的是哪一份」：只存参数不行
+-- （模板/证据/判定都会变），只存文件不行（没有 sha 就无法证明副本没被改过）。
+-- (report_id, blob_hash) 唯一：同一份字节重复导出只留一行，点十次下载不会多十行。
+CREATE TABLE IF NOT EXISTS report_artifacts (
+    id            BIGSERIAL PRIMARY KEY,
+    report_id     BIGINT NOT NULL REFERENCES vuln_reports(id) ON DELETE CASCADE,
+    blob_hash     TEXT NOT NULL,
+    size          BIGINT NOT NULL,
+    finding_count INTEGER NOT NULL DEFAULT 0,
+    template_id   BIGINT,
+    generated_at  TIMESTAMPTZ NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_report_artifacts_hash ON report_artifacts(report_id, blob_hash);
+CREATE INDEX IF NOT EXISTS idx_report_artifacts_report ON report_artifacts(report_id, created_at DESC);
+
 -- =====================================================================
 -- N. ICP 备案查询历史（2026-12-07）
 -- 功能页可见性：ICP 查询页必须能回放"查过谁、查到什么、落了哪些资产"，

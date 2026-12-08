@@ -17,6 +17,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Domren/jingwei/agent"
 	"github.com/Domren/jingwei/assets"
+	"github.com/Domren/jingwei/blob"
 	pgdb "github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/enrich"
 	"github.com/Domren/jingwei/guard"
@@ -239,6 +240,7 @@ type Manager struct {
 	assets      *pgdb.AssetStore
 	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
 	trafficBuf  *trafficbuf.Buffer     // 任务窗口流量缓冲（HTTP 出口落盘，任务结束即清）
+	blobs       *blob.Store            // 内容寻址大对象：报告 DOCX / 上传模板 / 截图
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
 	egress      *guard.EgressGuard     // process-wide platform-secret fingerprints
@@ -452,6 +454,14 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		log.Printf("[intent] 回填 %d 条历史 blocked 意图的原因为 unknown（原因当时未记录）", n)
 	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	// 大对象存储：报告字节、上传模板、截图一律走这里，库里只留 hash + 引用计数。
+	// 放在问题排查最前面：目录挂错（相对路径/只读挂载）时启动就该看见，而不是
+	// 等第一次导出报告才发现「文件写不进去」。
+	if bs, err := blob.NewStore(filepath.Join(dir, "blobs"), pg.DB); err != nil {
+		log.Printf("[blob] 未启用（报告/模板/截图将无法留档）: %v", err)
+	} else {
+		m.blobs = bs
+	}
 	m.egress = guard.NewEgressGuard()
 	m.guardPolicy = newGuardTargetPolicy(pg)
 	// 任务窗口流量缓冲：挂在 HTTP 出口上，按任务分目录落盘。
