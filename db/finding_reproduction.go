@@ -165,6 +165,9 @@ func (r *Reproduction) Normalize() {
 		}
 		r.Poc.Headers = hd
 	}
+	// 先取出 bypass 再整体替换：下面的字面量不含 Bypass，先替换就等于把它清空，
+	// 「绕过说明」会永远消失（报告里这一栏一直空着，还查不出原因）。
+	bypassIn := r.Rationale.Bypass
 	r.Rationale = RationaleBlock{
 		WhyTarget:   strings.TrimSpace(r.Rationale.WhyTarget),
 		WhyEndpoint: strings.TrimSpace(r.Rationale.WhyEndpoint),
@@ -174,7 +177,7 @@ func (r *Reproduction) Normalize() {
 		Limitation:  strings.TrimSpace(r.Rationale.Limitation),
 	}
 	var bypass []string
-	for _, b := range r.Rationale.Bypass {
+	for _, b := range bypassIn {
 		if b = strings.TrimSpace(b); b != "" {
 			bypass = append(bypass, b)
 		}

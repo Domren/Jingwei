@@ -615,6 +615,23 @@ func docxCodeBlock(text string) string {
 	return b.String()
 }
 
+// docxProseParagraph 渲染正文段落（非代码、非表格）：微软雅黑五号，行距 1.25。
+func docxProseParagraph(text string) string {
+	rPr := `<w:rFonts w:ascii="微软雅黑" w:hAnsi="微软雅黑" w:eastAsia="微软雅黑"/>` +
+		`<w:color w:val="262626"/><w:sz w:val="20"/><w:szCs w:val="20"/>`
+	var b strings.Builder
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		b.WriteString(`<w:p><w:pPr><w:spacing w:before="40" w:after="40" w:line="300" w:lineRule="auto"/><w:rPr>` +
+			rPr + `</w:rPr></w:pPr><w:r><w:rPr>` + rPr +
+			`</w:rPr><w:t xml:space="preserve">` + docxEscape(line) + `</w:t></w:r></w:p>`)
+	}
+	return b.String()
+}
+
 // docxSmallLabel renders the grey "请求"/"响应" caption above a code block.
 func docxSmallLabel(text string) string {
 	rPr := `<w:rFonts w:ascii="微软雅黑" w:hAnsi="微软雅黑" w:eastAsia="微软雅黑"/>` +
@@ -1190,6 +1207,13 @@ func renderTemplateDOCXOnce(template []byte, in TemplateDOCXInput) ([]byte, erro
 				sec = insertParaBeforeHeading(sec, fmt.Sprintf("2.%d.3 修复建议", n),
 					docxSmallLabel("证据摘录（完整核验过程，逐条请求响应的判定依据）")+
 						docxCodeBlock(truncateForTemplate(ev, 20000)))
+			}
+			// 分析补充（D2）：入库时固化的一段文字，导出只读、不重新生成。
+			// 为什么不能现生成：同一份报告两次导出必须字节一致，而「影响描述」
+			// 属于交付结论，同一漏洞每导一次换一个说法，客户会当成两份结论。
+			if an := db.SanitizeAnalysis(f.Analysis); an != "" {
+				sec = insertParaBeforeHeading(sec, fmt.Sprintf("2.%d.3 修复建议", n),
+					docxSmallLabel("分析补充（入库时固化，导出不再生成）")+docxProseParagraph(an))
 			}
 			sec = setParagraphAfterHeading(sec, fmt.Sprintf("2.%d.3 修复建议", n), findingRemediation(f))
 			rebuilt.WriteString(sec)

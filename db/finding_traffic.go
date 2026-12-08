@@ -352,6 +352,9 @@ type RecordFindingInput struct {
 	EvidenceVerdict string
 	// EvidenceVerdictReason 是判定说明（缺什么/为什么排除），附录直接引用。
 	EvidenceVerdictReason string
+	// Analysis 是「为什么危险、边界在哪」的分析补充，入库时固化一次。
+	// 空值表示由平台按 Rationale 机械拼装（ComposeAnalysis），导出不再现生成。
+	Analysis string
 }
 
 // storeRawPacketsTx writes agent-supplied raw protocol bytes onto a finding.
@@ -522,7 +525,19 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,NULLIF($10,''),$11,$12,$13,$14) RETU
 	if err := writeDossierTx(tx, out.FindingID, in, prepared, dossierAssetURL(in, prepared), out.Traffic.Bindings); err != nil {
 		return nil, err
 	}
+	// 分析补充与漏洞同事务固化（D2）：导出只读这一份，绝不在渲染时重新生成。
+	if err := writeAnalysisTx(tx, out.FindingID, analysisText(in), "agent"); err != nil {
+		return nil, err
+	}
 	return out, nil
+}
+
+// analysisText 优先用调用方给的分析，其次按 rationale 机械拼装。
+func analysisText(in RecordFindingInput) string {
+	if s := strings.TrimSpace(in.Analysis); s != "" {
+		return s
+	}
+	return ComposeAnalysis(in.Reproduction)
 }
 
 // FindingClassKey folds the free-form vulnclass/name an LLM writes into a
@@ -747,6 +762,9 @@ func mergeAgentFindingTx(ctx context.Context, tx *sql.Tx, findingID, nodeID int6
 		}
 	}
 	if err := writeDossierTx(tx, findingID, in, prepared, dossierAssetURL(in, prepared), traffic.Bindings); err != nil {
+		return nil, err
+	}
+	if err := writeAnalysisTx(tx, findingID, analysisText(in), "agent"); err != nil {
 		return nil, err
 	}
 	// 合并时以最新一次判定为准：新一轮证据更全（补绑了 proof），旧的 unverified

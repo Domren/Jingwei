@@ -335,6 +335,83 @@ func SanitizeAnalysis(s string) string {
 	return out
 }
 
+// ComposeAnalysis 把复现里的「理由」整理成一段分析补充（≤500 字）。
+//
+// 报告里「为什么危险、边界在哪」以前是导出时现生成，同一份报告每次措辞都不同；
+// 现在改成入库时固化：内容来自模型自己写的 rationale，导出只读。给不出理由的
+// 就留空——空白比一段编造的影响描述更诚实。
+func ComposeAnalysis(repro *Reproduction) string {
+	if repro == nil {
+		return ""
+	}
+	r := repro.Rationale
+	var parts []string
+	add := func(label, v string) {
+		if v = strings.TrimSpace(v); v != "" {
+			parts = append(parts, label+"："+v)
+		}
+	}
+	add("影响", r.Impact)
+	add("适用范围与限制", r.Limitation)
+	add("为什么选这个目标", r.WhyTarget)
+	add("为什么是这个接口", r.WhyEndpoint)
+	add("为什么是这个参数", r.WhyParam)
+	add("为什么是这个载荷", r.WhyPayload)
+	if len(r.Bypass) > 0 {
+		add("绕过说明", strings.Join(r.Bypass, "；"))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return SanitizeAnalysis(strings.Join(parts, "\n"))
+}
+
+// writeAnalysisTx 在发现入库的同一事务里固化分析补充。
+//
+// 为什么必须进事务：分析和漏洞是同一份档案的两半，事务外写会出现「漏洞在、
+// 分析丢」的中间态；导出时读到空分析又会以为「模型没写」，于是重新生成——
+// 那就退回到「同一条漏洞每次报告措辞不同」的老问题。
+func writeAnalysisTx(tx *sql.Tx, findingID int64, body, source string) error {
+	body = SanitizeAnalysis(body)
+	if body == "" {
+		return nil
+	}
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" {
+		src = "agent"
+	}
+	_, err := tx.Exec(`INSERT INTO finding_analysis(finding_id, body, source, chars, updated_at)
+		VALUES($1,$2,$3,$4,now())
+		ON CONFLICT (finding_id) DO UPDATE SET body=EXCLUDED.body, source=EXCLUDED.source,
+		chars=EXCLUDED.chars, updated_at=now()`,
+		findingID, body, src, utf8.RuneCountInString(body))
+	return err
+}
+
+// FindAnalyses 批量读分析补充（导出用）。空结果不含 key，调用方按「没有分析」处理。
+func (d *DB) FindAnalyses(findingIDs []int64) (map[int64]string, error) {
+	out := map[int64]string{}
+	if len(findingIDs) == 0 {
+		return out, nil
+	}
+	rows, err := d.Query(`SELECT finding_id, body FROM finding_analysis WHERE finding_id = ANY($1)`, findingIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var body sql.NullString
+		if err := rows.Scan(&id, &body); err != nil {
+			return nil, err
+		}
+		if body.Valid && strings.TrimSpace(body.String) != "" {
+			out[id] = body.String
+		}
+	}
+	return out, rows.Err()
+}
+
 // GetFindingAnalysis 读取分析补充（无记录返回空串）。
 func (d *DB) GetFindingAnalysis(ctx context.Context, findingID int64) (string, error) {
 	var body string

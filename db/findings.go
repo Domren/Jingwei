@@ -57,10 +57,13 @@ type DBFinding struct {
 	EvidenceVerdict string
 	// EvidenceVerdictReason 是判定说明（缺什么/为什么排除），附录直接引用。
 	EvidenceVerdictReason string
-	Report                string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
-	HTTPRequest           string // 原始 HTTP 请求报文;扫描/深度利用/自定义请求产生
-	HTTPResponse          string // 原始 HTTP 响应报文
-	CreatedAt             time.Time
+	// Analysis 是入库时固化的分析补充（finding_analysis），导出示时由 server 层
+	// 批量填进来，不参与 findings 的查询列——它住在另一张表。
+	Analysis     string
+	Report       string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
+	HTTPRequest  string // 原始 HTTP 请求报文;扫描/深度利用/自定义请求产生
+	HTTPResponse string // 原始 HTTP 响应报文
+	CreatedAt    time.Time
 	// Confidence 是执行结果的置信度：observed 亲眼观测到（默认）/ inferred 由回显推断
 	// （例如 WAF 改写后的回显）/ failed 执行失败无结果。报告正文只引用 observed。
 	Confidence      string
@@ -816,14 +819,21 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		var aidsJSON string
 		var cvss sql.NullFloat64
 		var reproText string
+		var companyID sql.NullInt64
+		// 列序必须与 findingSelectCols 完全一致：漏一列就是「导出接口 500」。
+		// B4 加了四列、C1 加了两列，这里没跟上，曾经 32 列只给 25 个目标。
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
 			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &cvss, &f.TrafficCount, &reproText, &f.DedupeKey, &f.Confidence,
+			&f.AssetURL, &companyID, &f.SeveritySource, &f.DossierState, &f.DossierVersion, &f.EvidenceVerdict, &f.EvidenceVerdictReason,
 			&f.Report, &f.HTTPRequest, &f.HTTPResponse, &f.ScanTaskID, &f.ScanTaskName); err != nil {
 			return nil, err
 		}
 		if cvss.Valid {
 			f.CVSS = &cvss.Float64
+		}
+		if companyID.Valid {
+			f.CompanyID = &companyID.Int64
 		}
 		f.Reproduction = ParseReproduction(reproText)
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)

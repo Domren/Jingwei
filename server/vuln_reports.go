@@ -273,6 +273,35 @@ func (s *Server) resolveReportTemplate(rep *db.VulnReport) ([]byte, error) {
 	return data, nil
 }
 
+// hydrateFindingAnalysis 把入库时固化的分析补充填到导出用 finding 上（D2）。
+//
+// 导出阶段没有任何 LLM 调用：读到什么就印什么。分析缺失只是少一段文字，
+// 绝不能在这里「补一段」——那会让报告内容随导出次数变化。
+func (s *Server) hydrateFindingAnalysis(fs []*db.DBFinding) {
+	ids := make([]int64, 0, len(fs))
+	for _, f := range fs {
+		if f != nil && f.ID > 0 {
+			ids = append(ids, f.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	m, err := s.m.pg.FindAnalyses(ids)
+	if err != nil {
+		log.Printf("[report] 读取分析补充失败（按无分析渲染）: %v", err)
+		return
+	}
+	for _, f := range fs {
+		if f == nil {
+			continue
+		}
+		if an, ok := m[f.ID]; ok {
+			f.Analysis = an
+		}
+	}
+}
+
 // reportGeneratedAt 报告日期固定为「报告创建时刻」（本地时区、精确到秒）。
 //
 // 不能用导出时刻：同一份报告导出十次就是十个日期、十份字节、十个 hash，
@@ -314,6 +343,7 @@ func (s *Server) renderVulnReportDOCX(ctx context.Context, rep *db.VulnReport) (
 			return nil, fmt.Errorf("加载证据失败: %w", err)
 		}
 		hydrateFindingRawHTTP(fs, stage)
+		s.hydrateFindingAnalysis(fs)
 	}
 	out, err := report.RenderTemplateDOCX(tplData, report.TemplateDOCXInput{
 		ReportName: rep.Name, GeneratedAt: reportGeneratedAt(rep), Findings: fs,
