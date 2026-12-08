@@ -788,6 +788,51 @@ func QueryByUnitBrowser(ctx context.Context, company string) BrowserRun {
 	return BrowserRun{Err: "批量查询未返回该企业的结果"}
 }
 
+// QueryBatchBrowserParallel 把一批企业分给 concurrency 个分片并发查。
+//
+// 每个分片走一次 QueryBatchBrowser → 独立 node 进程、独立临时目录、独立 browser 与
+// context（cookie/会话互不可见），因此滑块求解、验证码校验、频控额度都彼此独立：
+// 单个会话仍是串行（不触发工信部对同一会话的频控），整体吞吐却接近 N 倍。
+func QueryBatchBrowserParallel(ctx context.Context, companies []string, concurrency int) BatchResult {
+	if concurrency <= 1 || len(companies) <= 1 {
+		return QueryBatchBrowser(ctx, companies)
+	}
+	if concurrency > len(companies) {
+		concurrency = len(companies)
+	}
+	shards := make([][]string, concurrency)
+	for i, c := range companies {
+		shards[i%concurrency] = append(shards[i%concurrency], c)
+	}
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		out = BatchResult{Runs: make(map[string]BrowserRun, len(companies))}
+	)
+	for _, shard := range shards {
+		if len(shard) == 0 {
+			continue
+		}
+		wg.Add(1)
+		go func(sh []string) {
+			defer wg.Done()
+			r := QueryBatchBrowser(ctx, sh)
+			mu.Lock()
+			defer mu.Unlock()
+			for k, v := range r.Runs {
+				out.Runs[k] = v
+				if v.Err == "" {
+					out.OK++
+				} else {
+					out.Fail++
+				}
+			}
+		}(shard)
+	}
+	wg.Wait()
+	return out
+}
+
 // QueryBatchBrowser 一个浏览器会话串行查完整批企业。
 // 每家企业独立超时（脚本内 90s），企业间隔 gapMs（脚本内默认 2.5s，频控防线）。
 // 返回 map[企业名]BrowserRun。

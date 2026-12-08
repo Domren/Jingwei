@@ -237,8 +237,18 @@ func shouldFailover(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
 	}
-	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if ctx.Err() != nil {
+		// 父上下文已结束：用户停任务 / 任务级超时，换链只会白烧另一条 key。
 		return false
+	}
+	// 父 ctx 还活着、本轮却被取消 → 监督层首帧超时（stalled）：端点建连后不回话。
+	// R25：这类必须换链并计入熔断。云端御界 502 时 4 个任务各卡 4 小时、
+	// trips 涨到 35 也不切链，就是因为它被当成「用户取消」直接返回了。
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return false // 单发 HTTP 超时保持原口径
 	}
 	if isContentPolicyFailure(err) {
 		return false

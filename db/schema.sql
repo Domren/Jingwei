@@ -2421,3 +2421,36 @@ CREATE TABLE IF NOT EXISTS icp_queries (
 );
 CREATE INDEX IF NOT EXISTS icp_queries_nkey_idx ON icp_queries (nkey, created_at DESC);
 CREATE INDEX IF NOT EXISTS icp_queries_created_idx ON icp_queries (created_at DESC);
+
+-- S1：指纹规则库（源自 Hephaestus finger.yaml，Apache-2.0）与资产指纹观察。
+CREATE TABLE IF NOT EXISTS fingerprint_rules (
+    id          TEXT PRIMARY KEY,
+    family      TEXT NOT NULL DEFAULT '',
+    name        TEXT NOT NULL DEFAULT '',
+    rule        JSONB NOT NULL DEFAULT '[]',
+    vendor      TEXT NOT NULL DEFAULT '',
+    source      TEXT NOT NULL DEFAULT 'hephaestus',
+    enabled     BOOLEAN NOT NULL DEFAULT true,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS fingerprint_rules_family_idx ON fingerprint_rules (family);
+
+CREATE TABLE IF NOT EXISTS asset_fingerprints (
+    id          BIGSERIAL PRIMARY KEY,
+    asset_id    BIGINT NOT NULL DEFAULT 0,
+    url         TEXT NOT NULL DEFAULT '',
+    product     TEXT NOT NULL,
+    version     TEXT NOT NULL DEFAULT '',
+    family      TEXT NOT NULL DEFAULT '',
+    locations   TEXT[] NOT NULL DEFAULT '{}',
+    evidence    TEXT NOT NULL DEFAULT '',
+    state       TEXT NOT NULL DEFAULT 'hit',
+    observed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS asset_fingerprints_asset_idx ON asset_fingerprints (asset_id);
+CREATE UNIQUE INDEX IF NOT EXISTS asset_fingerprints_uq ON asset_fingerprints (asset_id, url, product);
+CREATE INDEX IF NOT EXISTS asset_fingerprints_product_idx ON asset_fingerprints (product);
+
+-- S2：POC 模板版本过滤（为空表示不限版本，兼容已有模板）
+ALTER TABLE poc_templates ADD COLUMN IF NOT EXISTS version_min TEXT NOT NULL DEFAULT '';
+ALTER TABLE poc_templates ADD COLUMN IF NOT EXISTS version_max TEXT NOT NULL DEFAULT '';

@@ -56,6 +56,9 @@ export default function VulnReportPage() {
   const [newName, setNewName] = React.useState("");
   const [editing, setEditing] = React.useState<VulnReport | null>(null);
   const [draftIDs, setDraftIDs] = React.useState<number[]>([]);
+  // R22：报告页选漏洞时的实用筛选——严重度 + 关键字（名称/类型/ID）
+  const [pickSev, setPickSev] = React.useState("all");
+  const [pickQuery, setPickQuery] = React.useState("");
   const [draftTemplate, setDraftTemplate] = React.useState<string>("");
   const [saving, setSaving] = React.useState(false);
   const [uploadOpen, setUploadOpen] = React.useState(false);
@@ -65,6 +68,10 @@ export default function VulnReportPage() {
   const [batchBusy, setBatchBusy] = React.useState(false);
   // 分页：报告多了以后整页铺开既慢又难找，按 20 份一页翻。
   const [page, setPage] = React.useState(1);
+  // R22：报告列表筛选——名称/企业关键字 + 模板 + 只看自动汇总
+  const [repQuery, setRepQuery] = React.useState("");
+  const [repTpl, setRepTpl] = React.useState("all");
+  const [repAutoOnly, setRepAutoOnly] = React.useState(false);
   const [total, setTotal] = React.useState(0);
 
   const load = React.useCallback(async () => {
@@ -235,6 +242,27 @@ export default function VulnReportPage() {
     }
   };
 
+  const filteredFindings = React.useMemo(() => {
+    const q = pickQuery.trim().toLowerCase();
+    return findings.filter((f) => {
+      if (pickSev !== "all" && (f.severity ?? "") !== pickSev) return false;
+      if (!q) return true;
+      const hay = [f.name, f.vulnclass, String(f.id)].filter(Boolean).join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+  }, [findings, pickSev, pickQuery]);
+
+  const filteredReports = React.useMemo(() => {
+    const q = repQuery.trim().toLowerCase();
+    return reports.filter((r) => {
+      if (repAutoOnly && !(r.name ?? "").includes("自动汇总")) return false;
+      if (repTpl === "none" && r.template_id != null) return false;
+      if (repTpl !== "all" && repTpl !== "none" && String(r.template_id ?? "") !== repTpl) return false;
+      if (!q) return true;
+      return (r.name ?? "").toLowerCase().includes(q);
+    });
+  }, [reports, repQuery, repTpl, repAutoOnly]);
+
   return (
     <div className="mx-auto w-full max-w-6xl space-y-6 p-6">
       <div className="flex items-center justify-between">
@@ -267,6 +295,54 @@ export default function VulnReportPage() {
         </div>
       </div>
 
+      {/* R22：报告列表筛选——名称/企业关键字、模板、只看自动汇总 */}
+      <div className="flex flex-wrap items-center gap-2">
+        <Input
+          value={repQuery}
+          onChange={(e) => {
+            setRepQuery(e.target.value);
+            setPage(1);
+          }}
+          placeholder="搜报告名 / 企业名"
+          className="h-8 w-64"
+        />
+        <Select
+          value={repTpl}
+          onValueChange={(v) => {
+            setRepTpl(v);
+            setPage(1);
+          }}
+        >
+          <SelectTrigger className="h-8 w-40">
+            <SelectValue placeholder="模板" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">全部模板</SelectItem>
+            <SelectItem value="none">未套模板</SelectItem>
+            {templates.map((t) => (
+              <SelectItem key={t.id} value={String(t.id)}>
+                {t.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <label className="flex items-center gap-1.5 text-sm">
+          <input
+            type="checkbox"
+            className="size-4"
+            checked={repAutoOnly}
+            onChange={(e) => {
+              setRepAutoOnly(e.target.checked);
+              setPage(1);
+            }}
+          />
+          只看自动汇总
+        </label>
+        <span className="text-muted-foreground text-xs">
+          筛出 {filteredReports.length} / {reports.length}（本页）
+        </span>
+      </div>
+
       <div className="rounded-lg border">
         <Table>
           <TableHeader>
@@ -276,9 +352,9 @@ export default function VulnReportPage() {
                   type="checkbox"
                   aria-label="全选报告"
                   className="size-4"
-                  checked={reports.length > 0 && selected.length === reports.length}
+                  checked={filteredReports.length > 0 && selected.length === filteredReports.length}
                   onChange={(e) =>
-                    setSelected(e.target.checked ? reports.map((rep) => rep.id) : [])
+                    setSelected(e.target.checked ? filteredReports.map((rep) => rep.id) : [])
                   }
                 />
               </TableHead>
@@ -290,14 +366,16 @@ export default function VulnReportPage() {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {reports.length === 0 && (
+            {filteredReports.length === 0 && (
               <TableRow>
                 <TableCell colSpan={6} className="text-center text-sm text-muted-foreground">
-                  暂无报告。可以从「发现」页选择漏洞导出，或点「新建报告」。
+                  {reports.length === 0
+                    ? "暂无报告。可以从「发现」页选择漏洞导出，或点「新建报告」。"
+                    : `没有符合筛选的报告（共产 ${reports.length} 份，清空筛选可看到全部）`}
                 </TableCell>
               </TableRow>
             )}
-            {reports.map((rep) => {
+            {filteredReports.map((rep) => {
               const tpl = templates.find((t) => t.id === rep.template_id);
               return (
                 <TableRow key={rep.id}>
@@ -415,10 +493,34 @@ export default function VulnReportPage() {
                 </SelectContent>
               </Select>
             </div>
+            {/* R22：选漏洞筛选——严重度 + 关键字，作用于下面的列表与「全选」 */}
+            <div className="flex items-center gap-2">
+              <Select value={pickSev} onValueChange={setPickSev}>
+                <SelectTrigger className="h-8 w-28">
+                  <SelectValue placeholder="严重度" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">全部等级</SelectItem>
+                  <SelectItem value="critical">严重</SelectItem>
+                  <SelectItem value="high">高危</SelectItem>
+                  <SelectItem value="medium">中危</SelectItem>
+                  <SelectItem value="low">低危</SelectItem>
+                </SelectContent>
+              </Select>
+              <Input
+                value={pickQuery}
+                onChange={(e) => setPickQuery(e.target.value)}
+                placeholder="搜名称 / 类型 / #ID"
+                className="h-8 flex-1"
+              />
+              <span className="shrink-0 text-muted-foreground text-xs">
+                筛出 {filteredFindings.length} / {findings.length}
+              </span>
+            </div>
             <div className="flex items-center justify-between">
               <Label>纳入的漏洞（已选 {draftIDs.length}）</Label>
               <div className="flex gap-2">
-                <Button size="sm" variant="ghost" onClick={() => setDraftIDs(findings.map((f) => Number(f.finding_id ?? f.id)).filter((n) => n > 0))}>
+                <Button size="sm" variant="ghost" onClick={() => setDraftIDs(filteredFindings.map((f) => Number(f.finding_id ?? f.id)).filter((n) => n > 0))}>
                   全选
                 </Button>
                 <Button size="sm" variant="ghost" onClick={() => setDraftIDs([])}>
@@ -427,10 +529,10 @@ export default function VulnReportPage() {
               </div>
             </div>
             <div className="max-h-[45vh] space-y-1 overflow-y-auto rounded-md border p-2">
-              {findings.length === 0 && (
+              {filteredFindings.length === 0 && (
                 <p className="p-3 text-sm text-muted-foreground">暂无发现。先在「发现」页产生漏洞后再来汇总。</p>
               )}
-              {findings.map((f) => {
+              {filteredFindings.map((f) => {
                 const meta = SEV[f.severity] ?? SEV.medium;
                 const checked = draftIDs.includes(Number(f.finding_id ?? f.id));
                 return (

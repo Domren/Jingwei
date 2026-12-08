@@ -277,6 +277,25 @@ SELECT status FROM llm_rounds WHERE task_id=$1 ORDER BY id DESC LIMIT 50`, taskI
 // 恒有值，与 TokenByModel/归档侧同一谓词）。explorationID=0 时 exploration_id=0
 // 匹配不到任何真实行，token 自然为 0——谓词里不写 `$2 > 0` 裸比较（参数会被推断成
 // int4，探索 id 一大就在编码侧报错，实测）。
+// TaskBudgetLimits 读取任务当前的预算上限（0 = 不限）。
+// R23：预算从库里读而不是只读内存快照，跑动中改预算才能即时生效。
+func (d *DB) TaskBudgetLimits(taskID string) (maxRounds int, maxInputTokens int64, err error) {
+	err = d.QueryRow(`SELECT COALESCE(max_rounds,0), COALESCE(max_input_tokens,0)
+FROM tasks WHERE id = $1::bigint`, taskID).Scan(&maxRounds, &maxInputTokens)
+	return maxRounds, maxInputTokens, err
+}
+
+// UpdateTaskBudget 写入任务级预算上限（0 = 不限）。
+func (d *DB) UpdateTaskBudget(taskID string, maxRounds int, maxInputTokens int64) (int64, error) {
+	res, err := d.Exec(`UPDATE tasks SET max_rounds = $2, max_input_tokens = $3, updated_at = now()
+WHERE id = $1::bigint`, taskID, maxRounds, maxInputTokens)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 func (d *DB) TaskBudgetUsage(taskID string, explorationID int64) (rounds int64, inputTokens int64, err error) {
 	err = d.QueryRow(`
 SELECT (SELECT COUNT(*) FROM llm_rounds WHERE task_id = $1),

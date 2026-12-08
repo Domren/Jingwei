@@ -65,7 +65,7 @@ func isKnownField(f string) bool {
 	_, s := knownStringFields[f]
 	_, a := knownArrayFields[f]
 	_, n := knownNumericFields[f]
-	return s || a || n || f == "company_id" || f == "task_id"
+	return s || a || n || f == "company_id" || f == "task_id" || f == "has_finding"
 }
 
 // ── tokeniser ────────────────────────────────────────────────────────────────
@@ -362,6 +362,17 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 			return "", fmt.Errorf("字段 %s 不支持运算符 %s", f, e.Op)
 		}
 		return fmt.Sprintf("%s %s %s", col, op, b.next(n)), nil
+	}
+
+	// 布尔字段：有没有关联漏洞（R22 资产页筛选）。
+	// findings.asset_ids 是 jsonb 数组，@> 走 idx_findings_asset_ids。
+	if f == "has_finding" {
+		want := strings.EqualFold(strings.TrimSpace(e.Value), "true") || e.Value == "1" || e.Value == "yes"
+		cond := "EXISTS (SELECT 1 FROM findings fa WHERE fa.asset_ids @> to_jsonb(assets.id))"
+		if !want {
+			cond = "NOT " + cond
+		}
+		return cond, nil
 	}
 
 	// array fields

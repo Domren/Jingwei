@@ -861,14 +861,31 @@ func (r *deepRun) verifySQLiPoint(p probePoint, creds probeCreds) probeResult {
 	// A tool verdict a replay cannot show is not something a reader can verify,
 	// so it stays 待复核 instead of confirming the finding.
 	if proved > 0 {
-		res.Verdict = verdict.Confirmed
-		res.Name = fmt.Sprintf("sqlmap 确认 SQL 注入：%s", strings.Join(injectionLabels(res.Injections), "、"))
+		// 交付口径（2026-12-07 负责人定）：**SQL 注入必须跑出数据库名才算确认**。
+		// 只证明"可注入"不够——没有库名就没法证明它读到了对的数据，报告里也说服不了客户。
 		res.Escalation = r.escalateSQLiPoint(p, opts, run)
+		dbName := ""
+		if res.Escalation != nil {
+			dbName = strings.TrimSpace(res.Escalation.CurrentDB)
+		}
+		if dbName != "" {
+			res.Verdict = verdict.Confirmed
+			res.Name = fmt.Sprintf("SQL 注入（已取库名 %s）：%s", dbName,
+				strings.Join(injectionLabels(res.Injections), "、"))
+		} else {
+			res.Verdict = verdict.NeedsReview
+			res.Name = fmt.Sprintf("SQL 注入可注入但未取到数据库名：%s",
+				strings.Join(injectionLabels(res.Injections), "、"))
+		}
 	} else {
 		res.Verdict = verdict.NeedsReview
 		res.Name = fmt.Sprintf("sqlmap 判定可注入但复放未见特征：%s", strings.Join(injectionLabels(res.Injections), "、"))
 	}
 	res.Detail = sqlmapEvidence(run, p, res.Injections) + sqlmapImpactLines(res.Escalation)
+	if res.Verdict == verdict.NeedsReview && proved > 0 {
+		res.Detail += "\n【交付口径】SQL 注入必须有数据库名才确认；本条只证明可注入、未取到库名，" +
+			"需补跑元数据查询（sqlmap --dbs / current-db）后再确认。"
+	}
 	return res
 }
 

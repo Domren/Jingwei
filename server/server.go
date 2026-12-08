@@ -825,6 +825,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/task-templates/{id}", s.pgDeleteTaskTemplate)
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.updateTaskMetadata)
+	mux.HandleFunc("PATCH /api/tasks/{id}/budget", s.updateTaskBudget) // R23：跑动中改预算
 	mux.HandleFunc("PATCH /api/tasks/{id}/category", s.updateTaskCategory)
 	// 任务级资产拦截/允许规则
 	mux.HandleFunc("GET /api/tasks/{id}/intercept-rules", s.taskInterceptListRules)
@@ -991,7 +992,8 @@ func (s *Server) Handler() http.Handler {
 
 	// ICP 备案资产测绘：企业名称 → 工信部备案查询 → 域名/IP（agent 工具 query_icp 与预扫回退共用）
 	mux.HandleFunc("POST /api/icp/query", s.icpQueryHandler)
-	mux.HandleFunc("GET /api/icp/queries", s.icpQueriesHandler) // 历史查询回放（ICP 页进页面即铺）
+	mux.HandleFunc("GET /api/icp/queries", s.icpQueriesHandler)         // 历史查询回放（分页）
+	mux.HandleFunc("POST /api/icp/query-batch", s.icpQueryBatchHandler) // 3 并发独立会话批量查询
 
 	// 弱口令检测（独立模块）：任务、结果与协议目录
 	mux.HandleFunc("GET /api/credscan/protocols", s.credProtocols)
@@ -1808,6 +1810,11 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		}
 		seenSources[id] = true
 		sourceIDs = append(sourceIDs, id)
+	}
+	// R24：描述写成「企业名|域名;域名」却没传 company_ids 时，自动认企业并绑定，
+	// 否则任务在企业/资产/ICP 视图里是「未归属」，看起来像没建上。
+	if len(req.CompanyIDs) == 0 {
+		req.CompanyIDs = s.inferCompanyIDsFromDescription(req.Description)
 	}
 	companyIDs, err := db.NormalizeTaskCompanyIDs(req.CompanyIDs)
 	if err != nil {
@@ -4119,10 +4126,11 @@ func (s *Server) settingsPayload() map[string]any {
 		"audit_authorization_ref":    s.m.AuditAuthorizationRef(),    // 审计导出引用的授权书编号
 		// P8 被动线索入口（默认关）：CT 日志 / DNS 历史，域名走固定 API。
 		"passive_leads_enabled":    s.m.PassiveLeadsEnabled(),
-		"python_interpreter":       strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
-		"workers":                  s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
-		"task_concurrency_enabled": concOn,                      // 任务并发上限开关(默认开)
-		"task_concurrency_limit":   concLimit,                   // 同时运行任务上限(默认 2)
+		"python_interpreter":       strings.TrimSpace(pyStored),      // 用户/自动设的值(空=用运行时检测)
+		"workers":                  s.m.Workers(),                    // 并发工作 agent 数(默认3)；对之后启动的任务生效
+		"task_concurrency_enabled": concOn,                           // 任务并发上限开关(默认开)
+		"task_concurrency_limit":   concLimit,                        // 同时运行任务上限(默认 2)
+		"scan_concurrency_limit":   s.scanMgr.scanConcurrencyLimit(), // 扫描专用并发上限(默认 8，不占 LLM 任务槽)
 		// 隧道/代理并发预算(F6)：同一条隧道上同时允许几个重任务，以及隧道内单次运行的
 		// 并发上限。默认开——一条 chisel/ssh 通道被 200 个并发拨号塞爆之后，报出来的
 		// 「端口不开 / POC 不命中」已经不是目标的结论，而是通道的结论。
@@ -4227,6 +4235,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
 		ConcurrencyEnabled *bool `json:"task_concurrency_enabled"`
 		ConcurrencyLimit   *int  `json:"task_concurrency_limit"`
+		ScanConcurrency    *int  `json:"scan_concurrency_limit"`
 		// 隧道/代理并发预算(F6)：同一条隧道上同时允许几个重任务、隧道内单次运行的并发上限。
 		// 超限的任务留在队列里等待并写明原因，不失败。
 		TunnelConcurrencyEnabled *bool `json:"tunnel_concurrency_enabled"`
@@ -4336,6 +4345,21 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.ScanConcurrency != nil {
+		n := *req.ScanConcurrency
+		if n < 1 || n > 32 {
+			writeErr(w, 400, "scan_concurrency_limit 需在 1–32 之间")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingScanConcurrency, strconv.Itoa(n)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if s.scanMgr != nil {
+			s.scanMgr.wakeup()
+		}
+	}
+
 	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
 		// 部分 PUT:未给的字段用当前值兜底,避免只改一个把另一个重置。
 		curOn, curLimit := s.m.ConcurrencyLimit()

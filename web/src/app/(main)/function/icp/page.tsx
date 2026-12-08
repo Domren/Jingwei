@@ -16,11 +16,13 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { TablePagination } from "@/components/table-pagination";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import Link from "next/link";
 
 import { api } from "@/lib/api";
-import type { ICPQueryHistory, ICPQueryResult, Task } from "@/lib/types";
+import type { ICPQueryHistory, ICPQueryResult, ICPRecord, Task } from "@/lib/types";
 
 // ICP 查询：企业名 → 工信部 ICP/IP/域名信息备案管理系统 → 备案记录与域名。
 //
@@ -56,6 +58,17 @@ function normCompany(s: string): string {
   return (s || "").replace(/\s+/g, "").replace(/（/g, "(").replace(/）/g, ")").trim();
 }
 
+// latestRecordDate 取备案记录里最新的「审核/登记时间」（工信部返回 updateRecordTime）。
+// 没有记录（无备案/失败）就显示 ——，别用查询时间去冒充登记时间。
+function latestRecordDate(records?: ICPRecord[] | null): string {
+  let best = "";
+  for (const r of records ?? []) {
+    const d = (r.updateDate ?? "").trim();
+    if (d && d > best) best = d;
+  }
+  return best ? best.slice(0, 10) : "—";
+}
+
 function splitCompanies(text: string): string[] {
   return Array.from(
     new Set(
@@ -75,51 +88,38 @@ export default function ICPQueryPage() {
   const [tasksByCompany, setTasksByCompany] = React.useState<Record<string, Task[]>>({});
   const cancelRef = React.useRef(false);
 
-  // 历史回放：查询结果与资产登记都已在库里（icp_queries / companies / assets），
-  // 进页面就铺出来——刷新不丢，别人查过的也看得见。
+  // 历史回放（服务端分页，默认 50 条/页，不设总数上限）。
+  // 本次会话查的仍在上面那张表里；这里单独一张「历史查询」，翻页即查库。
+  const [histItems, setHistItems] = React.useState<ICPQueryHistory[]>([]);
+  const [histTotal, setHistTotal] = React.useState(0);
+  const [histPage, setHistPage] = React.useState(1);
+  const [histPageSize, setHistPageSize] = React.useState(50);
+  const [histLoading, setHistLoading] = React.useState(false);
+  const [histVersion, setHistVersion] = React.useState(0);
+  // 结果筛选：批量在跑时库里新增的几乎都是「无备案」，按时间倒序第一页会被刷满，
+  // 所以默认只看「有备案」，需要看流水再切「全部」。
+  const [histResult, setHistResult] = React.useState("record");
+
   React.useEffect(() => {
     let alive = true;
-    const loadHistory = async () => {
-      try {
-        const items = await api.icpQueries(200);
+    setHistLoading(true);
+    api
+      .icpQueries(histPage, histPageSize, histResult)
+      .then((r) => {
         if (!alive) return;
-        setRows((prev) => {
-          const seen = new Set(prev.map((r) => r.company));
-          const restored: Row[] = [];
-          for (const h of [...items].reverse()) {
-            if (seen.has(h.company)) continue;
-            seen.add(h.company);
-            if (h.error) {
-              restored.push({ company: h.company, state: "error", error: h.error, fromHistory: true });
-              continue;
-            }
-            const result: ICPQueryResult = {
-              company: h.query_name || h.company,
-              total: h.total,
-              no_record: h.no_record,
-              domains: h.domains ?? [],
-              registered: h.registered ?? 0,
-              records: h.records ?? [],
-              note: h.note,
-            };
-            restored.push({
-              company: h.company,
-              state: h.no_record || (h.total ?? 0) === 0 ? "empty" : "done",
-              result,
-              fromHistory: true,
-            });
-          }
-          return [...restored, ...prev];
-        });
-      } catch {
+        setHistItems(r.items);
+        setHistTotal(r.total);
+      })
+      .catch(() => {
         // 历史拿不到不影响当场查询
-      }
-    };
-    void loadHistory();
+      })
+      .finally(() => {
+        if (alive) setHistLoading(false);
+      });
     return () => {
       alive = false;
     };
-  }, []);
+  }, [histPage, histPageSize, histVersion, histResult]);
 
   // 任务面板：页面上直接看到「这家企业有没有在跑的任务」，不必再切去任务页找。
   // 15 秒轮询一次，跑动中的状态与漏洞数是活的。
@@ -204,6 +204,7 @@ export default function ICPQueryPage() {
       }
     }
     setBusy(false);
+    setHistVersion((v) => v + 1); // 查完刷新历史页（库里已留痕）
     if (failed.length > 0) {
       toast.warning(`完成，其中 ${failed.length} 家查询失败，可点「重试失败」再跑一轮`);
     } else {
@@ -541,6 +542,119 @@ export default function ICPQueryPage() {
           换时间重查也不会有结果。
         </p>
       ) : null}
+
+      <div className="rounded-md border">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
+          <div className="flex items-center gap-2">
+            <div className="font-medium text-sm">历史查询（共 {histTotal} 家）</div>
+            <Select
+              value={histResult}
+              onValueChange={(v) => {
+                setHistResult(v);
+                setHistPage(1);
+              }}
+            >
+              <SelectTrigger className="h-7 w-28">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="record">有备案</SelectItem>
+                <SelectItem value="no_record">无备案</SelectItem>
+                <SelectItem value="error">查询失败</SelectItem>
+                <SelectItem value="all">全部</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="text-muted-foreground text-xs">每页 {histPageSize} 条 · 按「查询时间」倒序（最新查过的在最上）</div>
+        </div>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>企业</TableHead>
+              <TableHead className="w-24">结果</TableHead>
+              <TableHead>域名</TableHead>
+              <TableHead className="w-32">最新登记时间</TableHead>
+              <TableHead className="w-36">查询时间（精卫）</TableHead>
+              <TableHead className="w-20">入资产</TableHead>
+              <TableHead className="w-32">任务</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {histLoading ? (
+              <TableRow>
+                <TableCell colSpan={7} className="py-6 text-center text-muted-foreground text-sm">
+                  <Loader2Icon className="mr-1 inline size-3 animate-spin" /> 加载历史…
+                </TableCell>
+              </TableRow>
+            ) : histItems.length === 0 ? (
+              <TableRow>
+                <TableCell colSpan={7} className="py-6 text-center text-muted-foreground text-sm">
+                  还没有历史查询记录。
+                </TableCell>
+              </TableRow>
+            ) : (
+              histItems.map((h) => {
+                const failed = Boolean(h.error);
+                const empty = !failed && ((h.no_record ?? false) || (h.total ?? 0) === 0);
+                const cls = failed
+                  ? "border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400"
+                  : empty
+                    ? "border-slate-500/30 bg-slate-500/10 text-slate-600 dark:text-slate-400"
+                    : "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400";
+                const list = tasksByCompany[normCompany(h.company)] ?? [];
+                const first = list[0];
+                const f = first?.findings ?? { critical: 0, high: 0, medium: 0, low: 0 };
+                const nf = (f.critical ?? 0) + (f.high ?? 0) + (f.medium ?? 0) + (f.low ?? 0);
+                return (
+                  <TableRow key={h.id}>
+                    <TableCell className="font-medium">{h.company}</TableCell>
+                    <TableCell>
+                      <Badge variant="outline" className={cls}>
+                        {failed ? "失败" : empty ? "无备案" : "有备案"}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">
+                      {(h.domains ?? []).length > 0 ? (h.domains ?? []).join(", ") : "—"}
+                    </TableCell>
+                    <TableCell className="text-xs">
+                      {latestRecordDate(h.records)}
+                    </TableCell>
+                    <TableCell className="text-xs">
+                      {(h.created_at ?? "").replace("T", " ").slice(0, 16)}
+                    </TableCell>
+                    <TableCell className="text-xs">{h.registered ?? 0}</TableCell>
+                    <TableCell className="text-xs">
+                      {first ? (
+                        <Link
+                          href={`/function/tasks/detail?id=${encodeURIComponent(first.id)}`}
+                          className="text-primary hover:underline"
+                        >
+                          #{first.id}
+                          {nf > 0 ? ` · 漏洞 ${nf}` : ""}
+                        </Link>
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                );
+              })
+            )}
+          </TableBody>
+        </Table>
+        <div className="px-3 py-2">
+          <TablePagination
+            page={histPage}
+            pageSize={histPageSize}
+            total={histTotal}
+            onPageChange={setHistPage}
+            onPageSizeChange={(s) => {
+              setHistPageSize(s);
+              setHistPage(1);
+            }}
+          />
+        </div>
+      </div>
     </div>
   );
 }

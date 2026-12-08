@@ -3,8 +3,11 @@ package db
 // ICP 备案查询历史。
 //
 // 背景（2026-12-07）：ICP 查询页原本是纯前端工具，查询结果只活在浏览器内存里，
-// 刷新即丢；而查询本身已经落库（companies / assets），于是"查到的企业资产不出现在
-// ICP 功能里"。这张表把每次查询留痕，页面进来先回放历史，前端与库内是同一份事实。
+// 刷新即丢；而查询本身已经落库（companies / assets），于是「查到的企业资产不出现在
+// ICP 功能里」。这张表把每次查询留痕，页面进来先回放历史，前端与库内是同一份事实。
+//
+// R26（2026-12-07）：回放改成分页（默认 50 条/页，不设总数上限），与 POC 库/任务页
+// 一致，避免历史一多就整页铺满。
 
 import (
 	"database/sql"
@@ -55,12 +58,9 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)`,
 	return err
 }
 
-// ListICPQueries returns the freshest lookup per company, newest first.
-func (d *DB) ListICPQueries(limit int) ([]ICPQueryRecord, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 200
-	}
-	rows, err := d.Query(`
+// icpQueryBase 只到「每企业最新一条」为止，不带你 ORDER BY——
+// 调用方要拼 WHERE（结果筛选）再拼 ORDER BY/LIMIT，否则 WHERE 落在 ORDER BY 后面就是语法错误。
+const icpQueryBase = `
 SELECT id, company, COALESCE(query_name, ''), total, no_record, domains,
        COALESCE(registered, 0), COALESCE(records::text, ''), COALESCE(note, ''),
        COALESCE(error, ''), created_at
@@ -68,15 +68,64 @@ FROM (
     SELECT DISTINCT ON (nkey) *
     FROM icp_queries
     ORDER BY nkey, created_at DESC
-) t
-ORDER BY created_at DESC
-LIMIT $1`, limit)
+) t`
+
+// ListICPQueries returns the freshest lookup per company, newest first (无分页，兼容旧调用).
+func (d *DB) ListICPQueries(limit int) ([]ICPQueryRecord, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := d.Query(icpQueryBase+" ORDER BY created_at DESC LIMIT $1", limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	return scanICPQueries(rows)
+}
 
-	out := make([]ICPQueryRecord, 0, limit)
+// icpResultWhere 把「结果」筛选翻成 SQL 条件。result：
+//
+//	record    —— 有备案（有域名）
+//	no_record —— 确认无备案
+//	error     —— 查询失败
+//	其它/空   —— 全部
+func icpResultWhere(result string) string {
+	switch result {
+	case "record":
+		return " WHERE array_length(domains,1) > 0"
+	case "no_record":
+		return " WHERE COALESCE(array_length(domains,1),0) = 0 AND COALESCE(error,'') = ''"
+	case "error":
+		return " WHERE COALESCE(error,'') <> ''"
+	default:
+		return ""
+	}
+}
+
+// ListICPQueriesPage 按页回放历史（每企业取最新一条），返回该页与总条数。
+func (d *DB) ListICPQueriesPage(page, pageSize int, result string) ([]ICPQueryRecord, int, error) {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 {
+		pageSize = 50
+	}
+	where := icpResultWhere(result)
+	var total int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM (` + icpQueryBase + where + `) t`).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := d.Query(icpQueryBase+where+" ORDER BY created_at DESC LIMIT $1 OFFSET $2", pageSize, (page-1)*pageSize)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out, err := scanICPQueries(rows)
+	return out, total, err
+}
+
+func scanICPQueries(rows *sql.Rows) ([]ICPQueryRecord, error) {
+	out := make([]ICPQueryRecord, 0, 64)
 	for rows.Next() {
 		var (
 			rec                 ICPQueryRecord
@@ -140,9 +189,6 @@ func parsePQTextArray(s string) []string {
 			esc = true
 		case r == '"':
 			quoted = !quoted
-			if !quoted {
-				// 闭合引号：后面紧跟逗号即分隔
-			}
 		case r == ',' && !quoted:
 			flush()
 		default:

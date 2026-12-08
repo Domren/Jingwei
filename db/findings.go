@@ -279,6 +279,33 @@ func scanFindings(rows interface {
 
 // ListFindings returns all findings (newest first), joined with task description.
 // Kept for the dashboard's summary; the paginated 发现 page uses ListFindingsPage.
+// TaskOutputCounts 返回任务迄今的产出计数（漏洞条数 + 关联资产条数）。
+// 用途：判断「轮数到限」时任务是在推进还是在空跑——只有空跑才该收尾。
+func (d *DB) TaskOutputCounts(taskID string) (findings int, assets int, err error) {
+	err = d.QueryRow(`
+SELECT (SELECT COUNT(*) FROM findings WHERE task_id::text = $1),
+       (SELECT COUNT(*) FROM task_asset_links WHERE task_id::text = $1)`,
+		taskID).Scan(&findings, &assets)
+	return findings, assets, err
+}
+
+// TaskProgressCounts 返回任务「有多少推进」的四个计数：漏洞、关联资产、已完成意图、出站流量。
+//
+// 为什么不是只看漏洞：跑完一个目标、确认没有漏洞，也是一次有效结论（用户口径
+// 「出结果、没漏洞也算结果」）。所以完成意图（exploration_nodes.completed_at）同样
+// 计入推进，避免把"测了但没洞"错判成空跑。
+func (d *DB) TaskProgressCounts(taskID string, explorationID int64) (findings, assets, doneIntents, traffic int, err error) {
+	err = d.QueryRow(`
+SELECT (SELECT COUNT(*) FROM findings WHERE task_id::text = $1),
+       (SELECT COUNT(*) FROM task_asset_links WHERE task_id::text = $1),
+       (SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id = $2 AND completed_at IS NOT NULL),
+       (SELECT COUNT(*) FROM tool_usage WHERE task_id::text = $1
+          AND tool_key IN ('http_send','run_automated_scan','http','nuclei','sqlmap','dalfox','webscan',
+                           'portscan','dirscan','jsscan','subdomain','crack'))`,
+		taskID, explorationID).Scan(&findings, &assets, &doneIntents, &traffic)
+	return findings, assets, doneIntents, traffic, err
+}
+
 func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
 	if limit <= 0 {
 		limit = 500

@@ -4,6 +4,25 @@
 
 ## [1.8.2] - 2026-12-07
 
+### 指纹驱动漏扫（S1/S2/S4）
+
+- **S1 指纹规则库与识别**：把 Hephaestus 的 `finger.yaml`（Apache-2.0，9,962 条）纳入仓库并导入
+  `fingerprint_rules`；新增 `asset_fingerprints` 表，落 product / version / family / locations / evidence / state。
+  匹配器支持 ARL/fofa 方言的 `body/header/title/status/banner/icon_hash`、`&&` / `||` / `!` / 括号，
+  favicon 用 **MMH3(int32) + MD5** 双哈希。扫描前对已发现服务做轻量识别（最多 4 个服务、单请求 4s、
+  响应体 256KB），命中写资产指纹并参与模板匹配。
+- **S2 按指纹选 POC**：`poc_templates` 增加 `version_min` / `version_max`；指纹版本与模板版本区间
+  双向过滤（点分数字比较），自动模式模板上限从 500 提到 1000。实测：一条 `version_min=99.0` 的
+  全量模板集合被过滤 `117 → 0`，恢复正常值后照常命中。
+- **S4 扫描独立 worker**：扫描执行走 `scanManager` 自己的名额计数，与 LLM 任务槽完全解耦；
+  新增设置 `scan_concurrency_limit`（1–32，默认 8，接口可读写），不再被 `task_concurrency_limit` 卡住。
+
+### 交付口径
+
+- **漏扫默认不收低危**：未指定或传 `none` 时按 `medium` 起，只跑 medium/high/critical；要低危必须显式传 `info`。
+- **SQL 注入必须有库名才算确认**：sqlmap 证明可注入但元数据查询没取到 `CurrentDB` 时，判「待复核」
+  而不是确认漏洞，报告里不得写成「已确认 SQL 注入」。
+
 ### 新增
 
 - **ICP 查询页任务列**：每行显示该企业已建任务的实时状态（运行中/已暂停/已完成/失败）、

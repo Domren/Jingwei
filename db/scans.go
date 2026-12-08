@@ -241,6 +241,50 @@ func (d *DB) ListScanTasks(limit, offset int) ([]*ScanTask, int, error) {
 	return out, total, rows.Err()
 }
 
+// ListScanTasksFiltered 带过滤的漏扫列表（R22）：status 精确匹配、keyword 模糊匹配
+// 任务名与目标清单。空值即不过滤，口径与库内 SQL 一致。
+func (d *DB) ListScanTasksFiltered(limit, offset int, status, keyword string) ([]*ScanTask, int, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	where := " WHERE 1=1"
+	args := []any{}
+	if s := strings.TrimSpace(status); s != "" && s != "all" {
+		args = append(args, s)
+		where += fmt.Sprintf(" AND status = $%d", len(args))
+	}
+	if k := strings.TrimSpace(keyword); k != "" {
+		args = append(args, "%"+k+"%")
+		where += fmt.Sprintf(" AND (name ILIKE $%d OR targets::text ILIKE $%d)", len(args), len(args))
+	}
+	var total int
+	if err := d.QueryRow("SELECT count(*) FROM scan_tasks"+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	args = append(args, limit, offset)
+	rows, err := d.Query("SELECT "+scanTaskCols+" FROM scan_tasks"+where+
+		fmt.Sprintf(" ORDER BY id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args)), args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := []*ScanTask{}
+	for rows.Next() {
+		t, err := scanOneScanTask(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, t)
+	}
+	return out, total, rows.Err()
+}
+
 // GetScanTask returns one scan task.
 func (d *DB) GetScanTask(id int64) (*ScanTask, error) {
 	t, err := scanOneScanTask(d.QueryRow(`SELECT `+scanTaskCols+` FROM scan_tasks WHERE id=$1`, id))

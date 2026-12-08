@@ -145,6 +145,14 @@ const DSL_FIELDS: { name: string; desc: string; ops: { op: string; desc: string 
     ],
   },
   {
+    name: "has_finding",
+    desc: "有没有关联漏洞（true=只看已出漏洞的资产；R22 批量交付时最常用）",
+    ops: [
+      { op: "==", desc: "true / false" },
+      { op: "!=", desc: "反向" },
+    ],
+  },
+  {
     name: "port",
     desc: "端口号（整数）",
     ops: [
@@ -341,7 +349,7 @@ export function AssetDslSearch({
         <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
         <Input
           ref={inputRef}
-          placeholder="DSL 搜索：domain=example AND status_code>=400"
+          placeholder="DSL：domain=example AND status_code>=400；也支持 has_finding==true、port==8080"
           value={query}
           onChange={handleChange}
           onKeyDown={handleKeyDown}

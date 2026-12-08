@@ -179,6 +179,9 @@ export default function ScansPage() {
   const [total, setTotal] = React.useState(0);
   const [loading, setLoading] = React.useState(false);
   const [refreshKey, setRefreshKey] = React.useState(0);
+  // R22：漏扫页实用筛选——状态 + 关键字（任务名/目标），走服务端过滤
+  const [statusFilter, setStatusFilter] = React.useState("all");
+  const [keyword, setKeyword] = React.useState("");
   const [busyId, setBusyId] = React.useState<number | null>(null);
   const [exportingId, setExportingId] = React.useState<number | null>(null);
 
@@ -189,7 +192,8 @@ export default function ScansPage() {
   const [mode, setMode] = React.useState<ScanMode>("auto");
   const [portsPreset, setPortsPreset] = React.useState("top1000");
   const [customPorts, setCustomPorts] = React.useState("80,443,8080,8443");
-  const [minSeverity, setMinSeverity] = React.useState("none");
+  // 交付口径：默认不收低危（medium 起），要低危得手动切
+  const [minSeverity, setMinSeverity] = React.useState("medium");
   const [fingerprint, setFingerprint] = React.useState(true);
   const [createFindings, setCreateFindings] = React.useState(true);
   const [rateLimit, setRateLimit] = React.useState("50");
@@ -225,12 +229,12 @@ export default function ScansPage() {
   const [detailLoading, setDetailLoading] = React.useState(false);
   const [detailTab, setDetailTab] = React.useState("assets");
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey/筛选条件是显式重载触发器。
   React.useEffect(() => {
     let alive = true;
     async function load() {
       try {
-        const r = await api.scans({ limit: 100 });
+        const r = await api.scans({ limit: 100, status: statusFilter, q: keyword });
         if (!alive) return;
         setScans(r.scans ?? []);
         setTotal(r.total ?? 0);
@@ -247,7 +251,7 @@ export default function ScansPage() {
       alive = false;
       clearInterval(timer);
     };
-  }, [refreshKey]);
+  }, [refreshKey, statusFilter, keyword]);
 
   React.useEffect(() => {
     const t = setTimeout(() => {
@@ -563,10 +567,30 @@ export default function ScansPage() {
             </span>
           )}
         </div>
-        <Button size="sm" onClick={openCreate}>
-          <PlayIcon className="size-4" />
-          新建扫描
-        </Button>
+        <div className="flex items-center gap-2">
+          <Input
+            value={keyword}
+            onChange={(e) => setKeyword(e.target.value)}
+            placeholder="搜任务名 / 目标"
+            className="h-8 w-48"
+          />
+          <Select value={statusFilter} onValueChange={setStatusFilter}>
+            <SelectTrigger className="h-8 w-32">
+              <SelectValue placeholder="状态" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部状态</SelectItem>
+              <SelectItem value="running">运行中</SelectItem>
+              <SelectItem value="done">已完成</SelectItem>
+              <SelectItem value="failed">失败</SelectItem>
+              <SelectItem value="canceled">已取消</SelectItem>
+            </SelectContent>
+          </Select>
+          <Button size="sm" onClick={openCreate}>
+            <PlayIcon className="size-4" />
+            新建扫描
+          </Button>
+        </div>
       </div>
 
       <p className="text-xs text-muted-foreground">

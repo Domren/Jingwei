@@ -460,25 +460,150 @@ func (s *Server) saveICPQueryRecord(rec *db.ICPQueryRecord) {
 	}
 }
 
-// icpQueriesHandler GET /api/icp/queries?limit=200
-// 回放历史查询（每家企业取最新一条，新的在前），ICP 页进页面就把这些铺出来。
+// icpQueriesHandler GET /api/icp/queries?page=1&page_size=50
+// 回放历史查询（每家企业取最新一条，新的在前），分页返回；不设总数上限。
 func (s *Server) icpQueriesHandler(w http.ResponseWriter, r *http.Request) {
 	if s.m == nil || s.m.PG() == nil {
 		writeErr(w, 503, "database unavailable")
 		return
 	}
-	limit := 200
-	if v := strings.TrimSpace(r.URL.Query().Get("limit")); v != "" {
+	page, pageSize := 1, 50
+	q := r.URL.Query()
+	if v := strings.TrimSpace(q.Get("page")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			limit = n
+			page = n
 		}
 	}
-	items, err := s.m.PG().ListICPQueries(limit)
+	if v := strings.TrimSpace(q.Get("page_size")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 500 {
+			pageSize = n
+		}
+	}
+	items, total, err := s.m.PG().ListICPQueriesPage(page, pageSize, strings.TrimSpace(q.Get("result")))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": items})
+	writeJSON(w, 200, map[string]any{
+		"items": items, "total": total, "page": page, "page_size": pageSize,
+		"result": strings.TrimSpace(q.Get("result")),
+	})
+}
+
+// icpQueryBatchHandler POST /api/icp/query-batch {"companies":[...],"concurrency":3}
+//
+// ICP 单查一次 8~50 秒，串行跑几千家太慢。这里把一批企业分给 concurrency 个独立
+// 浏览器会话并发查（默认 3，上限 4）：每个会话独立进程、独立 cookie，互不影响频控，
+// 结果一律落资产与 icp_queries 留痕，返回逐家结果。
+func (s *Server) icpQueryBatchHandler(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req struct {
+		Companies   []string `json:"companies"`
+		Concurrency int      `json:"concurrency"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	seen := map[string]bool{}
+	comps := make([]string, 0, len(req.Companies))
+	for _, c := range req.Companies {
+		c = strings.TrimSpace(c)
+		if c == "" || seen[c] {
+			continue
+		}
+		seen[c] = true
+		comps = append(comps, c)
+		if len(comps) >= 60 {
+			break
+		}
+	}
+	if len(comps) == 0 {
+		writeErr(w, 400, "companies 不能为空")
+		return
+	}
+	conc := req.Concurrency
+	if conc <= 0 {
+		conc = 3
+	}
+	if conc > 4 {
+		conc = 4
+	}
+	ctx, cancel := context.WithTimeout(r.Context(),
+		time.Duration(len(comps))*150*time.Second+120*time.Second)
+	defer cancel()
+
+	type batchItem struct {
+		Company    string   `json:"company"`
+		Total      int      `json:"total"`
+		NoRecord   bool     `json:"no_record"`
+		Domains    []string `json:"domains"`
+		Registered int      `json:"registered"`
+		Error      string   `json:"error,omitempty"`
+	}
+	items := make([]batchItem, 0, len(comps))
+
+	if !icpquery.BrowserBeianAvailable() {
+		// 浏览器栈缺失：退化成逐个 HTTP 降级查询（走缓存与既有落库路径）。
+		log.Printf("[icp-batch] 浏览器栈不可用，降级逐家查询（%d 家）", len(comps))
+		for _, c := range comps {
+			res, err := s.icpQuery(ctx, c)
+			if err != nil {
+				s.saveICPQueryRecord(&db.ICPQueryRecord{Company: c, Error: err.Error()})
+				items = append(items, batchItem{Company: c, Error: err.Error()})
+				continue
+			}
+			domains, registered := s.icpPersistAssets(res, 0)
+			var recJSON json.RawMessage
+			if b, mErr := json.Marshal(res.Records); mErr == nil {
+				recJSON = b
+			}
+			s.saveICPQueryRecord(&db.ICPQueryRecord{
+				Company: c, QueryName: res.Company, Total: res.Total,
+				NoRecord: res.Total == 0, Domains: domains, Registered: registered,
+				Records: recJSON, Note: res.Note,
+			})
+			items = append(items, batchItem{Company: c, Total: res.Total,
+				NoRecord: res.Total == 0, Domains: domains, Registered: registered})
+		}
+		writeJSON(w, 200, map[string]any{"items": items, "concurrency": 1, "fallback": true})
+		return
+	}
+
+	batch := icpquery.QueryBatchBrowserParallel(ctx, comps, conc)
+	for _, c := range comps {
+		run := batch.Runs[c]
+		if run.Err != "" {
+			s.saveICPQueryRecord(&db.ICPQueryRecord{Company: c, Error: run.Err})
+			items = append(items, batchItem{Company: c, Error: "ICP 备案查询失败: " + run.Err})
+			continue
+		}
+		res := &icpquery.QueryResult{Company: c}
+		if len(run.Records) == 0 {
+			res.Note = "该单位未查询到 ICP 备案（工信部公共查询返回空列表，属正常结果）"
+		} else {
+			res.Total = len(run.Records)
+			res.Records = run.Records
+			res.Domains = extractRunDomains(run)
+			res.Note = fmt.Sprintf("真实浏览器查询（%d 并发，独立会话）", conc)
+			if n := strings.TrimSpace(run.Records[0].UnitName); n != "" {
+				res.Company = n
+			}
+		}
+		domains, registered := s.icpPersistAssets(res, 0)
+		var recJSON json.RawMessage
+		if b, mErr := json.Marshal(res.Records); mErr == nil {
+			recJSON = b
+		}
+		s.saveICPQueryRecord(&db.ICPQueryRecord{
+			Company: c, QueryName: res.Company, Total: res.Total,
+			NoRecord: res.Total == 0, Domains: domains, Registered: registered,
+			Records: recJSON, Note: res.Note,
+		})
+		items = append(items, batchItem{Company: c, Total: res.Total,
+			NoRecord: res.Total == 0, Domains: domains, Registered: registered})
+	}
+	writeJSON(w, 200, map[string]any{"items": items, "concurrency": conc})
 }
 
 // ── 预扫回退：企业名 → ICP 域名 → 种子目标 ─────────────────────────────

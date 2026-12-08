@@ -1161,7 +1161,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// R19 序 4：预算闸门的同步快查——每次真正要花 LLM 的规划轮之前先对一次上限，
 		// 超限就不再发起本轮调用，把「协调器轮询窗口内白烧」夹到零。收尾时序本身
 		// （写台账、终局判定、落终态）由预算协调器执行（每 30s 兑底）。
-		if pg := e.m.PG(); pg != nil && (t.MaxRounds > 0 || t.MaxInputTokens > 0) {
+		if pg := e.m.PG(); pg != nil {
 			if cause, hit := e.budgetHit(t, pg); hit {
 				log.Printf("[planner] task %s %s，跳过本轮规划，等收尾时序", t.ID, cause.label())
 				return

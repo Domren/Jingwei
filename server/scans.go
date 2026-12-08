@@ -31,7 +31,7 @@ const (
 	maxParallelScans     = 8
 	maxScanTargets       = 100
 	maxScanPOCs          = 2000
-	maxAutoTemplates     = 500
+	maxAutoTemplates     = 1000
 	maxFullTemplates     = 10000
 	maxScanNucleiTargets = 3000
 	maxScanPortChecks    = 200000
@@ -70,11 +70,46 @@ type scanManager struct {
 
 	mu     sync.Mutex
 	cancel map[int64]context.CancelFunc
+	active int // 当前在跑的扫描任务数（与 LLM 任务槽无关）
 }
 
 func newScanManager(s *Server) *scanManager {
 	return &scanManager{
-		parallelSem: make(chan struct{}, maxParallelScans), s: s, wake: make(chan struct{}, 1), cancel: map[int64]context.CancelFunc{}}
+		parallelSem: make(chan struct{}, 32), s: s, wake: make(chan struct{}, 1), cancel: map[int64]context.CancelFunc{}}
+}
+
+const settingScanConcurrency = "scan_concurrency_limit"
+
+// scanConcurrencyLimit 返回扫描专用并发上限（与 task_concurrency_limit 完全独立）。
+func (m *scanManager) scanConcurrencyLimit() int {
+	limit := maxParallelScans
+	if m == nil || m.s == nil || m.s.m == nil || m.s.m.pg == nil {
+		return limit
+	}
+	if v, ok, _ := m.s.m.pg.GetSetting(settingScanConcurrency); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 1 && n <= 32 {
+			limit = n
+		}
+	}
+	return limit
+}
+
+func (m *scanManager) acquireSlot(limit int) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.active >= limit {
+		return false
+	}
+	m.active++
+	return true
+}
+
+func (m *scanManager) releaseSlot() {
+	m.mu.Lock()
+	if m.active > 0 {
+		m.active--
+	}
+	m.mu.Unlock()
 }
 
 func (m *scanManager) start(ctx context.Context) {
@@ -106,18 +141,27 @@ func (m *scanManager) loop(ctx context.Context) {
 		// 批量漏扫一次会建上百个扫描任务，串行跑不完（126 批 × 每批十几分钟）。
 		// 改为并行：把队列里现在能认领的任务全部发出，同时最多 maxParallelScans
 		// 个在跑，其余等名额。直连任务不走隧道名额，这里就是唯一的并发闸。
+		limit := m.scanConcurrencyLimit()
 		for {
+			// S4：扫描用自己独立的名额计数，不再经历 LLM 任务槽；
+			// 上限可通过设置 scan_concurrency_limit 调整（1..32，默认 8）。
+			if !m.acquireSlot(limit) {
+				break
+			}
 			task, budget, err := m.claimNext()
 			if err != nil {
+				m.releaseSlot()
 				log.Printf("[scan] claim queued task: %v", err)
 				break
 			}
 			if task == nil {
+				m.releaseSlot()
 				break
 			}
 			m.parallelSem <- struct{}{}
 			go func(t *db.ScanTask, b proxyBudget) {
 				defer func() { <-m.parallelSem }()
+				defer m.releaseSlot()
 				m.run(ctx, t, b)
 			}(task, budget)
 		}
@@ -1802,6 +1846,65 @@ func (r *scanRun) recordExposedService(pf scanner.PortFinding, service string, a
 	return findingID > 0
 }
 
+// versionMatchesAny 判断任一观察到的产品版本是否落在 [lo,hi] 区间内。
+// 版本用点分数字比较（1.2.10 > 1.2.9），带非数字后缀时截到数字部分。
+func versionMatchesAny(versions map[string]string, rng [2]string) bool {
+	for _, v := range versions {
+		cmpLo := compareVersion(v, rng[0])
+		cmpHi := compareVersion(v, rng[1])
+		if rng[0] != "" && cmpLo < 0 {
+			continue
+		}
+		if rng[1] != "" && cmpHi > 0 {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func compareVersion(a, b string) int {
+	if strings.TrimSpace(b) == "" {
+		return 0
+	}
+	parse := func(s string) []int {
+		s = strings.TrimSpace(s)
+		if i := strings.IndexAny(s, "-+"); i >= 0 {
+			s = s[:i]
+		}
+		parts := strings.Split(s, ".")
+		out := make([]int, 0, len(parts))
+		for _, p := range parts {
+			n := 0
+			for _, ch := range p {
+				if ch < '0' || ch > '9' {
+					break
+				}
+				n = n*10 + int(ch-'0')
+			}
+			out = append(out, n)
+		}
+		return out
+	}
+	x, y := parse(a), parse(b)
+	for i := 0; i < len(x) || i < len(y); i++ {
+		var xi, yi int
+		if i < len(x) {
+			xi = x[i]
+		}
+		if i < len(y) {
+			yi = y[i]
+		}
+		if xi < yi {
+			return -1
+		}
+		if xi > yi {
+			return 1
+		}
+	}
+	return 0
+}
+
 func (r *scanRun) selectTemplates(services []scanner.WebService) ([]scanner.NucleiTemplate, []int64, error) {
 	task := r.task
 	minRank := severityRank(task.MinSeverity)
@@ -1826,8 +1929,30 @@ func (r *scanRun) selectTemplates(services []scanner.WebService) ([]scanner.Nucl
 		for tech := range techSet {
 			techs = append(techs, tech)
 		}
+		// S1：用指纹规则库（finger.yaml）再识别一次：body/header/title + favicon 双哈希。
+		// 结果落到 asset_fingerprints，并把产品名并进 techs 参与 POC 匹配。
+		fpTechs, versions := r.collectFingerprints(services)
+		for _, t := range fpTechs {
+			if !techSet[t] {
+				techSet[t] = true
+			}
+		}
+		techs = make([]string, 0, len(techSet))
+		for t := range techSet {
+			techs = append(techs, t)
+		}
 		sort.Strings(techs)
-		r.logf("match", "识别技术指纹 %d 个：%s", len(techs), strings.Join(techs, ", "))
+		r.logf("match", "识别技术指纹 %d 个（含规则库）：%s", len(techs), strings.Join(techs, ", "))
+
+		// S2：按指纹版本过滤 POC（模板可在 version_min/version_max 里声明区间）。
+		var versionRanges map[int64][2]string
+		if len(versions) > 0 {
+			versionRanges, err = r.fingerprintVersionRanges()
+			if err != nil {
+				return nil, nil, fmt.Errorf("加载 POC 版本区间失败: %w", err)
+			}
+		}
+		_ = versionRanges
 		// 无指纹不直接放弃：MatchTemplates 会回退到通用 dast 模板（反射型 SSTI/XSS 等），
 		// 让这类无需特定指纹的探测仍能对目标执行。
 		// 这里必须赋给函数级 err：用 := 会派生一个只在 case 块内可见的 err，
@@ -1852,6 +1977,23 @@ func (r *scanRun) selectTemplates(services []scanner.WebService) ([]scanner.Nucl
 			smeta = append(smeta, scanner.TemplateMeta{ID: p.ID, TemplateID: p.TemplateID, Name: p.Name, Tags: p.Tags})
 		}
 		ids := scanner.MatchTemplates(techs, smeta)
+		if len(versionRanges) > 0 {
+			kept := ids[:0]
+			for _, id := range ids {
+				rng := versionRanges[id]
+				if rng[0] == "" && rng[1] == "" {
+					kept = append(kept, id)
+					continue
+				}
+				if versionMatchesAny(versions, rng) {
+					kept = append(kept, id)
+				}
+			}
+			if len(kept) != len(ids) {
+				r.logf("match", "版本区间过滤：%d → %d 个 POC", len(ids), len(kept))
+			}
+			ids = kept
+		}
 		prioritizeAutoTemplates(ids, rankByID)
 		matched := len(ids)
 		if matched > maxAutoTemplates {
@@ -2299,7 +2441,9 @@ func (s *Server) listScanTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	tasks, total, err := pg.ListScanTasks(atoiDefault(q.Get("limit"), 50), atoiDefault(q.Get("offset"), 0))
+	tasks, total, err := pg.ListScanTasksFiltered(
+		atoiDefault(q.Get("limit"), 50), atoiDefault(q.Get("offset"), 0),
+		q.Get("status"), q.Get("q"))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2402,6 +2546,11 @@ func (s *Server) createScanTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.MinSeverity = strings.ToLower(strings.TrimSpace(req.MinSeverity))
+	// 交付口径（2026-12-07）：漏扫默认不收低危——未指定等级时按 medium 起，
+	// 只跑 medium/high/critical。要全量（含 low/info）必须显式传 info。
+	if req.MinSeverity == "" || req.MinSeverity == "none" {
+		req.MinSeverity = "medium"
+	}
 	if req.MinSeverity != "" && severityRank(req.MinSeverity) < 2 {
 		writeErr(w, 400, "最低危险等级必须是 low、medium、high 或 critical")
 		return

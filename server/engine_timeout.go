@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -68,16 +69,45 @@ func (e *Engine) inflightCount(taskID string) int64 {
 // settleCause 区分两类任务到限收尾：绝对墙钟超时 vs 预算（轮数/输入 token）到限。
 // 两者走同一套有序时序（drain → 终局规划轮 → 终态），差别只在终局收尾词（agent
 // 按 TaskClock.Settle 挑）、活动台账文案与终态（timeout / budget）。
+// taskProgressState 记录一个任务上次「有推进」的时刻与所在轮次。
+// 空跑判据 = 轮次推进了 idleRounds 轮，三个产出计数一个都没涨。
+type taskProgressState struct {
+	findings   int
+	assets     int
+	doneIntent int
+	traffic    int // 出站请求数（http_send / 自动扫描…）——判空跑的主信号
+	atRound    int64
+	at         time.Time
+}
+
+var (
+	taskProgressMu sync.Mutex
+	taskProgress   = map[string]*taskProgressState{}
+)
+
+// idleRounds 是「连续多少轮零推进」判空跑。取 12 轮：给慢目标留足验证轮次，
+// 又不至于让真卡死的任务白占并发槽。
+// idleRounds 是「连续多少轮零推进」判空跑。取 12 轮：给慢目标留足验证轮次，
+// 又不至于让真卡死的任务白占并发槽。
+//
+// 判据以**流量**为主：任务在发请求就说明仍在探测（哪怕没出漏洞），不算空跑；
+// 只有「既没新流量、也没有新漏洞/资产/已完成目标」才判空跑。
+const idleRounds = 12
+
+// idleWallClock 是兜底：轮次不动（例如一直卡在同一轮）时，按墙钟判空跑。
+const idleWallClock = 25 * time.Minute
+
 type settleCause int
 
 const (
 	settleTimeout      settleCause = iota // 绝对墙钟到点
 	settleBudgetRounds                    // 规划轮数达到 max_rounds
 	settleBudgetTokens                    // 输入 token 达到 max_input_tokens
+	settleIdle                            // 连续多轮无任何推进（空跑）
 )
 
 // settleKey 是 agent.TaskClock.Settle 的取值："timeout" | "budget"。agent 侧按它挑
-// 任务收尾词（超时词/预算词）。
+// 任务收尾词（超时词/预算词）。空跑归入 budget 语义（不是墙钟到点）。
 func (c settleCause) settleKey() string {
 	if c == settleTimeout {
 		return "timeout"
@@ -90,10 +120,14 @@ func (c settleCause) status() string { return c.settleKey() }
 
 // summary 是活动台账里「任务xx收尾」的短文案。
 func (c settleCause) summary() string {
-	if c == settleTimeout {
+	switch c {
+	case settleTimeout:
 		return "超时收尾"
+	case settleIdle:
+		return "连续多轮无推进，空跑收尾"
+	default:
+		return "预算到限收尾"
 	}
-	return "预算到限收尾"
 }
 
 func (c settleCause) label() string {
@@ -102,6 +136,8 @@ func (c settleCause) label() string {
 		return "达到规划轮数上限"
 	case settleBudgetTokens:
 		return "达到输入 token 上限"
+	case settleIdle:
+		return "连续多轮无任何推进（空跑）"
 	default:
 		return "到达超时上限"
 	}
@@ -115,6 +151,8 @@ func (c settleCause) stopReasonText(t *Task) string {
 		return fmt.Sprintf("达到规划轮数上限（max_rounds=%d）", t.MaxRounds)
 	case settleBudgetTokens:
 		return fmt.Sprintf("达到输入 token 上限（max_input_tokens=%d）", t.MaxInputTokens)
+	case settleIdle:
+		return "连续多轮无推进（无新漏洞/资产/已完成目标），判定空跑收尾"
 	default:
 		return "到达超时上限"
 	}
@@ -248,9 +286,11 @@ const budgetPollInterval = 30 * time.Second
 // startBudgetCoordinator 为设置了预算上限的任务启动预算协调器（与 deadline 协调器
 // 同一套去重/例程模式）。轮数与输入 token 任一命中即进入收尾时序。
 func (e *Engine) startBudgetCoordinator(ctx context.Context, t *Task) {
-	if t == nil || (t.MaxRounds <= 0 && t.MaxInputTokens <= 0) {
+	if t == nil {
 		return
 	}
+	// R23：即使建任务时没设预算也起协调器——预算可能事后经 PATCH 补上，
+	// 协调器每轮都从库里读当前上限；无上限时它只是一次 30s 一次的廉价查询。
 	e.deleteMu.RLock()
 	if e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
@@ -281,6 +321,11 @@ func (e *Engine) budgetCoordinator(ctx context.Context, t *Task) {
 				e.settleTask(ctx, t, cause)
 				return
 			}
+			if e.idleHit(t, pg) {
+				log.Printf("[idle] task %s 连续多轮无推进，判定空跑收尾", t.ID)
+				e.settleTask(ctx, t, settleIdle)
+				return
+			}
 		}
 		if sleepCtx(ctx, budgetPollInterval) {
 			return
@@ -295,15 +340,62 @@ func (e *Engine) budgetHit(t *Task, pg *db.DB) (settleCause, bool) {
 		log.Printf("[budget] task %s 查询预算用量失败: %v", t.ID, err)
 		return 0, false
 	}
-	if t.MaxRounds > 0 && rounds >= int64(t.MaxRounds) {
-		log.Printf("[budget] task %s 规划轮数 %d/%d 到限", t.ID, rounds, t.MaxRounds)
-		return settleBudgetRounds, true
+	// R23：上限以库为准（跑动中可改），读不到才回落到内存快照。
+	maxRounds, maxTokens := t.MaxRounds, t.MaxInputTokens
+	if mr, mi, lerr := pg.TaskBudgetLimits(t.ID); lerr == nil {
+		maxRounds, maxTokens = mr, mi
+		if mr != t.MaxRounds || mi != t.MaxInputTokens {
+			t.MaxRounds, t.MaxInputTokens = mr, mi // 同步回内存，列表/详情口径一致
+		}
+	} else {
+		log.Printf("[budget] task %s 读取预算上限失败，用内存值: %v", t.ID, lerr)
 	}
-	if t.MaxInputTokens > 0 && tokens >= t.MaxInputTokens {
-		log.Printf("[budget] task %s 输入 token %d/%d 到限", t.ID, tokens, t.MaxInputTokens)
+	// 2026-12-07 用户口径：**轮数不再设上限**——任务停不停只看两件事：
+	// ① 空跑（连续多轮没有任何推进，见 idleHit）；② 超范围（guard 拦截，另行处理）。
+	// max_rounds 仍留在任务上做展示/统计，但不再决定生死。
+	_ = maxRounds
+
+	if maxTokens > 0 && tokens >= maxTokens {
+		log.Printf("[budget] task %s 输入 token %d/%d 到限（已跑 %d 轮）", t.ID, tokens, maxTokens, rounds)
 		return settleBudgetTokens, true
 	}
 	return 0, false
+}
+
+// idleHit 判断任务是否在空跑：轮次或墙钟推进后，漏洞/关联资产/已完成意图三个计数
+// 一个都没涨。任一计数上涨都算有推进——「测完确认没漏洞」也算结果。
+func (e *Engine) idleHit(t *Task, pg *db.DB) bool {
+	f, a, d, traffic, err := pg.TaskProgressCounts(t.ID, t.ExpID)
+	if err != nil {
+		log.Printf("[idle] task %s 读取推进计数失败: %v", t.ID, err)
+		return false
+	}
+	rounds, _, rerr := pg.TaskBudgetUsage(t.ID, t.ExpID)
+	if rerr != nil {
+		rounds = 0
+	}
+	now := time.Now()
+
+	taskProgressMu.Lock()
+	defer taskProgressMu.Unlock()
+	st, ok := taskProgress[t.ID]
+	if !ok || st.traffic != traffic || st.findings != f || st.assets != a || st.doneIntent != d {
+		taskProgress[t.ID] = &taskProgressState{
+			findings: f, assets: a, doneIntent: d, traffic: traffic, atRound: rounds, at: now,
+		}
+		return false
+	}
+	if rounds > 0 && rounds-st.atRound >= int64(idleRounds) {
+		return true
+	}
+	return now.Sub(st.at) >= idleWallClock
+}
+
+// forgetTaskProgress 清掉任务级进度快照（收尾/删除后调用，避免 map 无界增长）。
+func forgetTaskProgress(taskID string) {
+	taskProgressMu.Lock()
+	delete(taskProgress, taskID)
+	taskProgressMu.Unlock()
 }
 
 // settleTask runs the ordered settle sequence once (§4 steps ①–⑥). cause 决定
@@ -350,8 +442,14 @@ func (e *Engine) settleTask(ctx context.Context, t *Task, cause settleCause) {
 		log.Printf("[settle] task %s 落终态失败: %v", t.ID, err)
 	case won:
 		log.Printf("[settle] task %s 收尾完成,终态=%s", t.ID, status)
-		// 「为什么停」写进台账（R19 序 4）：超时/预算各留一句可读原因；done 不写。
-		if reason := cause.stopReasonText(t); status != "done" && reason != "" {
+		forgetTaskProgress(t.ID)
+		// 「为什么停」写进台账（R19 序 4）。此前 done 不写，导致 354 个 done 任务
+		// stop_reason 全空——看界面只知道"完成"，不知道是达成还是被掐死。
+		reason := cause.stopReasonText(t)
+		if status == "done" {
+			reason = "终局判定：目标达成"
+		}
+		if reason != "" {
 			if idInt, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil {
 				if pg := e.m.PG(); pg != nil {
 					if serr := pg.SetTaskStopReason(idInt, reason); serr != nil {

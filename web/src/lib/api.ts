@@ -1552,11 +1552,14 @@ export const api = {
     }>("/pocs/sync-nuclei"),
 
   // ---- LLM-free automated scanning ----
-  scans: (params?: { limit?: number; offset?: number }) => {
+  scans: (params?: { limit?: number; offset?: number; status?: string; q?: string }) => {
     const sp = new URLSearchParams();
-    sp.set("limit", String(params?.limit ?? 50));
-    sp.set("offset", String(params?.offset ?? 0));
-    return get<{ scans: ScanTask[]; total: number }>(`/scans?${sp}`);
+    if (params?.limit != null) sp.set("limit", String(params.limit));
+    if (params?.offset != null) sp.set("offset", String(params.offset));
+    if (params?.status && params.status !== "all") sp.set("status", params.status);
+    if (params?.q?.trim()) sp.set("q", params.q.trim());
+    const qs = sp.toString();
+    return get<{ scans: ScanTask[]; total: number }>(`/scans${qs ? "?" + qs : ""}`);
   },
   scan: (id: number) => get<ScanTask>(`/scans/${id}`),
   createScan: (input: ScanTaskInput) => post<ScanTask>("/scans", input),
@@ -1618,9 +1621,17 @@ export const api = {
   // 企业名 → 工信部备案查询 → 备案记录/域名，命中的域名可直接进资产台账。
   // 单次实测 8~50s（取决于滑块要试几次），批量请串行并留间隔。
   icpQuery: (company: string) => post<ICPQueryResult>("/icp/query", { company }),
-  // 历史查询回放：ICP 页进页面先把"查过谁、查到什么"铺出来（库内留痕，不是浏览器内存）
-  icpQueries: (limit = 200) =>
-    get<{ items: ICPQueryHistory[] }>(`/icp/queries?limit=${limit}`).then((r) => arr(r.items)),
+  // 历史查询回放（分页）：ICP 页进页面先把"查过谁、查到什么"铺出来（库内留痕，不是浏览器内存）
+  icpQueries: (page = 1, pageSize = 50, result = "record") =>
+    get<{ items: ICPQueryHistory[]; total: number; page: number; page_size: number }>(
+      `/icp/queries?page=${page}&page_size=${pageSize}&result=${result}`,
+    ).then((r) => ({ items: arr(r.items), total: r.total ?? 0, page: r.page ?? page })),
+  // 3 并发（独立会话）批量查询：每条请求内部拆 3 个浏览器进程并发跑
+  icpQueryBatch: (companies: string[], concurrency = 3) =>
+    post<{ items: { company: string; total: number; no_record: boolean; domains: string[] | null; registered: number; error?: string }[] }>(
+      "/icp/query-batch",
+      { companies, concurrency },
+    ),
 
   // ---- 子域名枚举（C3）----
   subdomainOptions: () => get<SubdomainOptionsInfo>("/subdomain/options"),
