@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -24,33 +26,43 @@ import (
 // templateMime 是报告模板的字节类型（DOCX）。
 const templateMime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
-// ensureBuiltinTemplate seeds the embedded default template into the DB on
-// first use. Idempotent: an existing built-in template is left untouched.
+// builtinTemplateName 是内置默认模板的展示名。
+const builtinTemplateName = "Jingwei 标准漏洞报告模板"
+
+// ensureBuiltinTemplate 让库里的内置模板与二进制里的那一份保持一致。
 //
-// 空库自愈（D6 的口子）：二进制里的模板是唯一可靠来源，库里没有就补一份。
-// 存量行还带着 bytea 时顺手迁到 blob——迁完 file_data 置 NULL，此后列表与导出
-// 都不再从 PG 拉大字段。
+// 「空库自愈」+「随版本替换」两件事合在一起做：模板是二进制里的资源，代码改了
+// 版式（锚点、推断参数节）而库里还是上一版，导出的结构就会跟代码对不上——
+// 这种不一致在界面上看不出来，只能靠这里按 hash 对齐。
+// 幂等：hash 相同直接返回，不重复写字节、不动引用计数。
 func (s *Server) ensureBuiltinTemplate() {
+	if len(report.DefaultTemplateDOCX) == 0 || s.m.blobs == nil {
+		return
+	}
+	sum := sha256.Sum256(report.DefaultTemplateDOCX)
+	want := hex.EncodeToString(sum[:])
 	if _, hash, legacy, err := s.m.pg.BuiltinReportTemplateRef(); err == nil {
-		if hash == "" && len(legacy) > 0 && s.m.blobs != nil {
+		if hash == want {
+			return
+		}
+		// 存量行（bytea 时代）或旧版模板：统一改写成本次的 blob 引用。
+		if hash == "" && len(legacy) > 0 && bytes.Equal(legacy, report.DefaultTemplateDOCX) {
+			// 字节就是同一份：只补 hash，省一次写盘。
 			if obj, perr := s.m.blobs.Put(legacy, templateMime); perr == nil {
-				if _, uerr := s.m.pg.UpsertBuiltinTemplateBlob("Jingwei 标准漏洞报告模板", obj.Hash, obj.Size); uerr != nil {
+				if _, uerr := s.m.pg.UpsertBuiltinTemplateBlob(builtinTemplateName, obj.Hash, obj.Size); uerr != nil {
 					_ = s.m.blobs.Release(obj.Hash)
 					log.Printf("[report] 内置模板迁移到 blob 失败: %v", uerr)
 				}
 			}
+			return
 		}
-		return
-	}
-	if len(report.DefaultTemplateDOCX) == 0 || s.m.blobs == nil {
-		return
 	}
 	obj, err := s.m.blobs.Put(report.DefaultTemplateDOCX, templateMime)
 	if err != nil {
 		log.Printf("[report] 初始化内置模板失败: %v", err)
 		return
 	}
-	if _, err := s.m.pg.UpsertBuiltinTemplateBlob("Jingwei 标准漏洞报告模板", obj.Hash, obj.Size); err != nil {
+	if _, err := s.m.pg.UpsertBuiltinTemplateBlob(builtinTemplateName, obj.Hash, obj.Size); err != nil {
 		_ = s.m.blobs.Release(obj.Hash)
 		log.Printf("[report] 初始化内置模板失败: %v", err)
 	}

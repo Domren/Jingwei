@@ -571,6 +571,9 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置
 	s.seedFindingWorkflowTools()
 	s.seedFindingCaseTools()
+	// 空库自愈：内置报告模板入 blob（D6）。放启动期而不是首次导出时，
+	// 是因为「模板列表」也要能看到默认模板——看不到就会以为模板丢了。
+	s.ensureBuiltinTemplate()
 	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
 	// list_assets/insert_assets/report_finding/list_findings/list_companies 连同
 	// pentest 一起 seed 好了（项目尚无旧库，不做迁移）。

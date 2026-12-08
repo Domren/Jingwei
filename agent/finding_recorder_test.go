@@ -148,14 +148,14 @@ func TestReportFindingParamSourcesRequired(t *testing.T) {
 	}
 
 	// 显式登记 param_sources（query 来源）→ 通过。
-	provided := `{"vulnclass":"SQL Injection","severity":"high","summary":"fixture sqli","evidence":"response proves the injection","reproduction":{"entry_point":"GET /product.php","steps":[{"request":"GET /product.php?id=1 HTTP/1.1\r\nHost: 192.0.2.10\r\n\r\n","response":"HTTP/1.1 200 OK","expected":"union rows","proves":"sqli"}],"param_sources":[{"name":"id","value":"1 UNION SELECT","source":"query","url":"http://192.0.2.10/product.php"}]}}`
+	provided := `{"vulnclass":"SQL Injection","severity":"high","summary":"fixture sqli","evidence":"response proves the injection","reproduction":{"entry_point":"GET /product.php","steps":[{"request":"GET /product.php?id=1 HTTP/1.1\r\nHost: 192.0.2.10\r\n\r\n","response":"HTTP/1.1 200 OK","expected":"union rows","proves":"sqli"}],"param_sources":[{"name":"id","value":"1 UNION SELECT","source":"query","url":"http://192.0.2.10/product.php"}],"rationale":{"why_target":"公网可达的商品页","why_param":"id 直接进查询","impact":"可读取全库商品与订单"}}}`
 	res, err = ts.addFinding().Call(t.Context(), json.RawMessage(provided), nil)
 	if err != nil || !strings.HasPrefix(res.Flatten(), "finding recorded: ") {
 		t.Fatalf("显式登记 param_sources 后应通过：%v %s", err, res.Flatten())
 	}
 
 	// 无参数步骤（无 query 无 body）不受影响：不带 param_sources 也放行。
-	plain := `{"vulnclass":"Information Disclosure","severity":"low","summary":"fixture info","evidence":"response proves the env file is fully readable","reproduction":{"entry_point":"GET /.env","steps":[{"request":"GET /.env HTTP/1.1\r\nHost: 192.0.2.10\r\n\r\n","response":"HTTP/1.1 200 OK","expected":"env dumped","proves":"disclosure"}]}}`
+	plain := `{"vulnclass":"Information Disclosure","severity":"low","summary":"fixture info","evidence":"response proves the env file is fully readable","reproduction":{"entry_point":"GET /.env","steps":[{"request":"GET /.env HTTP/1.1\r\nHost: 192.0.2.10\r\n\r\n","response":"HTTP/1.1 200 OK","expected":"env dumped","proves":"disclosure"}],"rationale":{"why_target":"公网站点根目录","why_endpoint":"默认部署会带上 .env","impact":"泄露数据库口令"}}}`
 	res, err = ts.addFinding().Call(t.Context(), json.RawMessage(plain), nil)
 	if err != nil || !strings.HasPrefix(res.Flatten(), "finding recorded: ") {
 		t.Fatalf("无参数步骤不应被 param_sources 校验拦截：%v %s", err, res.Flatten())
