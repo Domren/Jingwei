@@ -14,9 +14,9 @@ import (
 	"strings"
 	"time"
 
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/scanner"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // ---------------------------------------------------------------------------

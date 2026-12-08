@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Domren/jingwei/db"
+	"github.com/Domren/jingwei/internal/tmpstore"
 	"github.com/Domren/jingwei/pocparse"
 )
 
@@ -143,7 +144,7 @@ func (s *Server) runNucleiSync() {
 	root := bundledNucleiDir
 	cleanup := func() {}
 	if info, err := os.Stat(root); err != nil || !info.IsDir() {
-		tmp, err := os.MkdirTemp("", "jingwei-nuclei-sync-*")
+		tmp, err := tmpstore.Make(s.m.dir, tmpstore.KindWork, "nuclei-sync-*")
 		if err != nil {
 			st.fail(fmt.Errorf("创建临时目录失败: %w", err))
 			return

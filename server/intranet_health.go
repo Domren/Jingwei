@@ -25,11 +25,11 @@ const (
 // 会话失效原因四类：载荷/凭据轮换、目标重启、被清理、网络不通。每类都给出
 // 指名原因与可执行的补救方向，避免操作员只看到「连不上」而不知道下一步做什么。
 const (
-	intranetFailKeyRotation   = "key_rotation"
-	intranetFailTargetReboot  = "target_reboot"
-	intranetFailCleaned       = "cleaned"
-	intranetFailNetworkDead   = "network_unreachable"
-	intranetFailUnknown       = "unknown"
+	intranetFailKeyRotation  = "key_rotation"
+	intranetFailTargetReboot = "target_reboot"
+	intranetFailCleaned      = "cleaned"
+	intranetFailNetworkDead  = "network_unreachable"
+	intranetFailUnknown      = "unknown"
 )
 
 type intranetFailureCategory struct {

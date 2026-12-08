@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	actool "github.com/Autumn-27/norma/tool"
@@ -94,6 +95,98 @@ func (s *Server) registerFindingTraffic(mux *http.ServeMux) {
 	mux.HandleFunc("PUT "+base+"/order", s.editFindingTraffic)
 	mux.HandleFunc("GET "+base+"/{binding_id}", s.getFindingTrafficDetail)
 	mux.HandleFunc("GET "+base+"/{binding_id}/body", s.getFindingTrafficBody)
+	mux.HandleFunc("GET "+base+"/candidates", s.findingEvidenceCandidates)
+}
+
+// findingEvidenceCandidates 列出「本任务窗口内、与这条漏洞同一个接口的未绑定请求」。
+//
+// 核验台要回答的是「这条结论有没有对应报文」：有就把候选摆出来让人就地绑定，
+// 没有就明说没有。候选永远只是候选——Match 写清凭什么推荐（exact/prefix/url），
+// 绑定动作仍由人点，平台不替人做结论。
+func (s *Server) findingEvidenceCandidates(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.findingTrafficAccess(w, r, false)
+	if !ok {
+		return
+	}
+	f, err := s.m.pg.GetFinding(id)
+	if err != nil || f == nil {
+		writeErr(w, 500, "读取漏洞失败")
+		return
+	}
+	method, target := findingCandidateTarget(f)
+	if target == "" {
+		target = strings.TrimSpace(f.AssetURL)
+	}
+	if target == "" {
+		writeJSON(w, 200, map[string]any{"candidates": []any{}, "target": "", "method": method,
+			"note": "这条漏洞既没有 POC 也没有资产地址，无法反查候选请求"})
+		return
+	}
+	taskID := int64(0)
+	if f.TaskID != nil {
+		taskID = *f.TaskID
+	}
+	since := s.m.pg.TaskWindowStart(taskID)
+	items, err := s.evidenceStore().Candidates(r.Context(), db.EvidenceCandidateQuery{
+		TaskID: taskID, AssetURL: target, Method: method, Since: since, Limit: 20,
+	})
+	if err != nil {
+		evidenceError(w, err)
+		return
+	}
+	// 已绑定的不再当候选重复推荐：让人只看「还没进证据链的」。
+	bound := map[string]bool{}
+	if traffic, terr := s.m.pg.GetFindingTraffic(r.Context(), id); terr == nil && traffic != nil {
+		for _, b := range traffic.Bindings {
+			bound[b.Snapshot.Method+" "+b.Snapshot.URL] = true
+		}
+	}
+	out := make([]db.EvidenceCandidate, 0, len(items))
+	for _, c := range items {
+		if bound[c.Method+" "+c.URL] {
+			continue
+		}
+		out = append(out, c)
+	}
+	writeJSON(w, 200, map[string]any{"candidates": out, "target": target, "method": method,
+		"window_start": since, "bound": len(bound)})
+}
+
+// findingCandidateTarget 取「这条漏洞打的是哪个接口」：POC → 第一步请求行 → 资产地址。
+func findingCandidateTarget(f *db.DBFinding) (method, target string) {
+	if f == nil {
+		return "", ""
+	}
+	if f.Reproduction != nil {
+		if u := strings.TrimSpace(f.Reproduction.Poc.URL); u != "" {
+			return strings.ToUpper(strings.TrimSpace(f.Reproduction.Poc.Method)), u
+		}
+		for _, st := range f.Reproduction.Steps {
+			if line := firstLineOf(st.Request); line != "" {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 && isHTTPMethod(fields[0]) {
+					return strings.ToUpper(fields[0]), fields[1]
+				}
+			}
+		}
+	}
+	return "", strings.TrimSpace(f.AssetURL)
+}
+
+func firstLineOf(raw string) string {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	if i := strings.Index(raw, "\n"); i >= 0 {
+		return strings.TrimSpace(raw[:i])
+	}
+	return strings.TrimSpace(raw)
+}
+
+func isHTTPMethod(m string) bool {
+	switch strings.ToUpper(m) {
+	case "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE":
+		return true
+	}
+	return false
 }
 
 func evidenceError(w http.ResponseWriter, err error) {

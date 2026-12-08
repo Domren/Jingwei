@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Domren/jingwei/agent"
-	"github.com/Domren/jingwei/db"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Domren/jingwei/agent"
+	"github.com/Domren/jingwei/db"
 )
 
 type scriptedLLMProvider struct {

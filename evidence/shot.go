@@ -173,13 +173,26 @@ func findShotBrowser() string {
 	return ""
 }
 
+// tempMaker 决定取证中间文件（panel.html / panel.png）落在哪里。
+//
+// 默认落在系统临时目录：容器里那是「运行时状态」，重建即丢、运维也看不见。
+// server 启动时把它指到 ${DATA_DIR}/tmp/work，才跟着数据目录一起被看见、被回收。
+var tempMaker = func(pattern string) (string, error) { return os.MkdirTemp("", pattern) }
+
+// SetTempMaker 由 server 启动时注入（通常是 internal/tmpstore 的 work 分区）。
+func SetTempMaker(f func(pattern string) (string, error)) {
+	if f != nil {
+		tempMaker = f
+	}
+}
+
 // RenderShotPNG renders a panel HTML into a PNG using the headless browser.
 func RenderShotPNG(ctx context.Context, panelHTML string, width, height int) ([]byte, error) {
 	bin := findShotBrowser()
 	if bin == "" {
 		return nil, errors.New("未找到可用的 Chromium/headless shell，无法生成取证截图")
 	}
-	dir, err := os.MkdirTemp("", "jingwei-shot-")
+	dir, err := tempMaker("jingwei-shot-")
 	if err != nil {
 		return nil, err
 	}
@@ -328,7 +341,7 @@ func RenderPagePNG(ctx context.Context, rawURL string, width, height int) ([]byt
 	if bin == "" {
 		return nil, errors.New("未找到可用的 Chromium/headless shell，无法页面取证")
 	}
-	dir, err := os.MkdirTemp("", "jingwei-page-")
+	dir, err := tempMaker("jingwei-page-")
 	if err != nil {
 		return nil, err
 	}

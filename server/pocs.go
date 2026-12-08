@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Domren/jingwei/db"
+	"github.com/Domren/jingwei/internal/tmpstore"
 	"github.com/Domren/jingwei/pocparse"
 	"github.com/Domren/jingwei/scanner"
 )
@@ -283,7 +284,7 @@ func (s *Server) pgRunPOCs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tmp, err := os.MkdirTemp("", "jingwei-poc-*")
+	tmp, err := tmpstore.Make(s.m.dir, tmpstore.KindWork, "poc-*")
 	if err != nil {
 		writeErr(w, 500, "创建临时目录失败: "+err.Error())
 		return

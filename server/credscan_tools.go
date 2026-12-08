@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/scanner"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // 弱口令检测的 LLM 工具：发起与查询。

@@ -11,7 +11,7 @@ func TestDiffTraceAgainstProfile(t *testing.T) {
 	covered := []string{"jw:", "crontab", "authorized_keys"}
 	observed := []string{
 		"cron: */5 * * * * echo hi # jw:ab12", // 命中 jw: 标记，档案已覆盖
-		"systemd: jingwei-unknown.service",   // 档案外
+		"systemd: jingwei-unknown.service",    // 档案外
 		"recent-file: /tmp/.hidden/payload",   // 档案外
 	}
 	diff := diffTraceAgainstProfile(covered, observed)

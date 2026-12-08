@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Domren/jingwei/agent"
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/intercept"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // intranetTools exposes the two-phase intranet MVP to LLM agents. Every tool

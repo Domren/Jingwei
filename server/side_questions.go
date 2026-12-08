@@ -15,12 +15,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
 	"github.com/Domren/jingwei/agent"
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/llmrec"
 	"github.com/Domren/jingwei/sidequestion"
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/transcript"
 )
 
 type sideRun struct {

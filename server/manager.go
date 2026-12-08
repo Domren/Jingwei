@@ -20,10 +20,11 @@ import (
 	"github.com/Domren/jingwei/blob"
 	pgdb "github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/enrich"
+	"github.com/Domren/jingwei/evidence"
 	"github.com/Domren/jingwei/guard"
-	"github.com/Domren/jingwei/icpquery"
 	"github.com/Domren/jingwei/intercept"
 	"github.com/Domren/jingwei/internal/httpc"
+	"github.com/Domren/jingwei/internal/tmpstore"
 	"github.com/Domren/jingwei/internal/trafficbuf"
 	"github.com/Domren/jingwei/traffic"
 )
@@ -414,16 +415,6 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 验证码截图一律入库：ICP 浏览器脚本把 PNG 通过回调送来（上限 1 万张，超出覆盖最旧），
-	// 不再写开发机上的 .temp/caps 目录。
-	icpquery.SetCaptchaShotSink(func(shot icpquery.CaptchaShot) {
-		if _, _, err := pg.SaveCaptchaScreenshot(&pgdb.CaptchaShot{
-			Source: shot.Source, Company: shot.Company, Attempt: shot.Attempt,
-			Kind: shot.Kind, Mode: shot.Mode, Distance: shot.Distance, Image: shot.Image,
-		}); err != nil {
-			log.Printf("[captcha] 截图入库失败(%s/%s): %v", shot.Source, shot.Company, err)
-		}
-	})
 
 	// 指纹库自愈：库为空时用二进制内置的 finger.yaml 补齐。全新部署若缺这一步，
 	// 指纹识别会静默失效（扫描照跑、命中恒为零），是 S1 的唯一硬依赖。
@@ -457,17 +448,44 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// 大对象存储：报告字节、上传模板、截图一律走这里，库里只留 hash + 引用计数。
 	// 放在问题排查最前面：目录挂错（相对路径/只读挂载）时启动就该看见，而不是
 	// 等第一次导出报告才发现「文件写不进去」。
-	if bs, err := blob.NewStore(filepath.Join(dir, "blobs"), pg.DB); err != nil {
+	blobRoot := filepath.Join(dir, "blobs")
+	// 目录是否「本来就在」决定了空 blobs 是事故还是首次部署，见 ReconcileBoot。
+	_, statErr := os.Stat(blobRoot)
+	blobsExisted := statErr == nil
+	if bs, err := blob.NewStore(blobRoot, pg.DB); err != nil {
 		log.Printf("[blob] 未启用（报告/模板/截图将无法留档）: %v", err)
 	} else {
 		m.blobs = bs
+	}
+	// 启动对账（E2）：数一遍「库里的指针」与「盘上的字节」。数据目录挂错时
+	// 必须当场拒绝启动，而不是等用户点开某份报告才发现字节全丢。
+	if rep, err := ReconcileBoot(pg, dir, blobsExisted); err != nil {
+		return nil, err
+	} else {
+		logBootReport(rep)
 	}
 	m.egress = guard.NewEgressGuard()
 	m.guardPolicy = newGuardTargetPolicy(pg)
 	// 任务窗口流量缓冲：挂在 HTTP 出口上，按任务分目录落盘。
 	// 它是「这条请求是不是本任务发的」的唯一来源——录制代理的索引是全量长期的，
 	// 回答不了归属。启动时先做一次 24h 兜底清理，把上次异常退出留下的残留收掉。
-	if buf, err := trafficbuf.New(filepath.Join(dir, "tmp", "traffic-buffer")); err != nil {
+	// 运行期临时文件统一进 ${DATA_DIR}/tmp/<分区>，并在启动时按 24h 兜底回收。
+	// 不这么做的话，导出暂存/POC 同步这些目录会把持久目录撑大，且换台机器就丢。
+	if err := tmpstore.Prepare(dir); err != nil {
+		log.Printf("[boot] tmp 分区创建失败: %v", err)
+	} else {
+		// 取证截图的中间 HTML/PNG 也进 work 分区：它们是最典型的「运行时残片」，
+		// 留在系统 /tmp 里既看不见也收不回来。
+		evidence.SetTempMaker(func(pattern string) (string, error) {
+			return tmpstore.Make(dir, tmpstore.KindWork, pattern)
+		})
+	}
+	if n, err := tmpstore.Sweep(dir, 24*time.Hour); err != nil {
+		log.Printf("[boot] tmp 回收失败: %v", err)
+	} else if n > 0 {
+		log.Printf("[boot] tmp 回收：清理 %d 个过期目录", n)
+	}
+	if buf, err := trafficbuf.New(filepath.Join(tmpstore.Base(dir), tmpstore.KindBuffer)); err != nil {
 		log.Printf("[trafficbuf] 未启用: %v", err)
 	} else {
 		m.trafficBuf = buf

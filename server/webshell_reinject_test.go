@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Domren/jingwei/db"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/Domren/jingwei/db"
 )
 
 // ---------------------------------------------------------------------------

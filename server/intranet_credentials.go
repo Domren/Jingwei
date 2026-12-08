@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/scanner"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // 凭据复用：把漏扫弱口令命中的账号在目标内网登录页上做精确验证。

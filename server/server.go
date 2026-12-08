@@ -27,6 +27,7 @@ import (
 	"github.com/Domren/jingwei/agent"
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/intercept"
+	"github.com/Domren/jingwei/internal/tmpstore"
 	"github.com/Domren/jingwei/llmpool"
 	"github.com/Domren/jingwei/llmrec"
 	"github.com/Domren/jingwei/report"
@@ -996,8 +997,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/icp/queries", s.icpQueriesHandler)         // 历史查询回放（分页）
 	mux.HandleFunc("POST /api/icp/query-batch", s.icpQueryBatchHandler) // 3 并发独立会话批量查询
 	// 验证码截图（滑块主图）入库回看：列表只给元数据，单张直出 PNG。
-	mux.HandleFunc("GET /api/captcha/shots", s.captchaShotsHandler)
-	mux.HandleFunc("GET /api/captcha/shots/{id}", s.captchaScreenshotHandler)
 
 	// 弱口令检测（独立模块）：任务、结果与协议目录
 	mux.HandleFunc("GET /api/credscan/protocols", s.credProtocols)
@@ -2628,7 +2627,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	stage, err := os.MkdirTemp("", "jingwei-finding-export-")
+	stage, err := tmpstore.Make(s.m.dir, tmpstore.KindWork, "finding-export-")
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

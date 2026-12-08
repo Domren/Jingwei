@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Domren/jingwei/db"
+	"github.com/Domren/jingwei/internal/tmpstore"
 	"github.com/Domren/jingwei/report"
 )
 
@@ -402,7 +403,7 @@ func (s *Server) renderVulnReportDOCX(ctx context.Context, rep *db.VulnReport) (
 	// is what lets the summary table show concrete URL interface links and the
 	// verification section show the platform's real reproduction steps.
 	if len(fs) > 0 {
-		stage, err := os.MkdirTemp("", "jingwei-vuln-report-")
+		stage, err := tmpstore.Make(s.m.dir, tmpstore.KindWork, "vuln-report-")
 		if err != nil {
 			return nil, fmt.Errorf("准备证据暂存目录失败: %w", err)
 		}

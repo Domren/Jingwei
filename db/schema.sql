@@ -2514,26 +2514,10 @@ ALTER TABLE icp_queries ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT ''
 ALTER TABLE icp_queries ADD COLUMN IF NOT EXISTS task_id BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS icp_queries_source_idx ON icp_queries (source, created_at DESC);
 
--- 验证码（滑块/点选）截图（2026-12-08）：此前浏览器脚本把 PNG 写死到开发机路径
--- /root/1/jingwei-dev/.temp/caps/，既进不了库、换台机器也拿不到。现在一律入库，
--- 只保留最近 CaptchaScreenshotCap（1 万）张，超出按 id 覆盖最旧的。
-CREATE TABLE IF NOT EXISTS captcha_screenshots (
-    id          BIGSERIAL PRIMARY KEY,
-    source      TEXT NOT NULL DEFAULT '',   -- icp / login / …
-    company     TEXT NOT NULL DEFAULT '',   -- 触发的企业名（ICP）或账号
-    attempt     INTEGER NOT NULL DEFAULT 0, -- 第几次滑块尝试
-    kind        TEXT NOT NULL DEFAULT '',   -- drag（求解成功带动距离）/ fail（求解失败）
-    mode        TEXT NOT NULL DEFAULT '',   -- 页内灰方块 / 平台模板匹配
-    distance    INTEGER NOT NULL DEFAULT 0, -- 拖拽距离（CSS px）
-    width       INTEGER NOT NULL DEFAULT 0,
-    height      INTEGER NOT NULL DEFAULT 0,
-    bytes       INTEGER NOT NULL DEFAULT 0,
-    image       BYTEA NOT NULL,
-    meta        JSONB,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS captcha_screenshots_created_idx ON captcha_screenshots (created_at DESC);
-CREATE INDEX IF NOT EXISTS captcha_screenshots_source_idx ON captcha_screenshots (source, created_at DESC);
+-- 验证码截图功能已撤（E4）：卡片与入库链路一并移除。
+-- 保留 DROP 是为了让升级库把这张 bytea 大表清掉——1.8.4 曾把截图存进 PG
+-- （上限一万张），没了写入之后它只剩下占空间和误导（页面看不到、库里还在）。
+DROP TABLE IF EXISTS captcha_screenshots;
 
 
 -- S1：指纹规则库（源自 Hephaestus finger.yaml，Apache-2.0）与资产指纹观察。

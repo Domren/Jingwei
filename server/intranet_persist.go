@@ -17,8 +17,8 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"github.com/Domren/jingwei/db"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/Domren/jingwei/db"
 )
 
 // ---------------------------------------------------------------------------

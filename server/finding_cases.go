@@ -9,9 +9,9 @@ import (
 	"net/http"
 	"strings"
 
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/intercept"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 type findingCaseRequest struct {

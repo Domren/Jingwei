@@ -23,7 +23,6 @@ import Link from "next/link";
 
 import { api } from "@/lib/api";
 import type {
-  CaptchaShotItem,
   ICPQueryHistory,
   ICPQueryResult,
   ICPRecord,
@@ -113,30 +112,6 @@ export default function ICPQueryPage() {
   // 结果筛选：批量在跑时库里新增的几乎都是「无备案」，按时间倒序第一页会被刷满，
   // 所以默认只看「有备案」，需要看流水再切「全部」。
   const [histResult, setHistResult] = React.useState("record");
-
-  // 验证码截图（滑块主图）：查询过程中求解成功/失败都留图入 PG，这里回看最近 12 张。
-  const [shots, setShots] = React.useState<CaptchaShotItem[]>([]);
-  const [shotTotal, setShotTotal] = React.useState(0);
-  const [shotCap, setShotCap] = React.useState(10000);
-  const [shotVersion, setShotVersion] = React.useState(0);
-
-  React.useEffect(() => {
-    let alive = true;
-    api
-      .captchaShots(12, "icp")
-      .then((r) => {
-        if (!alive) return;
-        setShots(r.items ?? []);
-        setShotTotal(r.total ?? 0);
-        setShotCap(r.cap || 10000);
-      })
-      .catch(() => {
-        // 截图拿不到不影响查询主流程
-      });
-    return () => {
-      alive = false;
-    };
-  }, [shotVersion, histVersion]);
 
   React.useEffect(() => {
     let alive = true;
@@ -697,48 +672,6 @@ export default function ICPQueryPage() {
             }}
           />
         </div>
-      </div>
-
-      <div className="rounded-md border">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="font-medium text-sm">验证码截图</div>
-            <span className="text-muted-foreground text-xs">
-              库内 {shotTotal} 张 · 上限 {shotCap} 张（超出按时间覆盖最旧）
-            </span>
-          </div>
-          <Button size="sm" variant="outline" onClick={() => setShotVersion((v) => v + 1)}>
-            刷新
-          </Button>
-        </div>
-        {shots.length === 0 ? (
-          <div className="px-3 py-6 text-center text-muted-foreground text-sm">
-            还没有截图——查询过程中滑块求解成功或失败都会自动留图，入库存档而不是写到本机临时目录。
-          </div>
-        ) : (
-          <div className="grid grid-cols-2 gap-3 p-3 sm:grid-cols-3 lg:grid-cols-4">
-            {shots.map((sh) => (
-              <a
-                key={sh.id}
-                href={api.captchaShotUrl(sh.id)}
-                target="_blank"
-                rel="noreferrer"
-                className="rounded border p-1.5 transition-colors hover:border-primary/50"
-              >
-                <img
-                  src={api.captchaShotUrl(sh.id)}
-                  alt={`验证码截图 ${sh.id}`}
-                  className="h-24 w-full rounded bg-black/5 object-contain"
-                />
-                <div className="mt-1 truncate text-xs">{sh.company || "—"}</div>
-                <div className="text-muted-foreground text-[11px]">
-                  {sh.kind === "fail" ? "求解失败" : `拖拽 ${sh.distance}px`} · 第 {sh.attempt || 1} 次 ·{" "}
-                  {(sh.created_at ?? "").replace("T", " ").slice(5, 16)}
-                </div>
-              </a>
-            ))}
-          </div>
-        )}
       </div>
     </div>
   );
