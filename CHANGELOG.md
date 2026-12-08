@@ -2,6 +2,36 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.9.0] - 2026-12-08
+
+### 新增
+
+- **证据链与判定三档**：任务窗口流量缓冲（`internal/trafficbuf`，按任务落盘、结束即清、
+  24h 兜底）；缺 proof 先反查候选（`traffic/candidates` + `buf:` 条目就地提升为证据快照）；
+  判定三档 verified/unverified/refuted（`verdict` 包，按漏洞类最小证实标准）。
+- **漏洞档案**：findings 补 `asset_url`/`company_id`/`severity_source`/`dossier_state`/
+  `dossier_version`/`evidence_verdict`/`evidence_verdict_reason`；新增 `finding_assets`、
+  `finding_analysis`、`finding_report_archive`。
+- **reproduction v2**：判定那一刻强制 rationale 四 why + impact；`inferred` 参数必须带
+  `inferred_reason`，`js` 来源必须带 `js_file`/`snippet`；参数来源三路（报文机械解析 /
+  流量反推 / 模型补充）。
+- **blob 内容寻址存储**（`blob` 包 + `blob_objects`）：报告、截图、上传模板的字节走 blob，
+  DB 只留 hash+size+ref_count；`report_artifacts` 留档导出字节。
+- **确定性渲染**：同一输入同一字节（重打包按模板原始 FileHeader 写回 + 排序加 ID 兜底 +
+  报告日期固定）；golden test 钉死三态输出。
+- **核验台**：发现详情「概览」新增参数来源 / 推断项 / 未绑定候选三栏，候选可就地绑定。
+- **启动对账与 tmp 分流**：`[boot]` 核对 findings/evidence/artifacts/blob 行数与盘上字节，
+  missing 写日志、空 blobs 拒启；运行期临时文件统一 `tmp/{work,captcha,buffer}` + 24h TTL。
+
+### 修复
+
+- **report_finding 落库 25P02**：`syncFindingAssetsTx` 查 assets 表不存在的 `address` 列，
+  触发 42703 → 事务 abort → 后续语句统一报 25P02，漏洞完整验证却登记不进库。
+  改用 `ip`/`domain` 列匹配 host。
+- **删 finding/报告不释放 blob 引用**：ref_count 虚高、字节永不回收。删前收集 hash、
+  删后逐个 Release（截图与报告两路）。
+- **Bypass 被清空**：Normalize 先整体替换 Rationale 再读 Bypass，「绕过说明」永远消失。
+
 ## [1.8.4] - 2026-12-08
 
 ### 修复
