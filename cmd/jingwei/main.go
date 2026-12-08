@@ -54,6 +54,12 @@ func run() int {
 		return runCaptchaSolveCommand(os.Args[2:], os.Stdin, os.Stdout)
 	}
 
+	// `jingwei backup`：容器内备份入口（定时任务/外部编排调用）。
+	// 必须在主程序 flag 解析之前分流，否则 -keep/-dsn 会被主 flag 集吃掉。
+	if len(os.Args) > 1 && os.Args[1] == "backup" {
+		return runBackupCommand(os.Args[2:], os.Stdout)
+	}
+
 	var (
 		addr    = flag.String("addr", ":8787", "HTTP listen address")
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")

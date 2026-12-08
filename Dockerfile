@@ -28,9 +28,12 @@ ARG HTTP_PROXY=""
 ARG HTTPS_PROXY=""
 ARG NO_PROXY=""
 # 常用工具：ripgrep / curl / vim，加一批 recon 常备件（按需增删）。
+# postgresql-client：提供 pg_dump，供 `jingwei backup` 子命令在容器内直接备份
+# （否则只能靠宿主机脚本 + cron，而 cron 换机器会静默消失）。
 # Node 22.x：从 npmmirror 国内镜像下载二进制（避免 nodesource 外网直连）。
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip xz-utils \
+      postgresql-client \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
     && case "${TARGETARCH}" in \
          amd64) narch="x64" ;; \
