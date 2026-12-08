@@ -169,6 +169,13 @@ func Open(dsn string) (*DB, error) {
 		if err := applySchemaWithRetry(context.Background(), conn, time.Sleep); err != nil {
 			return fmt.Errorf("apply schema: %w", err)
 		}
+		// 迁移账本与 schema.sql 分工见 db/migrate.go 顶部：前者管"应用了哪一版"，
+		// 后者管"拉齐到当前形态"。两者都在同一把 advisory lock 内完成。
+		applied, err := applyMigrations(context.Background(), conn)
+		if err != nil {
+			return fmt.Errorf("apply migrations: %w", err)
+		}
+		logAppliedMigrations(applied)
 		if err := d.seedBuiltins(); err != nil {
 			return fmt.Errorf("seed builtins: %w", err)
 		}
