@@ -85,6 +85,8 @@ function severityClass(sev: string) {
 
 function statusMeta(task: ScanTask): { label: string; className: string } {
   if (task.status === "queued") return { label: "排队中", className: "border-slate-500/30 bg-slate-500/10" };
+  if (task.status === "blocked")
+    return { label: "等待指纹", className: "border-violet-500/30 bg-violet-500/10 text-violet-600" };
   if (task.status === "running") {
     const stages: Record<string, string> = {
       discover: "资产发现",

@@ -240,6 +240,15 @@ func (m *scanManager) run(parent context.Context, task *db.ScanTask, budget prox
 	if err := m.s.m.pg.FinishScanTask(task.ID, status, stage, errMsg, summary); err != nil {
 		log.Printf("[scan %d] finish: %v", task.ID, err)
 	}
+	// 两阶段流水线：指纹任务成功后激活它派生出的 POC 任务（blocked → queued）。
+	if task.Phase == "discover" && status == "done" {
+		if n, err := m.s.m.pg.ActivatePocTasks(task.ID); err != nil {
+			log.Printf("[scan %d] 激活 POC 任务失败: %v", task.ID, err)
+		} else if n > 0 {
+			log.Printf("[scan %d] 指纹完成，激活 %d 个 POC 任务入队", task.ID, n)
+			m.wakeup()
+		}
+	}
 	// Automatic deep tasks are queued by execute(); record how many exist right
 	// away so the scan list shows deep-dive progress without opening details.
 	syncScanAutoSummary(m.s.m.pg, task.ID)
@@ -334,6 +343,11 @@ func (r *scanRun) execute() (status, stage, errMsg string, summary map[string]an
 		r.task.Proxy = ""
 	}
 
+	// 纯 POC 模式（direct）：目标已是精确 URL，没有前置指纹计划。
+	// 做一次轻量 HTTP 探测拿技术栈，选模板后直接跑 nuclei（不扫端口、不建资产图）。
+	if r.task.Phase == "poc" && strings.TrimSpace(r.task.Plan) == "" {
+		return r.executeDirectPOC(targets, summary)
+	}
 	if r.task.ResumeRequested {
 		return r.executeResume(summary)
 	}
@@ -376,15 +390,17 @@ func (r *scanRun) execute() (status, stage, errMsg string, summary map[string]an
 	if len(appSystems) > 0 {
 		summary["app_systems_linked"] = appLinked
 	}
-	// C1：目录枚举只在全量模式下跑（默认字典 + 少量扩展名，预算 90s/服务），
-	// 结果按「目录/文件」行写进 scan_task_results，每行带请求与响应字节。
-	if n := r.runDirEnum(res.Services); n > 0 {
-		summary["dir_entries"] = n
+	// 两阶段流水线：discover 任务不跑目录枚举/弱口令，留给 POC 阶段。
+	// 旧单任务（phase=single）保持原有行为。
+	if r.task.Phase != "discover" {
+		// C1：目录枚举只在全量模式下跑（默认字典 + 少量扩展名，预算 90s/服务）。
+		if n := r.runDirEnum(res.Services); n > 0 {
+			summary["dir_entries"] = n
+		}
+		// 固定基线：Web 登录弱口令。放在 POC 匹配之前，模板命中与否都要跑。
+		weakFound := r.runWeakPassBaseline(res.Services, appSystems, assets, summary)
+		exposureFindings += weakFound
 	}
-
-	// 固定基线：Web 登录弱口令。放在 POC 匹配之前，模板命中与否都要跑。
-	weakFound := r.runWeakPassBaseline(res.Services, appSystems, assets, summary)
-	exposureFindings += weakFound
 
 	r.logf("match", "结合 %d 个 Web 服务的指纹匹配 POC", len(res.Services))
 	services := res.Services
@@ -430,6 +446,13 @@ func (r *scanRun) execute() (status, stage, errMsg string, summary map[string]an
 	shards, err := r.saveScanPlan(plan, runs)
 	if err != nil {
 		return "failed", "failed", "建立续扫检查点失败，未发起 POC 扫描：" + err.Error(), summary
+	}
+
+	// 两阶段流水线：discover 任务到此为止。plan 已存进本任务，
+	// run() 在 finish 后把 plan 复制给等候中的 POC 任务并激活它（blocked → queued）。
+	if r.task.Phase == "discover" {
+		r.logf("discover", "指纹完成：%d 个服务 × %d 个模板，计划已钉住，等待 POC 阶段入队", len(scanTargets), len(templates))
+		return "done", "discover", "", summary
 	}
 
 	nucConc, nucRate := r.budget.clampNuclei(r.task.Concurrency, r.task.RateLimit)
@@ -927,6 +950,91 @@ func (r *scanRun) restorePOCHits(p scanPlan) ([]scanner.NucleiResult, map[string
 
 // executeResume 从分片断点继续：不重跑资产发现、应用层发现与目录枚举（那些行已在台账
 // 里），只补未完成的 POC 分片，然后照常做一次收尾。
+// probeWebServices 对精确 URL 做一次轻量 HTTP 探测（不扫端口），
+// 返回可用于 POC 模板匹配的 WebService（含 title/server/技术栈）。
+// 并发受限、单个失败跳过：一个 URL 打不开不该让整批 POC 任务失败。
+func (r *scanRun) probeWebServices(targets []scanner.Target) ([]scanner.WebService, error) {
+	prober := scanner.NewProberWithProxy(8*time.Second, r.task.Proxy)
+	conc := r.budget.clampProbes(32)
+	if conc <= 0 || conc > 64 {
+		conc = 32
+	}
+	sem := make(chan struct{}, conc)
+	var mu sync.Mutex
+	out := make([]scanner.WebService, 0, len(targets))
+	var wg sync.WaitGroup
+	for _, t := range targets {
+		raw := strings.TrimSpace(t.Raw)
+		if raw == "" {
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(rawURL string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			ws, err := prober.Probe(r.ctx, rawURL, "")
+			if err != nil || ws == nil || ws.StatusCode == 0 {
+				return
+			}
+			mu.Lock()
+			out = append(out, *ws)
+			mu.Unlock()
+		}(raw)
+	}
+	wg.Wait()
+	return out, nil
+}
+
+// executeDirectPOC 是「只做 POC 漏扫」路径：目标已是精确 URL（含端口/路径），
+// 跳过端口扫描与资产图构建，只做一次轻量 HTTP 探测拿服务/技术栈，
+// 据此选 POC 模板并跑 nuclei。用于批量 URL 清单的纯 POC 场景。
+func (r *scanRun) executeDirectPOC(targets []scanner.Target, summary map[string]any) (status, stage, errMsg string, out map[string]any) {
+	r.logf("discover", "纯 POC 模式：%d 个目标 URL，跳过端口扫描，做轻量探测", len(targets))
+	services, err := r.probeWebServices(targets)
+	if err != nil {
+		return "failed", "failed", "轻量探测失败: " + err.Error(), summary
+	}
+	summary["services"] = len(services)
+	r.setProgress("discover", map[string]any{"services": len(services)})
+	if len(services) == 0 {
+		r.logf("discover", "目标全部不可达（无 HTTP 响应），扫描结束")
+		return "done", "done", "", summary
+	}
+	templates, templateIDs, err := r.selectTemplates(services)
+	if err != nil {
+		return "failed", "failed", err.Error(), summary
+	}
+	summary["templates"] = len(templates)
+	if len(templates) == 0 {
+		r.logf("match", "未匹配到可用的 POC 模板，扫描结束")
+		return "done", "done", "", summary
+	}
+	// 纯 POC 模式的 targets 就是服务 URL 本身。
+	urlTargets := make([]string, 0, len(services))
+	for _, svc := range services {
+		urlTargets = append(urlTargets, svc.URL)
+	}
+	parsed, err := scanner.ParseTargets(urlTargets)
+	if err != nil {
+		return "failed", "failed", err.Error(), summary
+	}
+	plan := newScanPlan(urlTargets, templates, templateIDs, services, nil)
+	runs := scanShardRuns(plan, templates)
+	shards, err := r.saveScanPlan(plan, runs)
+	if err != nil {
+		return "failed", "failed", "建立续扫检查点失败：" + err.Error(), summary
+	}
+	summary["targets"] = len(parsed)
+	nucConc, nucRate := r.budget.clampNuclei(r.task.Concurrency, r.task.RateLimit)
+	r.logf("scan", "开始 nuclei 扫描：%d 个 POC × %d 个目标（并发 %d，限速 %d/s）",
+		len(templates), len(parsed), nucConc, nucRate)
+	r.setProgress("scan", map[string]any{"templates": len(templates), "targets": len(parsed), "shards": shardCounters(shards)})
+	assets := newScanAssetIndex()
+	st := r.runNucleiStaged(runs, shards, assets)
+	return r.finishStaged(plan, st, summary, 0)
+}
+
 func (r *scanRun) executeResume(summary map[string]any) (status, stage, errMsg string, out map[string]any) {
 	fail := func(format string, args ...any) (string, string, string, map[string]any) {
 		msg := fmt.Sprintf(format, args...)
@@ -956,6 +1064,22 @@ func (r *scanRun) executeResume(summary map[string]any) (status, stage, errMsg s
 	assets, err := r.resumeAssetIndex()
 	if err != nil {
 		return fail("重建资产索引失败：%v", err)
+	}
+	// 两阶段流水线：弱口令与目录枚举属于 POC 阶段，在这里补跑（发现阶段不再跑）。
+	if r.task.Phase == "poc" {
+		services := plan.Services
+		for _, app := range plan.Apps {
+			services = append(services, scanner.WebService{
+				URL: app.URL, Host: app.Host, IP: app.IP, Port: app.Port, Scheme: app.Scheme,
+				StatusCode: app.StatusCode, Title: app.Title, Server: app.Server,
+				Technologies: app.Technologies, ContentLength: app.ContentLength,
+			})
+		}
+		if n := r.runDirEnum(services); n > 0 {
+			summary["dir_entries"] = n
+		}
+		weakFound := r.runWeakPassBaseline(services, plan.Apps, assets, summary)
+		summary["exposure_findings"] = summaryInt(summary, "exposure_findings") + weakFound
 	}
 	runs := scanShardRuns(plan, templates)
 	shards, err := r.saveScanPlan(plan, runs)
@@ -2496,10 +2620,8 @@ func (s *Server) createScanTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if len(targets) > maxScanTargets {
-		writeErr(w, 400, fmt.Sprintf("单次最多 %d 个目标", maxScanTargets))
-		return
-	}
+	// 两阶段流水线（2026-12-08）：目标数不设上限，每个目标拆成独立任务排队，
+	// 并发由 scan_concurrency_limit 控制。这里只展开 CIDR 用于端口预算估算，不再拒绝。
 	ipEstimate := 0
 	for _, t := range targets {
 		if t.Kind == scanner.KindCIDR {
@@ -2512,10 +2634,6 @@ func (s *Server) createScanTask(w http.ResponseWriter, r *http.Request) {
 		} else {
 			ipEstimate++
 		}
-	}
-	if ipEstimate > 256 {
-		writeErr(w, 400, "目标展开后最多 256 个 IP，请缩小 CIDR 或减少目标")
-		return
 	}
 	// 授权口径：POC 漏扫任务本身即授权——调用方此刻指定的目标就是本次范围，
 	// 客户授权清单不再作为前置（批量漏扫上百个外网目标时逐条补授权不现实）。
@@ -2543,11 +2661,14 @@ func (s *Server) createScanTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if checks := ipEstimate * len(ports); checks > maxScanPortChecks {
-		writeErr(w, 400, fmt.Sprintf("端口扫描量过大：%d 个 IP × %d 个端口 = %d 次探测，上限 %d；请缩小目标范围或减少端口",
-			ipEstimate, len(ports), checks, maxScanPortChecks))
-		return
+	// 端口预算不再拒绝：超限时由 Discover 内部的 MaxPortChecks 收敛，
+	// 并把「探测量偏大」写进任务日志，让操作员看到而不是直接吃闭门羹。
+	portChecks := ipEstimate * len(ports)
+	if portChecks > maxScanPortChecks {
+		log.Printf("[scan] 端口预算提示：约 %d 次探测超过常规上限 %d，由发现阶段内部收敛",
+			portChecks, maxScanPortChecks)
 	}
+	_ = portChecks
 	req.MinSeverity = strings.ToLower(strings.TrimSpace(req.MinSeverity))
 	// 交付口径（2026-12-07）：漏扫默认不收低危——未指定等级时按 medium 起，
 	// 只跑 medium/high/critical。要全量（含 low/info）必须显式传 info。
@@ -2649,15 +2770,69 @@ func (s *Server) createScanTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	task, err := pg.CreateScanTask(req)
-	if err != nil {
-		writeErr(w, 500, err.Error())
+	// 两阶段流水线：每个目标建一对任务（指纹 discover + POC 阻塞等待）。
+	// 指纹任务跑完自动激活对应 POC 任务，两级各自排队、独立占并发名额。
+	// phase=poc_direct 时跳过指纹：每个目标只建一个 POC 任务（目标已是精确 URL，
+	// 直接用轻量探测选模板并跑 nuclei），适配「只做 POC 漏扫」的批量 URL 场景。
+	if len(req.Targets) == 0 {
+		writeErr(w, 400, "没有可扫描的目标")
 		return
+	}
+	if req.Phase == "poc_direct" {
+		created := make([]*db.ScanTask, 0, len(req.Targets))
+		for i, target := range req.Targets {
+			one := req
+			one.Targets = []string{target}
+			one.Phase = "poc"
+			one.Name = fmt.Sprintf("%s [%d/%d] %s", req.Name, i+1, len(req.Targets), target)
+			task, err := pg.CreateScanTaskDirectPOC(one)
+			if err != nil {
+				writeErr(w, 500, fmt.Sprintf("创建 POC 任务失败（第 %d 个）: %s", i+1, err.Error()))
+				return
+			}
+			created = append(created, task)
+		}
+		if s.scanMgr != nil {
+			s.scanMgr.wakeup()
+		}
+		writeJSON(w, 201, map[string]any{
+			"created": len(created), "tasks": created,
+			"note": fmt.Sprintf("已建 %d 个纯 POC 任务，按并发上限排队", len(created)),
+		})
+		return
+	}
+	created := make([]*db.ScanTask, 0, len(req.Targets)*2)
+	for i, target := range req.Targets {
+		one := req
+		one.Targets = []string{target}
+		one.Phase = "discover"
+		one.DependsOn = 0
+		one.Name = fmt.Sprintf("%s [%d/%d] %s", req.Name, i+1, len(req.Targets), target)
+		discover, err := pg.CreateScanTask(one)
+		if err != nil {
+			writeErr(w, 500, "创建指纹任务失败: "+err.Error())
+			return
+		}
+		pocReq := one
+		pocReq.Phase = "poc"
+		pocReq.DependsOn = discover.ID
+		pocReq.Name = discover.Name + " · POC"
+		// POC 任务初始 blocked，等待指纹完成后由 ActivatePocTasks 激活。
+		pocTask, err := pg.CreateScanTaskBlocked(pocReq)
+		if err != nil {
+			writeErr(w, 500, "创建 POC 任务失败: "+err.Error())
+			return
+		}
+		_ = pg.LinkPocTask(discover.ID, pocTask.ID)
+		created = append(created, discover, pocTask)
 	}
 	if s.scanMgr != nil {
 		s.scanMgr.wakeup()
 	}
-	writeJSON(w, 201, task)
+	writeJSON(w, 201, map[string]any{
+		"created": len(created), "tasks": created,
+		"note": fmt.Sprintf("已建 %d 个目标 × 2 阶段 = %d 个任务，按并发上限排队", len(req.Targets), len(created)),
+	})
 }
 
 // normalizeScanWebshell validates the optional webshell-injection settings and

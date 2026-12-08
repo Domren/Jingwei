@@ -116,7 +116,7 @@ func TestScanCreateAllowsTargetOutsideAuthorization(t *testing.T) {
 	s, _ := newCredTestServer(t)
 	pg := s.m.pg
 	defer func() { _, _ = pg.Exec(`DELETE FROM authorizations`) }()
-	defer func() { _, _ = pg.Exec(`DELETE FROM scan_tasks WHERE name='范围外扫描'`) }()
+	defer func() { _, _ = pg.Exec(`DELETE FROM scan_tasks WHERE name LIKE '范围外扫描%'`) }()
 	restore := settingGuardMode(t, pg, "strict")
 	defer restore()
 	if _, err := pg.CreateAuthorization(db.AuthorizationInput{
@@ -124,6 +124,8 @@ func TestScanCreateAllowsTargetOutsideAuthorization(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	var beforeID int64
+	_ = pg.QueryRow(`SELECT COALESCE(MAX(id),0) FROM scan_tasks`).Scan(&beforeID)
 	raw, _ := json.Marshal(map[string]any{
 		"name": "范围外扫描", "targets": []string{"10.0.0.1"}, "mode": "auto", "ports": "80",
 	})
@@ -132,9 +134,17 @@ func TestScanCreateAllowsTargetOutsideAuthorization(t *testing.T) {
 	if rec.Code != 201 {
 		t.Fatalf("任务即授权：不在授权清单内的目标也应创建成功（201 Created），实际 %d %s", rec.Code, rec.Body.String())
 	}
+	// 两阶段流水线：1 个目标落 2 条（指纹 discover + POC 等待），两条都应在。
 	var n int
-	if err := pg.QueryRow(`SELECT count(*) FROM scan_tasks WHERE name='范围外扫描'`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("任务应落库（err=%v，n=%d）", err, n)
+	if err := pg.QueryRow(`SELECT count(*) FROM scan_tasks WHERE id > $1`, beforeID).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("两阶段任务应落库（err=%v，n=%d，期望 2 条 discover+poc）", err, n)
+	}
+	var phases string
+	if err := pg.QueryRow(`SELECT string_agg(phase, ',' ORDER BY phase) FROM scan_tasks WHERE id > $1`, beforeID).Scan(&phases); err != nil {
+		t.Fatalf("读 phase 失败: %v", err)
+	}
+	if phases != "discover,poc" {
+		t.Fatalf("phase 期望 discover,poc，实际 %q", phases)
 	}
 }
 

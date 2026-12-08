@@ -2566,3 +2566,12 @@ CREATE TABLE IF NOT EXISTS blob_objects (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_blob_objects_created ON blob_objects(created_at);
+
+-- 两阶段漏扫流水线（2026-12-08）：每个域名拆成「指纹发现」与「POC 漏扫」两个独立任务。
+-- phase=discover 跑端口/指纹/APP 发现；phase=poc 等待对应指纹任务完成后激活，
+-- 只跑 POC + 弱口令/目录枚举/注入基线。两级各自占并发名额、独立排队。
+ALTER TABLE scan_tasks ADD COLUMN IF NOT EXISTS phase TEXT NOT NULL DEFAULT 'single';
+ALTER TABLE scan_tasks ADD COLUMN IF NOT EXISTS depends_on BIGINT;
+ALTER TABLE scan_tasks ADD COLUMN IF NOT EXISTS poc_task_id BIGINT;
+CREATE INDEX IF NOT EXISTS idx_scan_tasks_depends ON scan_tasks(depends_on, status);
+CREATE INDEX IF NOT EXISTS idx_scan_tasks_phase ON scan_tasks(phase, status);

@@ -35,13 +35,18 @@ type ScanTask struct {
 	// Plan 是续扫计划（JSON 原文）：目标、模板 ID 与发现阶段上下文。只在服务端解析。
 	Plan string `json:"-"`
 	// ResumeRequested 表示这条任务是被「续扫」重新入队的，执行器会跳过已完成的阶段。
-	ResumeRequested bool       `json:"resume_requested,omitempty"`
-	CanResume       bool       `json:"can_resume"`
-	Log             string     `json:"log,omitempty"`
-	Error           string     `json:"error,omitempty"`
-	CreatedAt       time.Time  `json:"created_at"`
-	StartedAt       *time.Time `json:"started_at,omitempty"`
-	FinishedAt      *time.Time `json:"finished_at,omitempty"`
+	ResumeRequested bool `json:"resume_requested,omitempty"`
+	CanResume       bool `json:"can_resume"`
+	// 两阶段流水线：phase=single（旧单任务）| discover（指纹）| poc（POC 漏扫）。
+	// POC 任务通过 DependsOn 指向其指纹任务；指纹完成后由 ActivatePocTasks 激活。
+	Phase      string     `json:"phase"`
+	DependsOn  int64      `json:"depends_on,omitempty"`
+	PocTaskID  int64      `json:"poc_task_id,omitempty"`
+	Log        string     `json:"log,omitempty"`
+	Error      string     `json:"error,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+	StartedAt  *time.Time `json:"started_at,omitempty"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
 }
 
 // ScanTaskInput is the create payload for a scan task.
@@ -60,6 +65,8 @@ type ScanTaskInput struct {
 	RateLimit      int            `json:"rate_limit"`
 	Concurrency    int            `json:"concurrency"`
 	TimeoutSeconds int            `json:"timeout_seconds"`
+	Phase          string         `json:"phase,omitempty"`      // discover | poc | ""（single）
+	DependsOn      int64          `json:"depends_on,omitempty"` // POC 任务等待的指纹任务 ID
 }
 
 // ScanTaskAsset links one discovered asset to a scan task and keeps the
@@ -97,7 +104,8 @@ const scanTaskCols = `id, name, targets::text, mode, poc_ids::text, ports, min_s
        fingerprint, create_findings, webshell_inject, webshell_params::text, proxy,
        rate_limit, concurrency, timeout_seconds,
        status, stage, progress::text, summary::text, log, error,
-       plan::text, resume_requested, created_at, started_at, finished_at`
+       plan::text, resume_requested, created_at, started_at, finished_at,
+       phase, COALESCE(depends_on,0), COALESCE(poc_task_id,0)`
 
 func scanOneScanTask(row interface{ Scan(...any) error }) (*ScanTask, error) {
 	var t ScanTask
@@ -106,7 +114,8 @@ func scanOneScanTask(row interface{ Scan(...any) error }) (*ScanTask, error) {
 		&t.Fingerprint, &t.CreateFindings, &t.WebshellInject, &webshellRaw, &t.Proxy,
 		&t.RateLimit, &t.Concurrency, &t.TimeoutSeconds,
 		&t.Status, &t.Stage, &progressRaw, &summaryRaw, &t.Log, &t.Error,
-		&planRaw, &t.ResumeRequested, &t.CreatedAt, &t.StartedAt, &t.FinishedAt); err != nil {
+		&planRaw, &t.ResumeRequested, &t.CreatedAt, &t.StartedAt, &t.FinishedAt,
+		&t.Phase, &t.DependsOn, &t.PocTaskID); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(targetsRaw), &t.Targets)
@@ -182,13 +191,14 @@ func (d *DB) CreateScanTask(in ScanTaskInput) (*ScanTask, error) {
 	row := d.QueryRow(`
 INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
                        create_findings, webshell_inject, webshell_params, proxy,
-                       rate_limit, concurrency, timeout_seconds)
-VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14)
+                       rate_limit, concurrency, timeout_seconds, phase, depends_on)
+VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16)
 RETURNING `+scanTaskCols,
 		strings.TrimSpace(in.Name), jsonStringArray(in.Targets), in.Mode, jsonInt64Array(in.POCIDs),
 		in.Ports, in.MinSeverity, in.Fingerprint, in.CreateFindings,
 		in.WebshellInject, jsonObject(in.WebshellParams), strings.TrimSpace(in.Proxy),
-		in.RateLimit, in.Concurrency, in.TimeoutSeconds)
+		in.RateLimit, in.Concurrency, in.TimeoutSeconds, in.Phase,
+		sql.NullInt64{Int64: in.DependsOn, Valid: in.DependsOn > 0})
 	return scanOneScanTask(row)
 }
 
@@ -335,6 +345,143 @@ SET progress = CASE WHEN $2='' THEN progress - 'queue_note'
 WHERE id=$1 AND status='queued'
       AND (progress->>'queue_note') IS DISTINCT FROM $2`, id, strings.TrimSpace(note))
 	return err
+}
+
+// CreateScanTaskPOC 由 discover 任务完成后派生 POC 任务：直接带上游计划、
+// resume_requested=true 让执行器跳过发现阶段，status=queued 立即入队。
+func (d *DB) CreateScanTaskPOC(in ScanTaskInput, planJSON string, summary map[string]any) (*ScanTask, error) {
+	if in.RateLimit <= 0 {
+		in.RateLimit = 50
+	}
+	if in.Concurrency <= 0 {
+		in.Concurrency = 25
+	}
+	if in.TimeoutSeconds <= 0 {
+		in.TimeoutSeconds = 600
+	}
+	if planJSON == "" {
+		planJSON = "{}"
+	}
+	row := d.QueryRow(`
+INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
+                       create_findings, webshell_inject, webshell_params, proxy,
+                       rate_limit, concurrency, timeout_seconds, phase, depends_on,
+                       plan, resume_requested, summary, status, stage)
+VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14,
+        'poc', $15, $16::jsonb, true, $17::jsonb, 'queued', 'queued')
+RETURNING `+scanTaskCols,
+		strings.TrimSpace(in.Name), jsonStringArray(in.Targets), in.Mode, jsonInt64Array(in.POCIDs),
+		in.Ports, in.MinSeverity, in.Fingerprint, in.CreateFindings,
+		in.WebshellInject, jsonObject(in.WebshellParams), strings.TrimSpace(in.Proxy),
+		in.RateLimit, in.Concurrency, in.TimeoutSeconds,
+		sql.NullInt64{Int64: in.DependsOn, Valid: in.DependsOn > 0},
+		planJSON, jsonObject(summary))
+	return scanOneScanTask(row)
+}
+
+// CreateScanTaskDirectPOC 创建「纯 POC」任务：目标已是精确 URL，跳过指纹阶段，
+// 执行时自己做一次轻量 HTTP 探测选模板并跑 nuclei。phase=poc、status=queued。
+func (d *DB) CreateScanTaskDirectPOC(in ScanTaskInput) (*ScanTask, error) {
+	if in.RateLimit <= 0 {
+		in.RateLimit = 50
+	}
+	if in.Concurrency <= 0 {
+		in.Concurrency = 25
+	}
+	if in.TimeoutSeconds <= 0 {
+		in.TimeoutSeconds = 600
+	}
+	row := d.QueryRow(`
+INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
+                       create_findings, webshell_inject, webshell_params, proxy,
+                       rate_limit, concurrency, timeout_seconds, phase, status, stage)
+VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14,
+        'poc', 'queued', 'queued')
+RETURNING `+scanTaskCols,
+		strings.TrimSpace(in.Name), jsonStringArray(in.Targets), in.Mode, jsonInt64Array(in.POCIDs),
+		in.Ports, in.MinSeverity, in.Fingerprint, in.CreateFindings,
+		in.WebshellInject, jsonObject(in.WebshellParams), strings.TrimSpace(in.Proxy),
+		in.RateLimit, in.Concurrency, in.TimeoutSeconds)
+	return scanOneScanTask(row)
+}
+
+// CreateScanTaskBlocked 创建「等待依赖」的任务（POC 阶段初始 blocked）。
+// 结构复用 CreateScanTask，只是 status 初值不同。
+func (d *DB) CreateScanTaskBlocked(in ScanTaskInput) (*ScanTask, error) {
+	if in.RateLimit <= 0 {
+		in.RateLimit = 50
+	}
+	if in.Concurrency <= 0 {
+		in.Concurrency = 25
+	}
+	if in.TimeoutSeconds <= 0 {
+		in.TimeoutSeconds = 600
+	}
+	row := d.QueryRow(`
+INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
+                       create_findings, webshell_inject, webshell_params, proxy,
+                       rate_limit, concurrency, timeout_seconds, phase, depends_on, status, stage)
+VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, 'blocked', 'blocked')
+RETURNING `+scanTaskCols,
+		strings.TrimSpace(in.Name), jsonStringArray(in.Targets), in.Mode, jsonInt64Array(in.POCIDs),
+		in.Ports, in.MinSeverity, in.Fingerprint, in.CreateFindings,
+		in.WebshellInject, jsonObject(in.WebshellParams), strings.TrimSpace(in.Proxy),
+		in.RateLimit, in.Concurrency, in.TimeoutSeconds, in.Phase,
+		sql.NullInt64{Int64: in.DependsOn, Valid: in.DependsOn > 0})
+	return scanOneScanTask(row)
+}
+
+// ActivatePocTasks 把「等指纹」的 POC 任务激活为 queued。
+// 指纹任务完成后调用；只激活 depends_on 指向该任务且仍 blocked 的行。
+// 返回激活条数，供日志观察流水线是否接上。
+func (d *DB) ActivatePocTasks(discoverID int64) (int64, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	// 把指纹阶段的 plan/summary 复制给等候中的 POC 任务：后者据此跳过发现、
+	// 直接按钉住的模板与目标跑 nuclei（executeResume 路径）。
+	if _, err := tx.Exec(`UPDATE scan_tasks poc SET
+		plan = COALESCE((SELECT disc.plan FROM scan_tasks disc WHERE disc.id=poc.depends_on), '{}'::jsonb),
+		summary = COALESCE((SELECT disc.summary FROM scan_tasks disc WHERE disc.id=poc.depends_on), '{}'::jsonb),
+		resume_requested = true,
+		status='queued', stage='queued', progress = progress - 'queue_note'
+		WHERE poc.depends_on=$1 AND poc.status='blocked'`, discoverID); err != nil {
+		return 0, err
+	}
+	var n int64
+	_ = tx.QueryRow(`SELECT count(*) FROM scan_tasks WHERE depends_on=$1 AND status='queued'`, discoverID).Scan(&n)
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// LinkPocTask 把指纹任务指向它派生的 POC 任务（展示用）。
+func (d *DB) LinkPocTask(discoverID, pocID int64) error {
+	_, err := d.Exec(`UPDATE scan_tasks SET poc_task_id=$2 WHERE id=$1`, discoverID, pocID)
+	return err
+}
+
+// CreatePocTaskForDiscover 由指纹任务完成后派生一个 POC 阶段任务。
+// 参数沿用指纹任务，但 phase=poc、depends_on=0（已激活，直接 queued）、
+// resume_requested=true 让执行器走 executeResume（跳过发现阶段）。
+func (d *DB) CreatePocTaskForDiscover(discover *ScanTask) (*ScanTask, error) {
+	row := d.QueryRow(`
+INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
+                       create_findings, webshell_inject, webshell_params, proxy,
+                       rate_limit, concurrency, timeout_seconds, phase, plan, resume_requested)
+VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14,
+        'poc', $15::jsonb, true)
+RETURNING `+scanTaskCols,
+		discover.Name+" · POC", jsonStringArray(discover.Targets), discover.Mode,
+		jsonInt64Array(discover.POCIDs), discover.Ports, discover.MinSeverity,
+		discover.Fingerprint, discover.CreateFindings, discover.WebshellInject,
+		jsonObject(discover.WebshellParams), discover.Proxy,
+		discover.RateLimit, discover.Concurrency, discover.TimeoutSeconds,
+		jsonObject(map[string]any{"plan": discover.Plan, "summary": discover.Summary}))
+	return scanOneScanTask(row)
 }
 
 // ClaimScanTask atomically moves a queued task to running. False means another
