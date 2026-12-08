@@ -225,6 +225,40 @@ func (r *Reproduction) Normalize() {
 	r.ParamSources = ps
 }
 
+// ValidateV2 是「判定那一刻」的结构契约（B5）。
+//
+// 为什么必须在这里卡：报告正文的每一节都要有一个可追溯的来源。四个 why 是
+// 「为什么打这里」的唯一记录，impact 是「打成功了会怎样」的唯一记录；缺了它们，
+// 报告只能由模型自由发挥——那正是要治的病。要求至少两项 why，是为了不把
+// 「还不知道」逼成编造：两项是能说清的最小集合，剩下的写「未说明」。
+//
+// severity 低于 medium 的漏洞不强制（低危本身往往只是配置项，写不出四问），
+// 但仍记录 schema_version=2，便于统计覆盖率。
+func (r *Reproduction) ValidateV2(severity string) error {
+	if r == nil {
+		return nil
+	}
+	r.SchemaVersion = 2
+	sev := strings.ToLower(strings.TrimSpace(severity))
+	if sev != "" && sev != "critical" && sev != "high" && sev != "medium" {
+		return nil
+	}
+	var missing []string
+	if r.Rationale.Filled() < 2 {
+		missing = append(missing, fmt.Sprintf("rationale 的四个 why 至少填 2 个（当前 %d 个：why_target/why_endpoint/why_param/why_payload）", r.Rationale.Filled()))
+	}
+	if strings.TrimSpace(r.Rationale.Impact) == "" {
+		missing = append(missing, "rationale.impact（利用成功会造成什么，不能只写「可导致漏洞」）")
+	}
+	if r.Poc.URL != "" && strings.TrimSpace(r.Poc.Method) == "" {
+		missing = append(missing, "poc.method（填了 poc.url 就必须写请求方法）")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("复现档案不完整（reproduction v2）：%s", strings.Join(missing, "；"))
+	}
+	return nil
+}
+
 // NormalizeParamSources 校验并归一参数来源（R16）。name 必填、source 限枚举；
 // 非推断条目必须给出 url 或 detail（操作员要能点到来源），推断条目清空 url——
 // 「无来源（模型推断）」是台账语义，不留半个像来源的字段。

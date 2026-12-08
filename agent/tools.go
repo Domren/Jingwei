@@ -1403,14 +1403,38 @@ func reportFindingSchema() map[string]any {
 					"proves":   str("这一步证明了什么，一句话"),
 				}, "request")},
 			"provenance": str("该漏洞的攻击链来源/依赖：从哪个入口、依赖哪些前置步骤或凭据得来"),
-			"param_sources": map[string]any{"type": "array", "description": "参数来源（R16）：POC 里每个参数的取值从哪来——来源请求/页面的 URL 与字段位置。给不出来源的参数必须传 inferred=true 显式标注「无来源（模型推断）」；操作员逐个复核，编造来源等同伪造证据",
+			"poc": obj(map[string]any{
+				"method":  str("可直接重放的请求方法（GET/POST/…）"),
+				"url":     str("可直接重放的完整 URL（含 query）"),
+				"headers": map[string]any{"type": "object", "description": "重放所需的关键请求头（Content-Type/Cookie/Authorization 等），不要放 UA 这类无关头"},
+				"body":    str("请求正文（表单/JSON 原文）"),
+			}),
+			"rationale": obj(map[string]any{
+				"why_target":   str("为什么选这个目标/系统"),
+				"why_endpoint": str("为什么是这个接口（依据：JS 调用、报错、权限差异…）"),
+				"why_param":    str("为什么是这个参数（可枚举/直接透传/来源可读…）"),
+				"why_payload":  str("为什么用这个载荷（绕过校验/闭合上下文…）"),
+				"bypass":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "为绕过防护做过的尝试与结果；没有就省略"},
+				"impact":       str("利用成功会造成什么（必填，写具体后果：数据泄露范围/权限提升到什么角色/命令执行身份）"),
+				"limitation":   str("复现的限制条件（需要内网/需要账号/仅特定版本…）"),
+			}, "why_target"),
+			"verification": obj(map[string]any{
+				"env":         str("验证环境：production|staging|lab"),
+				"account_ref": str("使用的测试账号标识（只写标识，不要写口令）"),
+				"time_window": str("验证时间窗，如 2026-12-08T10:12+08:00 ~ 10:19"),
+				"operator":    str("manual（人工）或 agent（自动化）"),
+			}),
+			"param_sources": map[string]any{"type": "array", "description": "参数来源（R16）：POC 里每个参数的取值从哪来——来源请求/页面的 URL 与字段位置。给不出来源的参数必须传 inferred=true 并写 inferred_reason；操作员逐个复核，编造来源等同伪造证据",
 				"items": obj(map[string]any{
-					"name":     str("参数名"),
-					"value":    str("参数值（POC 里实际用的）"),
-					"source":   map[string]any{"type": "string", "enum": []string{"form", "json", "js", "path", "query", "cookie", "header"}, "description": "字段位置：表单字段 / 响应或请求 JSON 键 / 前端 JS 变量 / URL 路径参数 / 查询参数 / Cookie / 请求头"},
-					"url":      str("来源请求或页面的 URL（inferred=true 时省略）"),
-					"detail":   str("位置补充：如「POST /api/login 响应 JSON 的 data.token」「/download/:file 路径段」"),
-					"inferred": map[string]any{"type": "boolean", "description": "true=无来源（模型推断）：确实找不到来源时显式标注，不要编造 URL"},
+					"name":            str("参数名"),
+					"value":           str("参数值（POC 里实际用的）"),
+					"source":          map[string]any{"type": "string", "enum": []string{"form", "json", "js", "path", "query", "cookie", "header"}, "description": "字段位置：表单字段 / 响应或请求 JSON 键 / 前端 JS 变量 / URL 路径参数 / 查询参数 / Cookie / 请求头"},
+					"url":             str("来源请求或页面的 URL（inferred=true 时省略）"),
+					"detail":          str("位置补充：如「POST /api/login 响应 JSON 的 data.token」「/download/:file 路径段」"),
+					"inferred":        map[string]any{"type": "boolean", "description": "true=无来源（模型推断）：确实找不到来源时显式标注，不要编造 URL"},
+					"inferred_reason": str("inferred=true 时必填：一句话说明为什么找不到来源（如「爆破字典生成，无来源页面」）"),
+					"js_file":         str("source=js 时必填：脚本地址（如 /static/js/upload.js）"),
+					"snippet":         str("source=js 时建议填写：命中参数名的代码片段（一行即可）"),
 				}, "name", "source")},
 		}, "steps"),
 	}, "vulnclass", "severity", "summary", "cvss")
@@ -1449,6 +1473,12 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		if a.Reproduction.Empty() {
 			return actool.Errorf("report_finding 必须提供结构化复现过程（reproduction 字段）：entry_point（入口接口）、prerequisites（前置条件，需要账号就写清怎么注册）、steps（至少 1 步，每步 request=你真实发过的请求原文、response=真实响应片段、expected/proves 各一句话）、provenance（攻击链来源）。这份过程会直接进报告，决定别人能否照着复现；你刚执行完，只有你能准确还原。请保持 vulnclass/name/severity/summary/evidence/traffic_refs 不变，重新调用并补上 reproduction。本次调用未登记漏洞，不会产生重复记录。"), nil
+		}
+		// B5：判定那一刻就按 v2 契约验收——四个 why 至少两项 + impact 必填。
+		// 缺项的漏洞不进库，因为报告里那几节只能靠模型自由发挥，而自由发挥正是
+		// 要治的病；错误文案逐项说明缺什么，模型补一次即可，不算重复登记。
+		if err := a.Reproduction.ValidateV2(a.Severity); err != nil {
+			return actool.Errorf(err.Error() + "。请保持 vulnclass/name/severity/summary/evidence/traffic_refs 与已有 steps 不变，补齐后重新调用 report_finding。本次调用未登记漏洞，不会产生重复记录。"), nil
 		}
 		// R16 复跑缺口（2026-11-15）：NormalizeParamSources 只校验已有条目的格式，
 		// 条目缺失时静默放行——复跑 12/12 findings 的 param_sources 全空，操作员

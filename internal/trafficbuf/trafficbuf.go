@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -95,6 +96,79 @@ func New(root string) (*Buffer, error) {
 	b.wg.Add(1)
 	go b.loop()
 	return b, nil
+}
+
+// Import 直接写入一条完整报文（外部工具的结构化输出路径）。
+//
+// 为什么要这条口：nuclei/sqlmap 这类工具自己发请求，代理注入可能被它忽略（或用户
+// 关了抓包），但它的 -json 输出里带着真实收发。把这份结构化输出按同一布局写进
+// 任务窗口，候选反查与证据提升就能像对待缓冲记录一样对待它，不必区分来源。
+//
+// 同步写：调用方是扫描的落库路径，本来就在写库，多一次小文件写不会拖慢什么；
+// 异步反而会让「刚跑完的扫描」在候选列表里暂时缺条。
+func (b *Buffer) Import(taskID int64, method, url string, req, resp []byte, ts int64) (string, error) {
+	if b == nil || taskID <= 0 || len(req) == 0 {
+		return "", nil
+	}
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	u, err := urlParse(url)
+	if err != nil {
+		return "", err
+	}
+	meta := EntryMeta{
+		ID:          b.nextID(),
+		TaskID:      taskID,
+		TS:          ts,
+		Method:      method,
+		URL:         url,
+		Host:        u.Host,
+		Path:        u.Path,
+		HasResponse: len(resp) > 0,
+		ReqLen:      int64(len(req)),
+		RespLen:     int64(len(resp)),
+	}
+	if meta.Path == "" {
+		meta.Path = "/"
+	}
+	if status := packetStatus(resp); status > 0 {
+		meta.Status = status
+	}
+	if err := b.write(job{meta: meta, req: req, resp: resp, shard: shardName(taskID, "")}); err != nil {
+		return "", err
+	}
+	return meta.ID, nil
+}
+
+// urlParse 只在 Import 用：导入来源的 URL 可能缺 scheme，补一个再解析，
+// 免得整条记录因为「没有 http://」被丢掉。
+func urlParse(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return &url.URL{}, nil
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	return url.Parse(raw)
+}
+
+// packetStatus 从响应报文里取状态码（"HTTP/1.1 200 OK" 的第二段）。
+func packetStatus(resp []byte) int {
+	line := resp
+	if i := bytes.IndexByte(line, '\n'); i >= 0 {
+		line = line[:i]
+	}
+	fields := strings.Fields(strings.TrimSpace(string(line)))
+	if len(fields) < 2 {
+		return 0
+	}
+	n, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // Root 返回缓冲根目录（启动对账与清理用）。

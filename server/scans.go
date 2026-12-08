@@ -2188,6 +2188,9 @@ func (r *scanRun) persistResultsCtx(ctx context.Context, results []scanner.Nucle
 	findingIDs := map[string]int64{}
 	seen := map[string]bool{}
 	var persistErr error
+	// B3：nuclei 的 -jsonl 里带真实收发，先按任务窗口落一份——候选反查与证据
+	// 提升才能看见「代理没记到的那些请求」。
+	r.s.importToolTraffic(r.task.ID, results)
 	for i, res := range results {
 		if ctx.Err() != nil {
 			break
