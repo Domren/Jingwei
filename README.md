@@ -15,16 +15,14 @@
 
 ---
 
-## Jingwei 1.8.4
+## Jingwei 1.9.0
 
-> 1.8.4 是**结果一律入库版本**：ICP 查询不再分入口——页面、对话工具、任务预扫、批量四条路径
-> 统一写 `icp_queries` 留痕（新增来源与任务号，页面历史多一列「来源」）；滑块验证码截图不再
-> 写到开发机临时目录，改为入库 `captcha_screenshots`，**上限 1 万张、超出覆盖最旧**，
-> ICP 页可直接回看最近 12 张。承接 1.8.3 的指纹库内嵌自愈、1.8.2 的指纹驱动漏扫
-> （S1 识别 / S2 按版本区间选 POC / S4 扫描独立并发）、交付口径与 ICP 双流水线。
-> 更早的 1.8.1 是批量作业与交付证据版本（全局追踪、漏扫批次并行、报告证据摘录），
-> 1.8.0 引入 ICP 资产测绘与对话侦察工具链，1.7.0 引入漏洞报告与模板管理，
-> 1.6.6 是**高对抗能力大版本**（P1–P20 共 20 项能力，WSL Ubuntu 靶机 20/20 端到端验收）。
+> 1.9.0 是**证据链与可交付版本**：每条漏洞按证明报文三档判定（verified / unverified / refuted），
+> 报告正文只收已验证项、附录列缺口；流量按任务窗口缓冲，中断后 proof 仍可补绑；
+> reproduction v2 让每个参数都能追到来源；报告/截图/模板字节入 blob 内容寻址，
+> 同字节只存一份、引用归零即回收，导出确定性（同输入同字节）。
+> 承接 1.8.4 的「结果一律入库」（ICP 四入口留痕 + 滑块截图上库上限 1 万）、
+> 1.8.3 的指纹库内嵌自愈、1.8.2 的指纹驱动漏扫与交付口径、1.8.1 的批量作业与交付证据。
 > 全部能力不拆 guard / 审批 / 台账 / 撤离闭环，只服务已授权测试。
 
 ### 功能一览
@@ -54,6 +52,22 @@
 > 对话、任务执行与 Agent 自动规划需要先在「系统 → LLM」配置模型。
 
 ## 版本历史
+
+### 1.9.0 — 2026-12-08
+
+- **证据链三档判定**：verified / unverified / refuted，按漏洞类最小证实标准；
+  缺 proof 先反查流量候选、找到即绑，确实没有才 unverified。报告正文只含 verified，
+  unverified 进附录写明缺口。
+- **任务窗口流量缓冲**：出口报文按任务落盘，结束即清、24h 兜底；任务中断后 proof 可补绑。
+- **漏洞档案**：findings 补 asset_url / company_id / severity_source / dossier_state 等列，
+  新增 finding_assets / finding_analysis / finding_report_archive。
+- **reproduction v2 强校验**：rationale 四 why + impact；inferred 必须带理由、js 来源带文件与片段。
+- **blob 内容寻址 + 确定性渲染**：报告/截图/模板字节入 blob_objects，引用归零回收；
+  同输入导出同字节。核验台可逐条复核参数来源与未绑定候选。
+- **启动对账与 tmp 分流**：`[boot]` 核对 blob 行数与盘上字节、missing 写日志；
+  运行期临时文件统一收进 `tmp/{work,captcha,buffer}` 并 24h TTL。
+- **修复**：report_finding 落库 25P02（资产主端点误查不存在的 address 列）；
+  删 finding / 报告 不释放 blob 引用；Bypass 被 Normalize 清空。
 
 ### 1.8.4 — 2026-12-08
 
@@ -421,7 +435,7 @@
 ### 方式一：使用仓库内 Compose（推荐）
 
 ```bash
-git clone --depth 1 --branch v1.8.4 https://github.com/Domren/Jingwei.git
+git clone --depth 1 --branch v1.9.0 https://github.com/Domren/Jingwei.git
 cd Jingwei/deploy
 cp .env.example .env
 # 编辑 .env：至少修改 POSTGRES_PASSWORD
@@ -433,8 +447,8 @@ docker compose up -d
 
 ```bash
 mkdir jingwei && cd jingwei
-curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v1.8.4/docker-compose.yml
-curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v1.8.4/deploy/.env.example
+curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v1.9.0/docker-compose.yml
+curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v1.9.0/deploy/.env.example
 # 编辑 .env 后启动
 docker compose pull
 docker compose up -d
@@ -448,7 +462,7 @@ docker compose up -d
 镜像发布在 GitHub Container Registry：
 
 ```bash
-docker pull ghcr.io/domren/jingwei:1.8.4
+docker pull ghcr.io/domren/jingwei:1.9.0
 ```
 
 仓库维护者将 Package 设为公开后可直接拉取。若镜像仍为私有，请使用具备
@@ -466,7 +480,7 @@ echo "$GHCR_TOKEN" | docker login ghcr.io -u Domren --password-stdin
 | --- | :---: | --- |
 | `POSTGRES_PASSWORD` | 是 | 数据库密码，建议使用字母数字强随机值 |
 | `POSTGRES_USER` / `POSTGRES_DB` | 否 | 默认均为 `jingwei` |
-| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:1.8.4` |
+| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:1.9.0` |
 | `JINGWEI_WEB_PORT` | 否 | Web/API 宿主端口，默认 `9790` |
 | `JINGWEI_PROXY_PORT` | 否 | 流量代理宿主端口，默认 `9791`，仅绑定 `127.0.0.1` |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 否 | 也可启动后在 UI 配置 |
@@ -541,11 +555,11 @@ cd web && npm ci && npm run build:static && cd ..
 # 2. 嵌入前端并编译 Linux 二进制
 rm -rf server/webui/dist && cp -r web/out server/webui/dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags embedui -trimpath \
-  -ldflags "-s -w -X main.version=1.8.4" -o dist/amd64/jingwei ./cmd/jingwei
+  -ldflags "-s -w -X main.version=1.9.0" -o dist/amd64/jingwei ./cmd/jingwei
 
 # 3. 构建运行镜像
 docker build --network=host --build-arg TARGETARCH=amd64 \
-  -t jingwei:1.8.4 .
+  -t jingwei:1.9.0 .
 ```
 
 本地开发运行后端与前端的方法见 [DEPLOY.md](DEPLOY.md#从源码开发)。
