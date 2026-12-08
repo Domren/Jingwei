@@ -97,7 +97,15 @@ services:
       - "${JINGWEI_WEB_PORT:-9790}:8787"
       - "${JINGWEI_PROXY_BIND:-127.0.0.1}:${JINGWEI_PROXY_PORT:-9791}:8788"
     volumes:
-      - ./data:/app/data
+      # 必须是宿主机**绝对路径**：相对路径会随执行目录漂移。
+      # 两道闸：① :? 变量缺失或为空直接失败；② create_host_path=false 让"目录不存在"
+      # 也直接失败——否则 Docker 会自动建一个空目录，服务照常启动、界面全空，
+      # 这是最像事故的形态（看起来像"本来就没数据"）。
+      - type: bind
+        source: ${JINGWEI_DATA_DIR:?JINGWEI_DATA_DIR 未设置：请在 .env 中写宿主机绝对路径，例如 /root/1/jingwei-dev/data}
+        target: /app/data
+        bind:
+          create_host_path: false
       - ./skills:/app/skills
     restart: unless-stopped
 
