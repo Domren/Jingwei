@@ -1196,6 +1196,53 @@ CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DE
 -- 「按资产」视图靠 asset_ids @> '[<id>]' 反查发现,没有这个 GIN 索引就是全表扫。
 CREATE INDEX IF NOT EXISTS idx_findings_asset_ids ON findings USING GIN(asset_ids jsonb_path_ops);
 
+-- =====================================================================
+-- 漏洞档案（dossier）：把「定位」与「完整度」写成列，导出时不再反查推断。
+-- 口径见 docs/规范-漏洞档案与报告渲染-20261208.md §2.1。
+-- =====================================================================
+-- asset_url：规范化主受影响端点（scheme://host[:port]/path），落库时由证据/POC 生成。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS asset_url TEXT NOT NULL DEFAULT '';
+-- company_id：落库时确定，导出不再走 task→company 反查（任务删了也能归属）。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS company_id BIGINT REFERENCES companies(id) ON DELETE SET NULL;
+-- severity_source：等级从哪来——template（nuclei 模板）/ human（人工改）/ llm（模型判定）。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS severity_source TEXT NOT NULL DEFAULT 'template';
+-- dossier_state：complete（步骤+参数来源+报文齐全）/ partial（缺项，报告列缺口）/ legacy（历史待补录）。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS dossier_state TEXT NOT NULL DEFAULT 'legacy';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS dossier_version BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_findings_company ON findings(company_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_findings_url ON findings(lower(asset_url));
+
+-- finding_assets：替代 asset_ids jsonb 做 JOIN 反查（jsonb 保留双写一版）。
+CREATE TABLE IF NOT EXISTS finding_assets (
+    finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    asset_id   BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    url        TEXT NOT NULL DEFAULT '',
+    role       TEXT NOT NULL DEFAULT 'related',  -- primary|related|entry
+    PRIMARY KEY (finding_id, asset_id)
+);
+CREATE INDEX IF NOT EXISTS idx_finding_assets_asset ON finding_assets(asset_id);
+
+-- finding_analysis：LLM 唯一可写的地方。纯文本 ≤500 字，禁标题/表格/图片；
+-- 导出只读这一份，不再让模型自由组织正文。
+CREATE TABLE IF NOT EXISTS finding_analysis (
+    finding_id  BIGINT PRIMARY KEY REFERENCES findings(id) ON DELETE CASCADE,
+    body        TEXT NOT NULL DEFAULT '',
+    source      TEXT NOT NULL DEFAULT 'llm',      -- llm|human
+    model       TEXT NOT NULL DEFAULT '',
+    prompt_hash TEXT NOT NULL DEFAULT '',
+    chars       INT  NOT NULL DEFAULT 0,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- finding_report_archive：存量 LLM 报告原样留档（措辞不丢，但不再参与正文）。
+CREATE TABLE IF NOT EXISTS finding_report_archive (
+    finding_id BIGINT PRIMARY KEY REFERENCES findings(id) ON DELETE CASCADE,
+    body       TEXT NOT NULL DEFAULT '',
+    sha256     TEXT NOT NULL DEFAULT '',
+    archived_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- 手动复测属于独立会话；结论与原漏洞处置状态分开保存。
 CREATE TABLE IF NOT EXISTS finding_retests (
     id BIGSERIAL PRIMARY KEY,

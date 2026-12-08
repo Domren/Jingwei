@@ -43,10 +43,20 @@ type DBFinding struct {
 	DedupeKey    string
 	CVSS         *float64      // CVSS v3.1 基础分,0.0-10.0
 	Reproduction *Reproduction // 结构化复现过程(agent 记录时就地落库);nil=未记录,报告回退到重构的验证步骤
-	Report       string        // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
-	HTTPRequest  string        // 原始 HTTP 请求报文;扫描/深度利用/自定义请求产生
-	HTTPResponse string        // 原始 HTTP 响应报文
-	CreatedAt    time.Time
+	// AssetURL 是规范化主受影响端点（scheme://host[:port]/path），落库时由证据
+	// 或 POC 生成——报告与核验台读它，不再从 evidence 文本里临时解析。
+	AssetURL string
+	// CompanyID 是直连企业；任务被删/归档后仍可归属，导出不再走 task 反查。
+	CompanyID *int64
+	// SeveritySource 记录等级来源：template / human / llm。
+	SeveritySource string
+	// DossierState/DossierVersion 是档案完整度与版本（complete/partial/legacy）。
+	DossierState   string
+	DossierVersion int64
+	Report         string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
+	HTTPRequest    string // 原始 HTTP 请求报文;扫描/深度利用/自定义请求产生
+	HTTPResponse   string // 原始 HTTP 响应报文
+	CreatedAt      time.Time
 	// Confidence 是执行结果的置信度：observed 亲眼观测到（默认）/ inferred 由回显推断
 	// （例如 WAF 改写后的回显）/ failed 执行失败无结果。报告正文只引用 observed。
 	Confidence      string
@@ -249,7 +259,9 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.n
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version, f.cvss,
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
  COALESCE(f.reproduction::text, ''), COALESCE(f.dedupe_key, ''),
- COALESCE(f.confidence, 'observed')`
+ COALESCE(f.confidence, 'observed'),
+ COALESCE(f.asset_url, ''), f.company_id, COALESCE(f.severity_source, 'template'),
+ COALESCE(f.dossier_state, 'legacy'), COALESCE(f.dossier_version, 0)`
 
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
@@ -263,9 +275,14 @@ func scanFindings(rows interface {
 		var aidsJSON string
 		var cvss sql.NullFloat64
 		var reproText string
+		var companyID sql.NullInt64
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &cvss, &f.TrafficCount, &reproText, &f.DedupeKey, &f.Confidence); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &cvss, &f.TrafficCount, &reproText, &f.DedupeKey, &f.Confidence,
+			&f.AssetURL, &companyID, &f.SeveritySource, &f.DossierState, &f.DossierVersion); err != nil {
 			return nil, err
+		}
+		if companyID.Valid {
+			f.CompanyID = &companyID.Int64
 		}
 		if cvss.Valid {
 			f.CVSS = &cvss.Float64
@@ -927,6 +944,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	var aidsJSON string
 	var cvss sql.NullFloat64
 	var reproText string
+	var companyID sql.NullInt64
 	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, ''), COALESCE(f.http_request, ''), COALESCE(f.http_response, '')
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
@@ -934,7 +952,11 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
 		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &cvss, &f.TrafficCount, &reproText, &f.DedupeKey, &f.Confidence,
+		&f.AssetURL, &companyID, &f.SeveritySource, &f.DossierState, &f.DossierVersion,
 		&f.Report, &f.HTTPRequest, &f.HTTPResponse)
+	if companyID.Valid {
+		f.CompanyID = &companyID.Int64
+	}
 	if cvss.Valid {
 		f.CVSS = &cvss.Float64
 	}
@@ -1136,8 +1158,15 @@ func (d *DB) SetFindingCVSS(id int64, cvss float64) (int64, error) {
 
 // SetFindingSeverity updates one finding's severity (+ node payload sync). Returns
 // rows affected (0 when no finding has that id).
+//
+// 同时把 severity_source 标成 human：等级一旦被人改过，导出时就不能再说是
+// 模板给的——这是「这个数字谁负责」的唯一记录点。
 func (d *DB) SetFindingSeverity(id int64, severity string) (int64, error) {
-	return d.setFindingCol(id, "severity", "severity", severity)
+	n, err := d.setFindingCol(id, "severity", "severity", severity)
+	if err == nil && n > 0 {
+		_, _ = d.Exec(`UPDATE findings SET severity_source='human' WHERE id=$1`, id)
+	}
+	return n, err
 }
 
 // SetFindingName updates one finding's 漏洞名称 (+ node payload sync). Empty name is

@@ -511,6 +511,11 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,NULLIF($10,''),$11,$12) RETURNING id
 	if _, err := storeReproductionTx(tx, out.FindingID, in.Reproduction, out.Traffic.Bindings); err != nil {
 		return nil, err
 	}
+	// 档案列（asset_url / company_id / dossier_state）与资产关联表同样在同一
+	// 事务里补齐：导出闸门读的是这两者，分开写就会出现「漏洞在正文、档案说缺证据」。
+	if err := writeDossierTx(tx, out.FindingID, in, prepared, dossierAssetURL(in, prepared), out.Traffic.Bindings); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -734,6 +739,9 @@ func mergeAgentFindingTx(ctx context.Context, tx *sql.Tx, findingID, nodeID int6
 		if err := bumpEvidenceVersionTx(tx, findingID); err != nil {
 			return nil, err
 		}
+	}
+	if err := writeDossierTx(tx, findingID, in, prepared, dossierAssetURL(in, prepared), traffic.Bindings); err != nil {
+		return nil, err
 	}
 	return &RecordedFinding{FindingID: findingID, NodeID: nodeID, Traffic: traffic}, nil
 }

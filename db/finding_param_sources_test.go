@@ -8,7 +8,8 @@ func TestNormalizeParamSources(t *testing.T) {
 	r := &Reproduction{ParamSources: []ParamSource{
 		{Name: "file", Source: "path", URL: "http://x/download/:file"},                                   // 合规
 		{Name: "token", Source: "JSON", Detail: "POST /api/login 响应 JSON 的 data.token", Inferred: false}, // 大小写归一 + 仅 detail 合规
-		{Name: "cmd", Source: "form", Inferred: true, URL: "http://x/f"},                                 // 推断条目清空 url
+		{Name: "cmd", Source: "form", Inferred: true, URL: "http://x/f", InferredReason: "爆破字典生成，无来源页面"}, // 推断条目清空 url
+		{Name: "imgFile", Source: "js", URL: "http://x/upload", JSFile: "/static/js/upload.js", Snippet: "var imgFile = $('#f').val()"},
 	}}
 	if err := r.NormalizeParamSources(); err != nil {
 		t.Fatal(err)
@@ -34,6 +35,16 @@ func TestNormalizeParamSources(t *testing.T) {
 	bad3 := &Reproduction{ParamSources: []ParamSource{{Source: "form", URL: "http://x"}}}
 	if err := bad3.NormalizeParamSources(); err == nil {
 		t.Fatal("name 缺失必须被拒绝")
+	}
+	// B5：标了 inferred 却没有理由 → 拒绝（空白 inferred 等于把复核责任推给读者）
+	bad4 := &Reproduction{ParamSources: []ParamSource{{Name: "cmd", Source: "form", Inferred: true}}}
+	if err := bad4.NormalizeParamSources(); err == nil {
+		t.Fatal("inferred 缺 inferred_reason 必须被拒绝")
+	}
+	// B5：source=js 但没有 js_file → 拒绝（操作员点不开就无法核对）
+	bad5 := &Reproduction{ParamSources: []ParamSource{{Name: "a", Source: "js", URL: "http://x/a.js"}}}
+	if err := bad5.NormalizeParamSources(); err == nil {
+		t.Fatal("js 来源缺 js_file 必须被拒绝")
 	}
 }
 

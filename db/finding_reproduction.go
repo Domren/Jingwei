@@ -37,6 +37,9 @@ type ReproStep struct {
 // Reproduction is the whole recipe: where the vuln is entered, what has to be
 // true first, the ordered steps, and where the attack chain came from.
 type Reproduction struct {
+	// SchemaVersion 是结构版本。1=旧结构（只有骨架），2=补齐 poc/rationale/verification
+	// 与参数来源的推断理由。空值按 1 处理，保证存量数据可解析。
+	SchemaVersion int         `json:"schema_version,omitempty"`
 	EntryPoint    string      `json:"entry_point,omitempty"`
 	Prerequisites []string    `json:"prerequisites,omitempty"`
 	Steps         []ReproStep `json:"steps,omitempty"`
@@ -45,6 +48,51 @@ type Reproduction struct {
 	// 位置；给不出来源的必须显式标 inferred（无来源，模型推断）。操作员逐个复核，
 	// 编造来源等同伪造证据。
 	ParamSources []ParamSource `json:"param_sources,omitempty"`
+	// POC 是把 steps 收敛成「一次可直接重放」的请求：方法、URL、关键头、body。
+	// 它不替代证明报文（proof 快照才是唯一事实），只负责让人一眼看到往哪儿发。
+	Poc PocBlock `json:"poc,omitempty"`
+	// Rationale 回答「为什么是这个目标/接口/参数/载荷」，以及绕过与影响边界。
+	// 报告只渲染这里写了的内容，缺项显示「未说明」，绝不代写。
+	Rationale    RationaleBlock    `json:"rationale,omitempty"`
+	Verification VerificationBlock `json:"verification,omitempty"`
+}
+
+// PocBlock 是一次可重放请求的结构化形态。
+type PocBlock struct {
+	Method  string            `json:"method,omitempty"`
+	URL     string            `json:"url,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Body    string            `json:"body,omitempty"`
+}
+
+// RationaleBlock 是 POC 的理由说明。四个 why 至少两项，impact 必填（B5 强校验）。
+type RationaleBlock struct {
+	WhyTarget   string   `json:"why_target,omitempty"`
+	WhyEndpoint string   `json:"why_endpoint,omitempty"`
+	WhyParam    string   `json:"why_param,omitempty"`
+	WhyPayload  string   `json:"why_payload,omitempty"`
+	Bypass      []string `json:"bypass,omitempty"`
+	Impact      string   `json:"impact,omitempty"`
+	Limitation  string   `json:"limitation,omitempty"`
+}
+
+// Filled 数出四个 why 里填了几个（B5 的「至少填 2 个」判据）。
+func (r RationaleBlock) Filled() int {
+	n := 0
+	for _, s := range []string{r.WhyTarget, r.WhyEndpoint, r.WhyParam, r.WhyPayload} {
+		if strings.TrimSpace(s) != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// VerificationBlock 记录验证发生在什么环境、用哪个账号、什么时间窗、谁操作的。
+type VerificationBlock struct {
+	Env        string `json:"env,omitempty"`         // production|staging|lab
+	AccountRef string `json:"account_ref,omitempty"` // 测试账号标识（不存口令）
+	TimeWindow string `json:"time_window,omitempty"`
+	Operator   string `json:"operator,omitempty"` // manual|agent
 }
 
 // ParamSource is one POC parameter's provenance. Source marks WHERE the value
@@ -59,6 +107,15 @@ type ParamSource struct {
 	URL      string `json:"url,omitempty"`    // 来源请求或页面的 URL
 	Detail   string `json:"detail,omitempty"` // 位置补充：如「POST /api/login 响应 JSON 的 data.token」
 	Inferred bool   `json:"inferred,omitempty"`
+	// InferredReason 是「为什么给不出来源」的一句话解释（B5 起强制）。空白的
+	// inferred 等于把复核责任推给读者，报告里无法区分「已知无来源」与「没查」。
+	InferredReason string `json:"inferred_reason,omitempty"`
+	// JSFile/Snippet 只在 source=js 时使用：脚本文件地址与命中片段。
+	// 没有这两项，操作员点不开、也看不出参数是从哪段代码推出来的。
+	JSFile  string `json:"js_file,omitempty"`
+	Snippet string `json:"snippet,omitempty"`
+	// Extracted=true 表示这条来源由平台从报文/流量自动解析得出，不是模型填的。
+	Extracted bool `json:"extracted,omitempty"`
 }
 
 // Empty reports whether the reproduction carries nothing worth rendering.
@@ -70,6 +127,10 @@ func (r *Reproduction) Empty() bool {
 		return false
 	}
 	if strings.TrimSpace(r.Provenance) != "" {
+		return false
+	}
+	if len(r.ParamSources) > 0 || strings.TrimSpace(r.Poc.URL) != "" || r.Rationale.Filled() > 0 ||
+		strings.TrimSpace(r.Rationale.Impact) != "" {
 		return false
 	}
 	for _, p := range r.Prerequisites {
@@ -87,6 +148,44 @@ func (r *Reproduction) Normalize() {
 	}
 	r.EntryPoint = strings.TrimSpace(r.EntryPoint)
 	r.Provenance = strings.TrimSpace(r.Provenance)
+	r.Poc.Method = strings.ToUpper(strings.TrimSpace(r.Poc.Method))
+	r.Poc.URL = strings.TrimSpace(r.Poc.URL)
+	r.Poc.Body = strings.TrimSpace(r.Poc.Body)
+	if len(r.Poc.Headers) > 0 {
+		hd := make(map[string]string, len(r.Poc.Headers))
+		for k, v := range r.Poc.Headers {
+			k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+			if k == "" || v == "" {
+				continue
+			}
+			hd[k] = v
+		}
+		if len(hd) == 0 {
+			hd = nil
+		}
+		r.Poc.Headers = hd
+	}
+	r.Rationale = RationaleBlock{
+		WhyTarget:   strings.TrimSpace(r.Rationale.WhyTarget),
+		WhyEndpoint: strings.TrimSpace(r.Rationale.WhyEndpoint),
+		WhyParam:    strings.TrimSpace(r.Rationale.WhyParam),
+		WhyPayload:  strings.TrimSpace(r.Rationale.WhyPayload),
+		Impact:      strings.TrimSpace(r.Rationale.Impact),
+		Limitation:  strings.TrimSpace(r.Rationale.Limitation),
+	}
+	var bypass []string
+	for _, b := range r.Rationale.Bypass {
+		if b = strings.TrimSpace(b); b != "" {
+			bypass = append(bypass, b)
+		}
+	}
+	r.Rationale.Bypass = bypass
+	r.Verification = VerificationBlock{
+		Env:        strings.TrimSpace(r.Verification.Env),
+		AccountRef: strings.TrimSpace(r.Verification.AccountRef),
+		TimeWindow: strings.TrimSpace(r.Verification.TimeWindow),
+		Operator:   strings.TrimSpace(r.Verification.Operator),
+	}
 	var pre []string
 	for _, p := range r.Prerequisites {
 		if p = strings.TrimSpace(p); p != "" {
@@ -115,6 +214,9 @@ func (r *Reproduction) Normalize() {
 		p.URL = strings.TrimSpace(p.URL)
 		p.Detail = strings.TrimSpace(p.Detail)
 		p.Source = strings.ToLower(strings.TrimSpace(p.Source))
+		p.InferredReason = strings.TrimSpace(p.InferredReason)
+		p.JSFile = strings.TrimSpace(p.JSFile)
+		p.Snippet = strings.TrimSpace(p.Snippet)
 		if p.Name == "" && p.Value == "" {
 			continue // 全空条目直接丢，不给报告留空行
 		}
@@ -138,6 +240,9 @@ func (r *Reproduction) NormalizeParamSources() error {
 		p.URL = strings.TrimSpace(p.URL)
 		p.Detail = strings.TrimSpace(p.Detail)
 		p.Source = strings.ToLower(strings.TrimSpace(p.Source))
+		p.InferredReason = strings.TrimSpace(p.InferredReason)
+		p.JSFile = strings.TrimSpace(p.JSFile)
+		p.Snippet = strings.TrimSpace(p.Snippet)
 		if p.Name == "" {
 			return fmt.Errorf("param_sources[%d].name 必填", i)
 		}
@@ -148,7 +253,16 @@ func (r *Reproduction) NormalizeParamSources() error {
 		}
 		if p.Inferred {
 			p.URL = ""
+			p.JSFile, p.Snippet = "", ""
+			// B5：inferred 必须带理由。空白的 inferred 只说明「没填」，不说明
+			// 「确实没有来源」——复核的人无法区分两者，台账就失去意义。
+			if p.InferredReason == "" {
+				return fmt.Errorf("param_sources[%d]（%s）标了 inferred 但没写 inferred_reason：请一句话说明为什么找不到来源（如「该值是爆破字典生成，无来源页面」），不要留空", i, p.Name)
+			}
 			continue
+		}
+		if p.Source == "js" && p.JSFile == "" {
+			return fmt.Errorf("param_sources[%d]（%s）来源标为 js 但没给 js_file：请补脚本地址（如 /static/js/user.js），便于操作员点开核对", i, p.Name)
 		}
 		if p.URL == "" && p.Detail == "" {
 			return fmt.Errorf("param_sources[%d]（%s）未给出来源：请补 url/detail，或置 inferred=true 标注为模型推断", i, p.Name)
