@@ -15,6 +15,8 @@ import (
 
 // 这些变量不需要 compose 注入，理由必须写在这里，否则审计不放行。
 var exemptFromCompose = map[string]string{
+	"DATABASE_URL":                    "cmd/fingerprint-import 的一次性导入工具参数，在容器外由操作员提供",
+	"ROOT":                            "sealtmp 临时工具的工作目录覆盖，只在开发机上用",
 	"PATH":                            "系统变量，只用于与容器内 PATH 比对（intercept/python_modules.go）",
 	"NEW_PG_DSN":                      "cmd/pocimport 的一次性迁移工具参数，在容器外由操作员提供",
 	"OLD_PG_DSN":                      "cmd/pocimport 的一次性迁移工具参数，在容器外由操作员提供",

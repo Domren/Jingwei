@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"github.com/Domren/jingwei/internal/httpc"
 	"io"
 	"mime/multipart"
 	"net"
@@ -66,7 +67,7 @@ func newDeepHTTPClient(timeout time.Duration, proxy string) *http.Client {
 		}
 	}
 	return &http.Client{
-		Transport: tr,
+		Transport: httpc.Wrap(tr),
 		Timeout:   timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse

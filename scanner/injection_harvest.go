@@ -3,6 +3,7 @@ package scanner
 import (
 	"context"
 	"crypto/tls"
+	"github.com/Domren/jingwei/internal/httpc"
 	"io"
 	"net"
 	"net/http"
@@ -562,7 +563,7 @@ func newHarvestClient(timeout time.Duration) *http.Client {
 	}
 	jar, _ := cookiejar.New(nil)
 	return &http.Client{
-		Transport: tr,
+		Transport: httpc.Wrap(tr),
 		Jar:       jar,
 		Timeout:   timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {

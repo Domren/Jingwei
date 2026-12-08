@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Domren/jingwei/internal/httpc"
 	"io"
 	"net"
 	"net/http"
@@ -222,7 +223,7 @@ func (s *Server) sendRepeater(w http.ResponseWriter, r *http.Request) {
 
 	client := &http.Client{
 		Timeout:   time.Duration(timeoutMs) * time.Millisecond,
-		Transport: transport,
+		Transport: httpc.Wrap(transport),
 		CheckRedirect: func(next *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return errors.New("重定向次数过多")

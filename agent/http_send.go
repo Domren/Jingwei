@@ -16,6 +16,7 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 
+	"github.com/Domren/jingwei/internal/httpc"
 	"github.com/Domren/jingwei/scanner"
 )
 
@@ -202,7 +203,7 @@ func (t *ToolSet) httpSendClient() (*http.Client, error) {
 		tr.Proxy = http.ProxyURL(pu)
 	}
 	return &http.Client{
-		Transport: tr,
+		Transport: httpc.Wrap(tr),
 		Timeout:   httpSendTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse

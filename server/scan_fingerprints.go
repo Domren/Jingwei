@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Domren/jingwei/fingerprint"
+	"github.com/Domren/jingwei/internal/httpc"
 	"github.com/Domren/jingwei/scanner"
 )
 
@@ -36,6 +37,9 @@ func (r *scanRun) collectFingerprints(services []scanner.WebService) ([]string, 
 		}
 		return nil
 	}}
+	// 没有显式 Transport 时 Wrap(nil) 等价于 http.DefaultTransport，包一层后
+	// 该 client 的请求同样经过统一出口（记录/审计都从这里走）。
+	httpc.WrapClient(client)
 	techSet := map[string]bool{}
 	limit := 4
 	if len(services) < limit {
