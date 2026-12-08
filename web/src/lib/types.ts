@@ -514,6 +514,24 @@ export interface FindingParamSource {
   url?: string;
   detail?: string;
   inferred?: boolean; // true=无来源（模型推断）
+  inferred_reason?: string; // 为什么给不出来源（inferred 时必填）
+  js_file?: string; // source=js 时的脚本地址，复核时点开看原文
+  snippet?: string; // source=js 时命中的片段
+  extracted?: boolean; // true=平台从报文/流量自动解析得出，不是模型填的
+}
+
+// 核验台候选请求：本任务窗口内与漏洞同接口、尚未绑进证据链的请求。
+// id 带 buf: 前缀时可直接写进 traffic_refs（落库时提升为证据快照）。
+export interface EvidenceCandidateItem {
+  id: string;
+  method: string;
+  url: string;
+  status?: number;
+  ts?: number;
+  req_len?: number;
+  resp_len?: number;
+  match: string; // exact | prefix | url
+  source: string; // proxy | buffer
 }
 
 export interface FindingReproduction {

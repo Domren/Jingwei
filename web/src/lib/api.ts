@@ -174,6 +174,7 @@ import type {
   Tool,
   ToolStat,
   TrafficDetail,
+  EvidenceCandidateItem,
   TrafficEvidenceRef,
   TrafficEvidenceRole,
   TrafficHost,
@@ -797,6 +798,18 @@ export const api = {
   findingTraffic: (id: string, contextTask?: string) =>
     get<FindingTraffic>(
       `/exploration/findings/${id}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
+    ),
+  // 核验台：反查本任务窗口内同接口、尚未绑定的候选请求（match 说明推荐依据）。
+  findingCandidates: (id: string, contextTask?: string) =>
+    get<{
+      candidates: EvidenceCandidateItem[];
+      target: string;
+      method: string;
+      window_start?: number;
+      bound?: number;
+      note?: string;
+    }>(
+      `/exploration/findings/${id}/traffic/candidates${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
     ),
   bindFindingTraffic: (id: string, traffic_refs: TrafficEvidenceRef[], contextTask?: string) =>
     post<FindingTraffic>(

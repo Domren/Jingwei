@@ -10,6 +10,7 @@ import { toast } from "sonner";
 
 import { CopyButton } from "@/components/copy-button";
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
+import { EvidenceWorkbench } from "@/components/evidence-workbench";
 import { FindingTrafficPanel } from "@/components/finding-traffic-panel";
 import { Markdown } from "@/components/markdown";
 import { StatusBadge } from "@/components/status-badge";
@@ -600,6 +601,20 @@ function FindingDetailInner() {
                 </FieldRow>
               </CardContent>
             </Card>
+          </div>
+
+          {/* 核验台（E1）：参数出处 / 推断项 / 未绑定候选，三栏各答一个问题 */}
+          <div className="mt-4">
+            <EvidenceWorkbench
+              finding={finding}
+              contextTask={contextTaskId || undefined}
+              onBound={() => {
+                void api
+                  .getFinding(id, contextTaskId || undefined)
+                  .then((f) => setFinding(f))
+                  .catch(() => undefined);
+              }}
+            />
           </div>
         </TabsContent>
 
