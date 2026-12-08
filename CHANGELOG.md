@@ -2,6 +2,30 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.8.4] - 2026-12-08
+
+### 修复
+
+- **ICP 查询结果没有全部进库**：`icp_queries` 此前只有 UI 的两个端点写留痕；任务预扫
+  （`icpSeedTargets`）与对话工具 `query_icp` 只把域名落成资产，不写留痕。结果是
+  「任务里查了几百家企业，ICP 查询页历史一条都没有」。现在四条入口（ui / tool /
+  prescan / batch）统一走 `icpRecord`，留痕新增 `source`、`task_id` 两列，失败也记。
+  历史表加「来源」列（页面 / 对话工具 / 任务预扫 / 批量），有任务号时一并显示。
+
+- **滑块验证码截图没有进库**：ICP 浏览器脚本把 PNG 写死到开发机路径
+  `/root/1/jingwei-dev/.temp/caps/`，容器里根本没有该目录，换台机器也拿不到。
+  现在脚本把截图以 base64 事件回传，服务端写 `captcha_screenshots` 表（bytea，记录宽高、
+  拖拽距离、求解方式、来源企业/尝试次数）；`POST /api/captcha/slider` 与
+  `solve_slider_captcha` 工具同样留图（含求解失败的那张）。
+  **容量上限 10,000 张**：写入后按 id 覆盖最旧，实测灌到 10,003 张再写 1 张，
+  总量回到 10,000 且最新一张保留。
+
+### 新增
+
+- `GET /api/captcha/shots?limit=&source=`（元数据 + 库内总量 + 上限）、
+  `GET /api/captcha/shots/{id}`（PNG 原图，HttpOnly Cookie 同源直出）。
+- ICP 页「验证码截图」卡片：回看最近 12 张，显示企业/第几次/拖拽距离/时间，点开看原图。
+
 ## [1.8.3] - 2026-12-08
 
 ### 修复

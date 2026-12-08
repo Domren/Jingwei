@@ -9,8 +9,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/Domren/jingwei/captcha"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/Domren/jingwei/captcha"
+	"github.com/Domren/jingwei/db"
 )
 
 const (
@@ -96,10 +97,41 @@ func (s *Server) solveSliderCaptcha(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := captcha.SolveSlider(background, piece, in.solveOptions())
 	if err != nil {
+		// 求解失败也留图：人工核查「缺口到底长什么样」靠的就是这张图。
+		s.saveCaptchaScreenshot(&db.CaptchaShot{
+			Source: "slider-api", Kind: "fail",
+			Image: background,
+			Meta:  sliderShotMeta(in, nil, err),
+		})
 		writeErr(w, 422, err.Error())
 		return
 	}
+	s.saveCaptchaScreenshot(&db.CaptchaShot{
+		Source: "slider-api", Kind: "drag", Distance: res.Distance,
+		Mode:  fmt.Sprintf("confidence=%.3f", res.Confidence),
+		Image: background,
+		Meta:  sliderShotMeta(in, &res, nil),
+	})
 	writeJSON(w, 200, buildSliderCaptchaResponse(res, in))
+}
+
+// sliderShotMeta 记录这次求解的入参与结论，便于事后复核（图片本身另存 image 列）。
+func sliderShotMeta(in sliderCaptchaInput, res *captcha.SolveResult, solveErr error) json.RawMessage {
+	m := map[string]any{
+		"initial_x": in.InitialX, "min_offset": in.MinOffset, "max_offset": in.MaxOffset,
+		"piece_bytes": len(in.Piece),
+	}
+	if res != nil {
+		m["distance"], m["confidence"] = res.Distance, res.Confidence
+		m["offset"], m["y"], m["score"] = res.Offset, res.Y, res.Score
+		m["background"] = []int{res.BackgroundWidth, res.BackgroundHeight}
+		m["piece"] = []int{res.PieceWidth, res.PieceHeight}
+	}
+	if solveErr != nil {
+		m["error"] = solveErr.Error()
+	}
+	b, _ := json.Marshal(m)
+	return b
 }
 
 // loadSliderCaptchaImage accepts a data URL / base64 string, or a local file
@@ -155,8 +187,13 @@ func (s *Server) toolSolveSliderCaptcha() actool.CoreTool {
 			}
 			res, err := captcha.SolveSlider(background, piece, a.solveOptions())
 			if err != nil {
+				s.saveCaptchaScreenshot(&db.CaptchaShot{Source: "slider-tool", Kind: "fail",
+					Image: background, Meta: sliderShotMeta(a, nil, err)})
 				return actool.Errorf("求解失败: " + err.Error()), nil
 			}
+			s.saveCaptchaScreenshot(&db.CaptchaShot{Source: "slider-tool", Kind: "drag",
+				Distance: res.Distance, Mode: fmt.Sprintf("confidence=%.3f", res.Confidence),
+				Image: background, Meta: sliderShotMeta(a, &res, nil)})
 			return jsonResult(buildSliderCaptchaResponse(res, a))
 		})
 }

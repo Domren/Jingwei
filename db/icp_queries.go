@@ -28,13 +28,12 @@ type ICPQueryRecord struct {
 	Records    json.RawMessage `json:"records,omitempty"`
 	Note       string          `json:"note,omitempty"`
 	Error      string          `json:"error,omitempty"`
+	Source     string          `json:"source,omitempty"`  // ui / tool / prescan / batch
+	TaskID     int64           `json:"task_id,omitempty"` // 触发本次查询的任务（0=不在任务内）
 	CreatedAt  string          `json:"created_at"`
 }
 
-const icpQueriesMigrate = `
-ALTER TABLE icp_queries ADD COLUMN IF NOT EXISTS query_name TEXT;
-ALTER TABLE icp_queries ADD COLUMN IF NOT EXISTS registered INTEGER NOT NULL DEFAULT 0;
-`
+// 列变更统一写在 schema.sql（每次 Open 都会应用），这里不再保留重复的迁移常量。
 
 // SaveICPQuery appends one lookup result (success or failure) to the history.
 func (d *DB) SaveICPQuery(rec *ICPQueryRecord) error {
@@ -51,10 +50,11 @@ func (d *DB) SaveICPQuery(rec *ICPQueryRecord) error {
 		records = string(rec.Records)
 	}
 	_, err := d.Exec(`
-INSERT INTO icp_queries (company, nkey, query_name, total, no_record, domains, registered, records, note, error)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)`,
+INSERT INTO icp_queries (company, nkey, query_name, total, no_record, domains, registered, records, note, error, source, task_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12)`,
 		strings.TrimSpace(rec.Company), nkey, rec.QueryName, rec.Total, rec.NoRecord,
-		pqTextArray(domains), rec.Registered, records, rec.Note, rec.Error)
+		pqTextArray(domains), rec.Registered, records, rec.Note, rec.Error,
+		strings.TrimSpace(rec.Source), rec.TaskID)
 	return err
 }
 
@@ -63,7 +63,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)`,
 const icpQueryBase = `
 SELECT id, company, COALESCE(query_name, ''), total, no_record, domains,
        COALESCE(registered, 0), COALESCE(records::text, ''), COALESCE(note, ''),
-       COALESCE(error, ''), created_at
+       COALESCE(error, ''), COALESCE(source, ''), COALESCE(task_id, 0), created_at
 FROM (
     SELECT DISTINCT ON (nkey) *
     FROM icp_queries
@@ -135,10 +135,12 @@ func scanICPQueries(rows *sql.Rows) ([]ICPQueryRecord, error) {
 			noRecord            bool
 			createdAt           time.Time
 		)
+		var taskID int64
 		if err := rows.Scan(&rec.ID, &rec.Company, &rec.QueryName, &total, &noRecord, &domains,
-			&registered, &records, &note, &qerr, &createdAt); err != nil {
+			&registered, &records, &note, &qerr, &rec.Source, &taskID, &createdAt); err != nil {
 			return nil, err
 		}
+		rec.TaskID = taskID
 		rec.Total, rec.NoRecord, rec.Registered = total, noRecord, registered
 		rec.Domains = parsePQTextArray(domains.String)
 		rec.Note, rec.Error = note.String, qerr.String

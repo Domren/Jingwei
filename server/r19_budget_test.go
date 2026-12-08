@@ -41,14 +41,24 @@ func TestSettleKeyFeedsAgentTaskClock(t *testing.T) {
 	}
 }
 
-// startBudgetCoordinator 只为设了上限的任务启动：无上限任务不得占用协调器标记。
-// （有上限的启动路径需要完整 Manager/ctx，由实机复跑覆盖；这里钉守卫条件本身。）
-func TestStartBudgetCoordinatorSkipsUnlimitedTasks(t *testing.T) {
-	e := &Engine{}
+// R23 口径（2026-12-07 起）：即使建任务时没设预算也要起协调器——预算可以事后经
+// PATCH /budget 补上，协调器每轮从库里读当前上限。这里钉住「起 + 去重」，
+// 顺带覆盖零值 Engine 不 panic（runtimes 表惰性初始化）。
+func TestStartBudgetCoordinatorStartsForUnlimitedTask(t *testing.T) {
+	e := &Engine{m: &Manager{}} // PG() 为 nil：协调器只做空转，取消 ctx 即退出
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	plain := &Task{}
 	plain.ID = "51"
-	e.startBudgetCoordinator(context.Background(), plain)
-	if _, ok := e.budgetCoordStarted.Load("51"); ok {
-		t.Fatal("无上限任务不该启动预算协调器（占去重标记会挡住后续真实上限）")
+	e.startBudgetCoordinator(ctx, plain)
+	if _, ok := e.budgetCoordStarted.Load("51"); !ok {
+		t.Fatal("R23：无上限任务也要起预算协调器（预算可事后补上）")
+	}
+	e.startBudgetCoordinator(ctx, plain) // 第二次只命中去重标记，不得重复注册
+	e.runtimeMu.Lock()
+	_, hasRuntime := e.runtimes["51"]
+	e.runtimeMu.Unlock()
+	if !hasRuntime {
+		t.Fatal("协调器例程未登记到 runtimes")
 	}
 }

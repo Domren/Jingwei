@@ -21,6 +21,7 @@ import type {
   AuthorizationInput,
   BatchCategoryItem,
   BatchControlItem,
+  CaptchaShotItem,
   ChatAttachment,
   CommandRecord,
   Company,
@@ -1632,6 +1633,14 @@ export const api = {
       "/icp/query-batch",
       { companies, concurrency },
     ),
+
+  // 验证码截图（滑块主图）入库回看：列表只给元数据，单张走 <img src> 直出 PNG
+  // （会话凭据是 HttpOnly Cookie，同源图片请求会自动带上）。
+  captchaShots: (limit = 12, source = "icp") =>
+    get<{ items: CaptchaShotItem[]; total: number; cap: number; limit: number }>(
+      `/captcha/shots?limit=${limit}&source=${encodeURIComponent(source)}`,
+    ),
+  captchaShotUrl: (id: number) => `/api/captcha/shots/${id}`,
 
   // ---- 子域名枚举（C3）----
   subdomainOptions: () => get<SubdomainOptionsInfo>("/subdomain/options"),

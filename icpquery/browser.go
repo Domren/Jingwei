@@ -2,6 +2,7 @@ package icpquery
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -357,14 +358,14 @@ async function solveAndDrag(page, company, tries) {
       solved = await solveViaPlatform(page, company, t);
     }
     if (!solved || solved.err) {
-      // 求解失败也要截图（人工核查缺口到底长什么样）。
+      // 求解失败也要截图（人工核查缺口到底长什么样），直接发事件入 PG。
       try {
-        const fsMod = require('fs');
-        fsMod.mkdirSync('/root/1/jingwei-dev/.temp/caps', { recursive: true });
-        const img = page.locator('img').nth(1);
-        await img.screenshot({ path: '/root/1/jingwei-dev/.temp/caps/' + company.slice(0, 12) + '-' + t + '-FAIL.png' });
+        const shotImg = page.locator('img').nth(1);
+        const shotBuf = await shotImg.screenshot({ type: 'png' });
+        emit({ type: 'captcha_shot', company: company, attempt: t, kind: 'fail',
+               mode: (solved && solved.mode) || '', dist: 0, png: shotBuf.toString('base64') });
       } catch (e) {}
-      jlog(company + ' 第 ' + t + ' 次求解失败: ' + (solved ? solved.err : 'null') + '，立即刷新重来（截图已存 caps/）');
+      jlog(company + ' 第 ' + t + ' 次求解失败: ' + (solved ? solved.err : 'null') + '，立即刷新重来（截图已入库）');
       await reloadPage(page, company);
       continue;
     }
@@ -372,13 +373,12 @@ async function solveAndDrag(page, company, tries) {
     const dist = solved.dist;
     const scale = solved.scale || 1; // CSS px / 逻辑 px
     const distCss = Math.round(dist * scale); // 鼠标拖拽用 CSS 像素
-    // 截图存档（用户要求：脚本自己截图供人工核查）：
-    // .temp/caps/<公司>-第N次-drag<D>px.png —— 命中窗口位置画框。
+    // 截图入 PG：drag<距离>px 主图，供人工核查缺口位置（上限 1 万张，超出覆盖最旧）。
     try {
-      const fsMod = require('fs');
-      fsMod.mkdirSync('/root/1/jingwei-dev/.temp/caps', { recursive: true });
-      const img = page.locator('img').nth(1); // 500x190 主图
-      await img.screenshot({ path: '/root/1/jingwei-dev/.temp/caps/' + company.slice(0, 12) + '-' + t + '-drag' + distCss + 'px.png' });
+      const shotImg = page.locator('img').nth(1); // 500x190 主图
+      const shotBuf = await shotImg.screenshot({ type: 'png' });
+      emit({ type: 'captcha_shot', company: company, attempt: t, kind: 'drag',
+             mode: solved.mode, dist: distCss, png: shotBuf.toString('base64') });
     } catch (e) { jlog('截图失败: ' + e.message); }
     jlog(company + ' 第 ' + t + ' 次求解: ' + dist + 'px × scale=' + scale.toFixed(3) + ' = ' + distCss + 'px (' + solved.mode + ')');
     const hb = await page.locator('.sildeblock').boundingBox();
@@ -777,7 +777,27 @@ type batchEvent struct {
 	Fail      int      `json:"fail"`
 	Fatal     string   `json:"fatal"`
 	Attempt   int      `json:"attempt"`
+	Kind      string   `json:"kind"` // captcha_shot: drag / fail
+	Mode      string   `json:"mode"` // captcha_shot: 求解方式
+	Dist      int      `json:"dist"` // captcha_shot: 拖拽距离（CSS px）
+	PNG       string   `json:"png"`  // captcha_shot: base64 PNG
 }
+
+// CaptchaShot 是一张验证码截图的回调载荷（由 server 落 PG，icpquery 不依赖 db）。
+type CaptchaShot struct {
+	Source   string
+	Company  string
+	Attempt  int
+	Kind     string
+	Mode     string
+	Distance int
+	Image    []byte
+}
+
+var captchaShotSink func(CaptchaShot)
+
+// SetCaptchaShotSink 注册截图落库回调（启动时由 server 注入；未注入时截图丢弃）。
+func SetCaptchaShotSink(f func(CaptchaShot)) { captchaShotSink = f }
 
 // QueryByUnitBrowser 查询单家企业（批量接口的单例包装）。
 func QueryByUnitBrowser(ctx context.Context, company string) BrowserRun {
@@ -968,6 +988,17 @@ func QueryBatchBrowser(ctx context.Context, companies []string) BatchResult {
 				track := captcha.HumanTrack(dist, captcha.TrackOptions{})
 				if b, jerr := json.Marshal(track); jerr == nil {
 					_ = os.WriteFile(filepath.Join(dir, "slider-track.json"), b, 0o600)
+				}
+			}
+		case "captcha_shot":
+			// 截图不再落盘，一律走回调入 PG（上限 1 万张，超出覆盖最旧）。
+			if sink := captchaShotSink; sink != nil && ev.PNG != "" {
+				img, derr := base64.StdEncoding.DecodeString(ev.PNG)
+				if derr != nil {
+					fmt.Fprintf(os.Stderr, "[icp] 截图 base64 解码失败(%s): %v\n", ev.Company, derr)
+				} else {
+					sink(CaptchaShot{Source: "icp", Company: ev.Company, Attempt: ev.Attempt,
+						Kind: ev.Kind, Mode: ev.Mode, Distance: ev.Dist, Image: img})
 				}
 			}
 		case "company_done":

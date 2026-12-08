@@ -994,6 +994,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/icp/query", s.icpQueryHandler)
 	mux.HandleFunc("GET /api/icp/queries", s.icpQueriesHandler)         // 历史查询回放（分页）
 	mux.HandleFunc("POST /api/icp/query-batch", s.icpQueryBatchHandler) // 3 并发独立会话批量查询
+	// 验证码截图（滑块主图）入库回看：列表只给元数据，单张直出 PNG。
+	mux.HandleFunc("GET /api/captcha/shots", s.captchaShotsHandler)
+	mux.HandleFunc("GET /api/captcha/shots/{id}", s.captchaScreenshotHandler)
 
 	// 弱口令检测（独立模块）：任务、结果与协议目录
 	mux.HandleFunc("GET /api/credscan/protocols", s.credProtocols)

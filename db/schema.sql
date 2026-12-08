@@ -2422,6 +2422,35 @@ CREATE TABLE IF NOT EXISTS icp_queries (
 CREATE INDEX IF NOT EXISTS icp_queries_nkey_idx ON icp_queries (nkey, created_at DESC);
 CREATE INDEX IF NOT EXISTS icp_queries_created_idx ON icp_queries (created_at DESC);
 
+-- ICP 留痕补两列（2026-12-08）：查询是从哪里发起的、属于哪个任务。
+-- 任务预扫/对话工具查了几百家企业，页面上却一条历史都没有——因为那两条路径只落了
+-- 资产、没写留痕。补列后每条记录都能追到来源（ui / tool / prescan / batch）与任务号。
+ALTER TABLE icp_queries ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT '';
+ALTER TABLE icp_queries ADD COLUMN IF NOT EXISTS task_id BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS icp_queries_source_idx ON icp_queries (source, created_at DESC);
+
+-- 验证码（滑块/点选）截图（2026-12-08）：此前浏览器脚本把 PNG 写死到开发机路径
+-- /root/1/jingwei-dev/.temp/caps/，既进不了库、换台机器也拿不到。现在一律入库，
+-- 只保留最近 CaptchaScreenshotCap（1 万）张，超出按 id 覆盖最旧的。
+CREATE TABLE IF NOT EXISTS captcha_screenshots (
+    id          BIGSERIAL PRIMARY KEY,
+    source      TEXT NOT NULL DEFAULT '',   -- icp / login / …
+    company     TEXT NOT NULL DEFAULT '',   -- 触发的企业名（ICP）或账号
+    attempt     INTEGER NOT NULL DEFAULT 0, -- 第几次滑块尝试
+    kind        TEXT NOT NULL DEFAULT '',   -- drag（求解成功带动距离）/ fail（求解失败）
+    mode        TEXT NOT NULL DEFAULT '',   -- 页内灰方块 / 平台模板匹配
+    distance    INTEGER NOT NULL DEFAULT 0, -- 拖拽距离（CSS px）
+    width       INTEGER NOT NULL DEFAULT 0,
+    height      INTEGER NOT NULL DEFAULT 0,
+    bytes       INTEGER NOT NULL DEFAULT 0,
+    image       BYTEA NOT NULL,
+    meta        JSONB,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS captcha_screenshots_created_idx ON captcha_screenshots (created_at DESC);
+CREATE INDEX IF NOT EXISTS captcha_screenshots_source_idx ON captcha_screenshots (source, created_at DESC);
+
+
 -- S1：指纹规则库（源自 Hephaestus finger.yaml，Apache-2.0）与资产指纹观察。
 CREATE TABLE IF NOT EXISTS fingerprint_rules (
     id          TEXT PRIMARY KEY,

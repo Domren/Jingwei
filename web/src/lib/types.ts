@@ -3005,6 +3005,24 @@ export interface ICPQueryHistory {
   records: ICPRecord[] | null;
   note?: string;
   error?: string;
+  // 查询来源：ui（页面）/ tool（对话工具）/ prescan（任务预扫）/ batch（批量）
+  source?: string;
+  task_id?: number;
+  created_at: string;
+}
+
+// 验证码截图（滑块主图）入库后的元数据；图片本身走 /api/captcha/shots/{id}。
+export interface CaptchaShotItem {
+  id: number;
+  source: string;
+  company: string;
+  attempt: number;
+  kind: string;
+  mode: string;
+  distance: number;
+  width: number;
+  height: number;
+  bytes: number;
   created_at: string;
 }
 

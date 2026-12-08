@@ -20,6 +20,7 @@ import (
 	pgdb "github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/enrich"
 	"github.com/Domren/jingwei/guard"
+	"github.com/Domren/jingwei/icpquery"
 	"github.com/Domren/jingwei/intercept"
 	"github.com/Domren/jingwei/traffic"
 )
@@ -408,6 +409,17 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 验证码截图一律入库：ICP 浏览器脚本把 PNG 通过回调送来（上限 1 万张，超出覆盖最旧），
+	// 不再写开发机上的 .temp/caps 目录。
+	icpquery.SetCaptchaShotSink(func(shot icpquery.CaptchaShot) {
+		if _, _, err := pg.SaveCaptchaScreenshot(&pgdb.CaptchaShot{
+			Source: shot.Source, Company: shot.Company, Attempt: shot.Attempt,
+			Kind: shot.Kind, Mode: shot.Mode, Distance: shot.Distance, Image: shot.Image,
+		}); err != nil {
+			log.Printf("[captcha] 截图入库失败(%s/%s): %v", shot.Source, shot.Company, err)
+		}
+	})
+
 	// 指纹库自愈：库为空时用二进制内置的 finger.yaml 补齐。全新部署若缺这一步，
 	// 指纹识别会静默失效（扫描照跑、命中恒为零），是 S1 的唯一硬依赖。
 	if n, err := pg.SeedFingerprintRules(assets.FingerprintYAML); err != nil {

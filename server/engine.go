@@ -413,6 +413,10 @@ func (e *Engine) IsDeleting(taskID string) bool {
 func (e *Engine) registerTaskRoutines(parent context.Context, taskID string, count int) *taskRuntime {
 	e.runtimeMu.Lock()
 	defer e.runtimeMu.Unlock()
+	// 零值 Engine（单测/极端初始化路径）没有 runtimes 表：惰性建，避免写 nil map panic。
+	if e.runtimes == nil {
+		e.runtimes = make(map[string]*taskRuntime)
+	}
 	rt := e.runtimes[taskID]
 	if rt == nil {
 		ctx, cancel := context.WithCancel(parent)

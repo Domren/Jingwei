@@ -364,10 +364,13 @@ func (s *Server) toolQueryICP() actool.CoreTool {
 				res, err := s.icpQuery(ctx, company)
 				if err != nil {
 					firstErr = fmt.Sprintf("%v", err)
+					// 任务/对话里查过的企业同样要留痕，否则 ICP 页历史只剩 UI 查的那几条。
+					s.icpRecord(company, nil, nil, 0, "tool", taskID, err)
 					results = append(results, map[string]any{"company": company, "error": firstErr})
 					continue
 				}
 				domains, registered := s.icpPersistAssets(res, taskID)
+				s.icpRecord(company, res, domains, registered, "tool", taskID, nil)
 				item := map[string]any{
 					"company":    res.Company,
 					"total":      res.Total,
@@ -421,20 +424,12 @@ func (s *Server) icpQueryHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// 失败也留痕：页面上要能看到"这家查过、这次失败了、可以重试"，
 		// 而不是刷新之后连查过什么都找不到。
-		s.saveICPQueryRecord(&db.ICPQueryRecord{Company: company, Error: err.Error()})
+		s.icpRecord(company, nil, nil, 0, "ui", 0, err)
 		writeErr(w, 502, "ICP 备案查询失败: "+err.Error())
 		return
 	}
 	domains, registered := s.icpPersistAssets(res, 0)
-	var recJSON json.RawMessage
-	if b, mErr := json.Marshal(res.Records); mErr == nil {
-		recJSON = b
-	}
-	s.saveICPQueryRecord(&db.ICPQueryRecord{
-		Company: company, QueryName: res.Company, Total: res.Total,
-		NoRecord: res.Total == 0, Domains: domains, Registered: registered,
-		Records: recJSON, Note: res.Note,
-	})
+	s.icpRecord(company, res, domains, registered, "ui", 0, nil)
 	writeJSON(w, 200, map[string]any{
 		"company":    res.Company,
 		"total":      res.Total,
@@ -458,6 +453,99 @@ func (s *Server) saveICPQueryRecord(rec *db.ICPQueryRecord) {
 	if err := pg.SaveICPQuery(rec); err != nil {
 		log.Printf("[icp] 查询留痕失败: %v", err)
 	}
+}
+
+// icpRecord 把一次备案查询（成功或失败）留痕到 icp_queries，带上来源与任务号。
+//
+// 2026-12-08：此前只有 UI 的两个端点写留痕，任务预扫（icpSeedTargets）与对话工具
+// query_icp 只落资产、不写留痕——于是「任务里查了几百家企业，ICP 页历史一条没有」。
+// 现在四个入口（ui / tool / prescan / batch）统一走这里，库里是完整事实。
+func (s *Server) icpRecord(company string, res *icpquery.QueryResult, domains []string,
+	registered int, source string, taskID int64, qerr error) {
+	rec := &db.ICPQueryRecord{Company: company, Source: source, TaskID: taskID}
+	if qerr != nil {
+		rec.Error = qerr.Error()
+		s.saveICPQueryRecord(rec)
+		return
+	}
+	if res == nil {
+		return
+	}
+	rec.QueryName = res.Company
+	rec.Total = res.Total
+	rec.NoRecord = res.Total == 0
+	rec.Domains = domains
+	rec.Registered = registered
+	rec.Note = res.Note
+	if b, mErr := json.Marshal(res.Records); mErr == nil && len(res.Records) > 0 {
+		rec.Records = b
+	}
+	s.saveICPQueryRecord(rec)
+}
+
+// saveCaptchaScreenshot 把一张验证码截图写进 PG（上限 1 万张，超出覆盖最旧）。
+// 落库失败只记日志：截图是证据，不能因为它把查询/求解主流程拖垮。
+func (s *Server) saveCaptchaScreenshot(shot *db.CaptchaShot) {
+	if s == nil || s.m == nil || shot == nil || len(shot.Image) == 0 {
+		return
+	}
+	pg := s.m.PG()
+	if pg == nil {
+		return
+	}
+	id, dropped, err := pg.SaveCaptchaScreenshot(shot)
+	if err != nil {
+		log.Printf("[captcha] 截图入库失败(%s/%s): %v", shot.Source, shot.Company, err)
+		return
+	}
+	if dropped > 0 {
+		log.Printf("[captcha] 截图超出上限 %d 张，已覆盖最旧 %d 张（新 id=%d）",
+			db.CaptchaScreenshotCap, dropped, id)
+	}
+}
+
+// captchaShotsHandler GET /api/captcha/shots?limit=24&source=icp
+// 列出最近入库的验证码截图（元数据，不含图片字节）与库内总量。
+func (s *Server) captchaShotsHandler(w http.ResponseWriter, r *http.Request) {
+	if s.m == nil || s.m.PG() == nil {
+		writeErr(w, 503, "database unavailable")
+		return
+	}
+	limit := 24
+	if v := strings.TrimSpace(r.URL.Query().Get("limit")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	items, total, err := s.m.PG().ListCaptchaScreenshots(limit, strings.TrimSpace(r.URL.Query().Get("source")))
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"items": items, "total": total, "cap": db.CaptchaScreenshotCap, "limit": limit,
+	})
+}
+
+// captchaScreenshotHandler GET /api/captcha/shots/{id} → PNG 原图
+func (s *Server) captchaScreenshotHandler(w http.ResponseWriter, r *http.Request) {
+	if s.m == nil || s.m.PG() == nil {
+		writeErr(w, 503, "database unavailable")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "id 非法")
+		return
+	}
+	img, _, err := s.m.PG().GetCaptchaScreenshot(id)
+	if err != nil || len(img) == 0 {
+		writeErr(w, 404, "截图不存在")
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	_, _ = w.Write(img)
 }
 
 // icpQueriesHandler GET /api/icp/queries?page=1&page_size=50
@@ -549,20 +637,12 @@ func (s *Server) icpQueryBatchHandler(w http.ResponseWriter, r *http.Request) {
 		for _, c := range comps {
 			res, err := s.icpQuery(ctx, c)
 			if err != nil {
-				s.saveICPQueryRecord(&db.ICPQueryRecord{Company: c, Error: err.Error()})
+				s.icpRecord(c, nil, nil, 0, "batch", 0, err)
 				items = append(items, batchItem{Company: c, Error: err.Error()})
 				continue
 			}
 			domains, registered := s.icpPersistAssets(res, 0)
-			var recJSON json.RawMessage
-			if b, mErr := json.Marshal(res.Records); mErr == nil {
-				recJSON = b
-			}
-			s.saveICPQueryRecord(&db.ICPQueryRecord{
-				Company: c, QueryName: res.Company, Total: res.Total,
-				NoRecord: res.Total == 0, Domains: domains, Registered: registered,
-				Records: recJSON, Note: res.Note,
-			})
+			s.icpRecord(c, res, domains, registered, "batch", 0, nil)
 			items = append(items, batchItem{Company: c, Total: res.Total,
 				NoRecord: res.Total == 0, Domains: domains, Registered: registered})
 		}
@@ -574,7 +654,7 @@ func (s *Server) icpQueryBatchHandler(w http.ResponseWriter, r *http.Request) {
 	for _, c := range comps {
 		run := batch.Runs[c]
 		if run.Err != "" {
-			s.saveICPQueryRecord(&db.ICPQueryRecord{Company: c, Error: run.Err})
+			s.icpRecord(c, nil, nil, 0, "batch", 0, fmt.Errorf("%s", run.Err))
 			items = append(items, batchItem{Company: c, Error: "ICP 备案查询失败: " + run.Err})
 			continue
 		}
@@ -591,15 +671,7 @@ func (s *Server) icpQueryBatchHandler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		domains, registered := s.icpPersistAssets(res, 0)
-		var recJSON json.RawMessage
-		if b, mErr := json.Marshal(res.Records); mErr == nil {
-			recJSON = b
-		}
-		s.saveICPQueryRecord(&db.ICPQueryRecord{
-			Company: c, QueryName: res.Company, Total: res.Total,
-			NoRecord: res.Total == 0, Domains: domains, Registered: registered,
-			Records: recJSON, Note: res.Note,
-		})
+		s.icpRecord(c, res, domains, registered, "batch", 0, nil)
 		items = append(items, batchItem{Company: c, Total: res.Total,
 			NoRecord: res.Total == 0, Domains: domains, Registered: registered})
 	}
@@ -617,19 +689,22 @@ func (s *Server) icpSeedTargets(ctx context.Context, t *Task, text string) []see
 		return nil
 	}
 	var out []seedTarget
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	for _, name := range names {
 		res, err := s.icpQuery(ctx, name)
 		if err != nil {
 			log.Printf("[icp] task %s: 企业 %q 备案查询失败: %v", t.ID, name, err)
 			s.prescanLog(t, "prescan", fmt.Sprintf("ICP 备案查询（%s）失败: %v", name, err))
+			s.icpRecord(name, nil, nil, 0, "prescan", taskID, err)
 			continue
 		}
 		if res.Total == 0 {
 			s.prescanLog(t, "prescan", fmt.Sprintf("ICP 备案查询（%s）：未查询到备案（确认无备案，非查询失败）", name))
+			s.icpRecord(name, res, nil, 0, "prescan", taskID, nil)
 			continue
 		}
-		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-		domains, _ := s.icpPersistAssets(res, taskID)
+		domains, registered := s.icpPersistAssets(res, taskID)
+		s.icpRecord(name, res, domains, registered, "prescan", taskID, nil)
 		for _, d := range domains {
 			if net.ParseIP(d) != nil {
 				continue // IP 形态（备案里偶见）走目标解析即可
