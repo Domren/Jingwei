@@ -72,8 +72,13 @@ func TestBufferRecordsPerTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(req) != "a=1" {
-		t.Fatalf("请求正文应为 a=1，got %q", req)
+	// 落盘的是完整报文：请求行 + Host + 空行 + 正文，才能直接当证据快照重放。
+	text := string(req)
+	if !strings.Contains(text, "POST /admin/upload?dir=file HTTP/1.1") || !strings.Contains(text, "Host: target.local") {
+		t.Fatalf("请求报文不完整: %q", text)
+	}
+	if !strings.HasSuffix(text, "a=1") {
+		t.Fatalf("请求正文丢失: %q", text)
 	}
 	resp, err := b.ReadPacket(got[0], "response")
 	if err != nil {

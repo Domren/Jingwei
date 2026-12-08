@@ -13,14 +13,18 @@ import (
 	"strconv"
 	"unicode/utf8"
 
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Domren/jingwei/agent"
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/evidence"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 func (s *Server) evidenceStore() *evidence.Store {
-	return evidence.New(s.m.pg, s.m.traffic, filepath.Join(s.m.dir, "evidence"))
+	st := evidence.New(s.m.pg, s.m.traffic, filepath.Join(s.m.dir, "evidence"))
+	// 缓冲条目（buf: 前缀）需要由证据库提升为快照，否则「未走代理的请求」永远
+	// 进不了报告。
+	st.SetBuffer(s.m.trafficBuf)
+	return st
 }
 
 // Add only new optional properties; preserve edited descriptions, existing

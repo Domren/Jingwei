@@ -153,6 +153,9 @@ func (b *Buffer) Record(req *http.Request, resp *http.Response, err error) {
 	reqBody, reqTrunc := requestBody(req)
 	meta.ReqLen = int64(len(reqBody))
 	meta.ReqTruncated = reqTrunc
+	// 存的是**完整报文**（请求行+头+空行+正文），不是裸正文：缓冲里的候选要能
+	// 被直接提升为证据快照，报告里贴的就是这份字节。
+	reqPacket := buildRequestPacket(req, reqBody)
 	if resp != nil {
 		meta.Status = resp.StatusCode
 		meta.HasResponse = true
@@ -160,10 +163,11 @@ func (b *Buffer) Record(req *http.Request, resp *http.Response, err error) {
 	}
 	shard := shardName(task, session)
 	if resp != nil && resp.Body != nil {
-		resp.Body = &teeBody{src: resp.Body, buf: &bytes.Buffer{}, b: b, meta: meta, req: reqBody, shard: shard}
+		resp.Body = &teeBody{src: resp.Body, buf: &bytes.Buffer{}, b: b, meta: meta, req: reqPacket,
+			respHead: buildResponseHead(resp), shard: shard}
 		return
 	}
-	b.enqueue(job{meta: meta, req: reqBody, shard: shard})
+	b.enqueue(job{meta: meta, req: reqPacket, shard: shard})
 }
 
 func (b *Buffer) nextID() string {
@@ -243,6 +247,7 @@ type teeBody struct {
 	b         *Buffer
 	meta      EntryMeta
 	req       []byte
+	respHead  []byte
 	shard     string
 	truncated bool
 	once      sync.Once
@@ -278,9 +283,86 @@ func (t *teeBody) flush() {
 		t.meta.RespLen = int64(len(body))
 		t.meta.RespTruncated = t.truncated
 		t.meta.HasResponse = true
-		// 响应头在这里补：Record 时 body 还没读，写盘时状态码已在 meta 里。
-		t.b.enqueue(job{meta: t.meta, req: t.req, resp: body, shard: t.shard})
+		// 响应头在 Record 时已快照（body 未读，头早已确定），这里拼完整报文。
+		packet := append(append([]byte{}, t.respHead...), body...)
+		t.b.enqueue(job{meta: t.meta, req: t.req, resp: packet, shard: t.shard})
 	})
+}
+
+// ---- 报文拼装 ----
+
+// buildRequestPacket 按 HTTP/1.1 原始格式重建请求报文。
+//
+// 头顺序排序而不是按 map 随机序：同一请求两次落盘必须字节一致，否则「同一漏洞
+// 导出两次 sha 相同」就无从谈起（D1），排版差异也会让操作员怀疑报文被改过。
+func buildRequestPacket(req *http.Request, body []byte) []byte {
+	if req == nil {
+		return nil
+	}
+	proto := req.Proto
+	if proto == "" {
+		proto = "HTTP/1.1"
+	}
+	target := "/"
+	if req.URL != nil {
+		target = req.URL.RequestURI()
+		if target == "" {
+			target = "/"
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s %s\r\n", req.Method, target, proto)
+	host := req.Host
+	if host == "" && req.URL != nil {
+		host = req.URL.Host
+	}
+	if host != "" {
+		fmt.Fprintf(&b, "Host: %s\r\n", host)
+	}
+	for _, k := range sortedHeaderKeys(req.Header) {
+		if strings.EqualFold(k, "Host") {
+			continue
+		}
+		for _, v := range req.Header[k] {
+			fmt.Fprintf(&b, "%s: %s\r\n", k, v)
+		}
+	}
+	b.WriteString("\r\n")
+	packet := []byte(b.String())
+	return append(packet, body...)
+}
+
+// buildResponseHead 只建响应头：正文大小未知，等调用方读完再拼。
+func buildResponseHead(resp *http.Response) []byte {
+	if resp == nil {
+		return nil
+	}
+	proto := resp.Proto
+	if proto == "" {
+		proto = "HTTP/1.1"
+	}
+	status := resp.Status
+	if status == "" {
+		status = fmt.Sprintf("%d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s\r\n", proto, status)
+	for _, k := range sortedHeaderKeys(resp.Header) {
+		for _, v := range resp.Header[k] {
+			fmt.Fprintf(&b, "%s: %s\r\n", k, v)
+		}
+	}
+	b.WriteString("\r\n")
+	return []byte(b.String())
+}
+
+func sortedHeaderKeys(h http.Header) []string {
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // requestBody 复制请求正文。GetBody 由 net/http 在 body 可重放时自动设置；

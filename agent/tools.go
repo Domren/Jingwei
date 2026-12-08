@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Domren/jingwei/db"
-	"github.com/Domren/jingwei/report"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/Domren/jingwei/db"
+	"github.com/Domren/jingwei/report"
 )
 
 // compactIntents distills intents to {id, summary, state, asset_ids, parents,
@@ -1526,11 +1526,26 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			return actool.Errorf(fmt.Sprintf("已识别为 %s 协议漏洞，但本次没有 raw_request/raw_response，报告将无法逐字节重放。请保持 vulnclass/name/severity/summary/evidence 完全不变，重新调用 report_finding 并补上 protocol=%q、raw_request=本次真实发送的完整字节（逐字符保留 \\r\\n，例如 \"PING\\r\\n\")、raw_response=真实收到的完整字节（含 RESP 的 + - : $ * 前缀）。字节确实无法取得时传 no_raw_capture=true。本次调用未登记漏洞，不会产生重复记录。", strings.ToUpper(proto), proto)), nil
 		}
 		// An HTTP finding with no captured request is not reproducible: the report
-		// can only show prose. Reject it at the moment the worker still knows which
-		// traffic ids its own probes produced, with no_raw_capture as the honest
-		// escape hatch for conclusions never exercised against the target.
+		// can only show prose. Before rejecting it, look for the evidence (B2/C3):
+		// the request usually WAS sent — through a client the proxy never saw — so
+		// ask the traffic index and the task-window buffer for candidates and let
+		// the caller bind one, instead of failing outright.
 		if proto == "" && len(refs) == 0 && !a.NoRawCapture && findingTrafficBindingEnabled() {
-			return actool.Errorf("HTTP 漏洞必须能让人逐字节重放，本次没有携带任何流量证据（traffic_refs 与 evidence_hint_id 均为空）。请保持 vulnclass/name/severity/summary/evidence 不变：先用 traffic_search（指定 host）找出你本次真实发送的请求，用 traffic_get 核实响应确实支持该结论，再按复现顺序传 traffic_refs——存储型/盲打型要把提交请求和触发危害的那一次 GET 一起给出。代为上报（没有 traffic_search）时，直接把执行者报告中已给出的真实流量 ID 填进 traffic_refs，或用 evidence_hint_id 引用带引用的提示节点，不要丢弃引用后只交文字。只有从未实际发送过可复现请求（仅读源码/配置得出、目标不可达等）时才传 no_raw_capture=true，并在 evidence 写明原因。本次调用未登记漏洞，不会产生重复记录。"), nil
+			cands, note := t.findingCandidates(ctx, a.Reproduction)
+			if auto := autoBindCandidate(cands); auto != "" {
+				ref := db.TrafficRef{TrafficID: auto, Role: "proof", Note: "按资产地址与方法唯一匹配（平台反查，需人工复核）"}
+				a.TrafficRefs = append(a.TrafficRefs, ref)
+				refs = append(refs, ref)
+			} else if len(cands) > 0 {
+				return actool.Errorf(candidatePrompt(cands)), nil
+			} else {
+				return actool.Errorf("HTTP 漏洞必须能让人逐字节重放，本次没有携带任何流量证据（traffic_refs 与 evidence_hint_id 均为空）。" +
+					"平台也按资产地址反查了本次任务窗口，没有找到候选（" + note + "）。请保持 vulnclass/name/severity/summary/evidence 不变：" +
+					"先用 traffic_search（指定 host）找出你本次真实发送的请求，用 traffic_get 核实响应确实支持该结论，再按复现顺序传 traffic_refs——" +
+					"存储型/盲打型要把提交请求和触发危害的那一次 GET 一起给出。代为上报（没有 traffic_search）时，直接把执行者报告中已给出的真实流量 ID 填进 traffic_refs，" +
+					"或用 evidence_hint_id 引用带引用的提示节点，不要丢弃引用后只交文字。只有从未实际发送过可复现请求（仅读源码/配置得出、目标不可达等）时才传 no_raw_capture=true，并在 evidence 写明原因。" +
+					"本次调用未登记漏洞，不会产生重复记录。"), nil
+			}
 		}
 		name := strings.TrimSpace(a.Name)
 		if name == "" {

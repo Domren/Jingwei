@@ -14,11 +14,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Domren/jingwei/db"
+	"github.com/Domren/jingwei/internal/trafficbuf"
 	"github.com/Domren/jingwei/report"
 	"github.com/Domren/jingwei/traffic"
 )
@@ -26,7 +26,10 @@ import (
 type Store struct {
 	DB      *db.DB
 	Traffic *traffic.Traffic
-	Dir     string
+	// Buf 是任务窗口缓冲（可为 nil）：缓冲里的请求没走录制代理，需要单独提升
+	// 成证据快照，见 evidence/buffer.go。
+	Buf *trafficbuf.Buffer
+	Dir string
 }
 
 func New(pg *db.DB, tr *traffic.Traffic, dir string) *Store {
@@ -85,59 +88,13 @@ func (s *Store) SaveRawExchanges(ctx context.Context, findingID int64, exchanges
 	}
 	prepared := make([]db.PreparedTrafficEvidence, 0, len(exchanges))
 	for _, ex := range exchanges {
-		reqHead, reqBody := splitRawPacket(ex.Request)
-		respHead, respBody := splitRawPacket(ex.Response)
-		if reqHead == "" {
-			continue
-		}
-		reqHash, err := s.writeBody(bytes.NewReader([]byte(reqBody)), int64(len(reqBody)), "")
+		p, ok, err := s.prepareRawExchange(ctx, ex, "")
 		if err != nil {
 			return err
 		}
-		respHash, err := s.writeBody(bytes.NewReader([]byte(respBody)), int64(len(respBody)), "")
-		if err != nil {
-			return err
+		if ok {
+			prepared = append(prepared, p)
 		}
-		method, target := "GET", ""
-		if fields := strings.Fields(packetFirstLine(reqHead)); len(fields) >= 2 {
-			method, target = fields[0], fields[1]
-		}
-		u := target
-		if strings.HasPrefix(target, "/") {
-			if host := packetHeader(reqHead, "host"); host != "" {
-				u = "http://" + host + target
-			}
-		}
-		status := 0
-		if fields := strings.Fields(packetFirstLine(respHead)); len(fields) >= 2 {
-			status, _ = strconv.Atoi(fields[1])
-		}
-		role := strings.TrimSpace(ex.Role)
-		if role == "" {
-			role = "supporting"
-		}
-		captured := ex.CapturedAt
-		if captured == 0 {
-			captured = time.Now().Unix()
-		}
-		snap := db.TrafficEvidenceSnapshot{
-			CapturedAt:  captured,
-			URL:         u,
-			Method:      method,
-			Status:      status,
-			ContentType: packetHeader(respHead, "content-type"),
-			ReqHead:     reqHead,
-			RespHead:    respHead,
-			ReqHash:     reqHash,
-			RespHash:    respHash,
-			ReqLen:      int64(len(reqBody)),
-			RespLen:     int64(len(respBody)),
-		}.Normalize()
-		snap.ID = db.TrafficSnapshotID(snap)
-		prepared = append(prepared, db.PreparedTrafficEvidence{
-			Ref:      db.TrafficRef{Role: role, Note: strings.TrimSpace(ex.Note)},
-			Snapshot: snap,
-		})
 	}
 	if len(prepared) == 0 {
 		return nil
@@ -318,7 +275,7 @@ func joinRawPacket(head string, body []byte) string {
 	return head + "\r\n\r\n" + string(body)
 }
 
-func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) (out []db.PreparedTrafficEvidence, packet rawPacket, err error) {
+func (s *Store) prepare(ctx context.Context, taskID int64, refs []db.TrafficRef) (out []db.PreparedTrafficEvidence, packet rawPacket, err error) {
 	refs, err = db.NormalizeTrafficRefs(refs)
 	if err != nil {
 		return nil, rawPacket{}, err
@@ -327,11 +284,32 @@ func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) (out []db.Pre
 	if len(refs) == 0 {
 		return out, rawPacket{}, nil
 	}
-	ids := make([]string, len(refs))
 	byID := map[string]db.TrafficRef{}
-	for i, ref := range refs {
-		ids[i] = ref.TrafficID
+	for _, ref := range refs {
 		byID[ref.TrafficID] = ref
+	}
+	// 缓冲条目（buf: 前缀）不在流量索引里，先就地提升为快照，其余交给代理索引。
+	var bufPacket rawPacket
+	ids := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if !IsBufferRef(ref.TrafficID) || s.Buf == nil {
+			ids = append(ids, ref.TrafficID)
+			continue
+		}
+		p, ex, ok, err := s.prepareBufferRef(ctx, taskID, ref)
+		if err != nil {
+			return nil, rawPacket{}, err
+		}
+		if !ok {
+			return nil, rawPacket{}, fmt.Errorf("缓冲记录 %s 不存在（可能已随任务清理）", ref.TrafficID)
+		}
+		out = append(out, p)
+		if strings.EqualFold(p.Ref.Role, "proof") && bufPacket.Request == "" {
+			bufPacket = rawPacket{Request: ex.Request, Response: ex.Response}
+		}
+	}
+	if len(ids) == 0 {
+		return out, bufPacket, nil
 	}
 	primary := primaryTrafficRef(refs)
 	var primaryHead, primaryRespHead string
@@ -370,6 +348,9 @@ func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) (out []db.Pre
 		Request:  joinRawPacket(primaryHead, reqBody.buf.Bytes()),
 		Response: joinRawPacket(primaryRespHead, respBody.buf.Bytes()),
 	}
+	if packet.Request == "" && bufPacket.Request != "" {
+		packet = bufPacket
+	}
 	return out, packet, nil
 }
 
@@ -378,7 +359,7 @@ func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.
 		if err := db.LockTaskEvidenceTx(tx, in.TaskID); err != nil {
 			return err
 		}
-		prepared, packet, err := s.prepare(ctx, refs)
+		prepared, packet, err := s.prepare(ctx, in.TaskID, refs)
 		if err != nil {
 			return err
 		}
@@ -427,11 +408,14 @@ func reportPacketText(s string) string {
 }
 
 func (s *Store) Bind(ctx context.Context, findingID int64, refs []db.TrafficRef) (out *db.FindingTraffic, err error) {
+	var taskID int64
+	// 缓冲条目按任务窗口定位，绑定前先取该漏洞所属任务（找不到就只按代理索引解析）。
+	_ = s.DB.QueryRowContext(ctx, "SELECT COALESCE(task_id,0) FROM findings WHERE id=$1", findingID).Scan(&taskID)
 	err = s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		if err := db.LockFindingEvidenceTx(tx, findingID, nil); err != nil {
 			return err
 		}
-		prepared, packet, err := s.prepare(ctx, refs)
+		prepared, packet, err := s.prepare(ctx, taskID, refs)
 		if err != nil {
 			return err
 		}
