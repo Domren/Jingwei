@@ -242,13 +242,18 @@ func syncFindingAssetsTx(tx *sql.Tx, findingID int64, assetIDs []int64, assetURL
 	}
 	primary := sql.NullInt64{}
 	if assetURL != "" {
-		// 用 host:port 前缀匹配资产地址；取不到就不标 primary，不猜。
+		// 用 host 匹配资产的 ip/domain 列（assets 没有 address 列，只有 url/ip/domain，
+		// url 带 scheme 与路径、ip/domain 是纯 host）。取不到就不标 primary，不猜。
 		h := strings.TrimPrefix(strings.TrimPrefix(assetURL, "https://"), "http://")
 		if i := strings.IndexByte(h, '/'); i >= 0 {
 			h = h[:i]
 		}
+		// 端口单独拆：assetURL 是 host[:port]/path，ip/domain 列只存 host 不带端口。
+		if i := strings.IndexByte(h, ':'); i >= 0 {
+			h = h[:i]
+		}
 		var primaryID int64
-		if err := tx.QueryRow(`SELECT id FROM assets WHERE address=$1 OR address LIKE $1 || '/%' ORDER BY id LIMIT 1`, h).Scan(&primaryID); err == nil {
+		if err := tx.QueryRow(`SELECT id FROM assets WHERE (ip=$1 OR domain=$1) ORDER BY id LIMIT 1`, h).Scan(&primaryID); err == nil {
 			if containsID(assetIDs, primaryID) {
 				primary = sql.NullInt64{Int64: primaryID, Valid: true}
 			}
