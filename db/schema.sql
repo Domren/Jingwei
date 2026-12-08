@@ -2483,3 +2483,17 @@ CREATE INDEX IF NOT EXISTS asset_fingerprints_product_idx ON asset_fingerprints 
 -- S2：POC 模板版本过滤（为空表示不限版本，兼容已有模板）
 ALTER TABLE poc_templates ADD COLUMN IF NOT EXISTS version_min TEXT NOT NULL DEFAULT '';
 ALTER TABLE poc_templates ADD COLUMN IF NOT EXISTS version_max TEXT NOT NULL DEFAULT '';
+
+-- 大对象元数据：字节在 data/blobs/<hash[:2]>/<hash>.bin，这里只留指针。
+-- 为什么不在库里存 bytea：单条 >100KB 的静态字节会把 pg_dump、WAL、列表查询
+-- 一起拖慢，而它们从不出现在任何 WHERE 里（只按 hash 取整份）。
+-- ref_count 归零即回收；读取时若文件缺失必须显式报错（页面显示「文件缺失」），
+-- 不能静默返回空——否则报告「看起来还在」，直到有人点下载才发现没了。
+CREATE TABLE IF NOT EXISTS blob_objects (
+    hash       TEXT PRIMARY KEY,
+    size       BIGINT NOT NULL,
+    mime       TEXT NOT NULL DEFAULT '',
+    ref_count  INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_blob_objects_created ON blob_objects(created_at);
