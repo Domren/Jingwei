@@ -346,6 +346,12 @@ type RecordFindingInput struct {
 	// steps are resolved onto the bound snapshots inside the recording
 	// transaction, so the report can print each step next to its own packet.
 	Reproduction *Reproduction
+	// EvidenceVerdict 是准入判定的三档结论（verified/unverified/refuted），由
+	// 证据层在拿到证明报文后判定（verdict.AssessFinding）。db 只负责存，
+	// 不自己判——判定要用响应正文，正文不在数据库里。
+	EvidenceVerdict string
+	// EvidenceVerdictReason 是判定说明（缺什么/为什么排除），附录直接引用。
+	EvidenceVerdictReason string
 }
 
 // storeRawPacketsTx writes agent-supplied raw protocol bytes onto a finding.
@@ -478,8 +484,8 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		assets = []int64{}
 	}
 	raw, _ := json.Marshal(assets)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,dedupe_key,cvss,confidence)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,NULLIF($10,''),$11,$12) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), identity, in.CVSS, NormalizeFindingConfidence(in.Confidence)).Scan(&out.FindingID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,dedupe_key,cvss,confidence,evidence_verdict,evidence_verdict_reason)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,NULLIF($10,''),$11,$12,$13,$14) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), identity, in.CVSS, NormalizeFindingConfidence(in.Confidence), in.EvidenceVerdict, in.EvidenceVerdictReason).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	if _, err := storeRawPacketsTx(tx, out.FindingID, in); err != nil {
@@ -742,6 +748,13 @@ func mergeAgentFindingTx(ctx context.Context, tx *sql.Tx, findingID, nodeID int6
 	}
 	if err := writeDossierTx(tx, findingID, in, prepared, dossierAssetURL(in, prepared), traffic.Bindings); err != nil {
 		return nil, err
+	}
+	// 合并时以最新一次判定为准：新一轮证据更全（补绑了 proof），旧的 unverified
+	// 不该盖住新的 verified；反向也一样，出现截断证据要能降级。
+	if strings.TrimSpace(in.EvidenceVerdict) != "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE findings SET evidence_verdict=$2, evidence_verdict_reason=$3 WHERE id=$1`, findingID, in.EvidenceVerdict, in.EvidenceVerdictReason); err != nil {
+			return nil, err
+		}
 	}
 	return &RecordedFinding{FindingID: findingID, NodeID: nodeID, Traffic: traffic}, nil
 }

@@ -1209,6 +1209,12 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS severity_source TEXT NOT NULL DEFA
 -- dossier_state：complete（步骤+参数来源+报文齐全）/ partial（缺项，报告列缺口）/ legacy（历史待补录）。
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS dossier_state TEXT NOT NULL DEFAULT 'legacy';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS dossier_version BIGINT NOT NULL DEFAULT 0;
+-- evidence_verdict：准入判定的三档结论（verified/unverified/refuted）。报告正文只收
+-- verified，附录列出其余并写明缺什么。空值=尚未判定（存量数据），按 legacy 处理。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS evidence_verdict TEXT NOT NULL DEFAULT '';
+-- evidence_verdict_reason：判定说明（缺什么/为什么排除），附录直接引用这行文字，
+-- 不在导出时重新推——重推会引入第二套口径。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS evidence_verdict_reason TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_findings_company ON findings(company_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_url ON findings(lower(asset_url));
 

@@ -53,10 +53,14 @@ type DBFinding struct {
 	// DossierState/DossierVersion 是档案完整度与版本（complete/partial/legacy）。
 	DossierState   string
 	DossierVersion int64
-	Report         string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
-	HTTPRequest    string // 原始 HTTP 请求报文;扫描/深度利用/自定义请求产生
-	HTTPResponse   string // 原始 HTTP 响应报文
-	CreatedAt      time.Time
+	// EvidenceVerdict 是准入判定结论：verified 进正文，unverified/refuted 进附录。
+	EvidenceVerdict string
+	// EvidenceVerdictReason 是判定说明（缺什么/为什么排除），附录直接引用。
+	EvidenceVerdictReason string
+	Report                string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
+	HTTPRequest           string // 原始 HTTP 请求报文;扫描/深度利用/自定义请求产生
+	HTTPResponse          string // 原始 HTTP 响应报文
+	CreatedAt             time.Time
 	// Confidence 是执行结果的置信度：observed 亲眼观测到（默认）/ inferred 由回显推断
 	// （例如 WAF 改写后的回显）/ failed 执行失败无结果。报告正文只引用 observed。
 	Confidence      string
@@ -261,7 +265,8 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.n
  COALESCE(f.reproduction::text, ''), COALESCE(f.dedupe_key, ''),
  COALESCE(f.confidence, 'observed'),
  COALESCE(f.asset_url, ''), f.company_id, COALESCE(f.severity_source, 'template'),
- COALESCE(f.dossier_state, 'legacy'), COALESCE(f.dossier_version, 0)`
+ COALESCE(f.dossier_state, 'legacy'), COALESCE(f.dossier_version, 0),
+ COALESCE(f.evidence_verdict, ''), COALESCE(f.evidence_verdict_reason, '')`
 
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
@@ -278,7 +283,7 @@ func scanFindings(rows interface {
 		var companyID sql.NullInt64
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &cvss, &f.TrafficCount, &reproText, &f.DedupeKey, &f.Confidence,
-			&f.AssetURL, &companyID, &f.SeveritySource, &f.DossierState, &f.DossierVersion); err != nil {
+			&f.AssetURL, &companyID, &f.SeveritySource, &f.DossierState, &f.DossierVersion, &f.EvidenceVerdict, &f.EvidenceVerdictReason); err != nil {
 			return nil, err
 		}
 		if companyID.Valid {
@@ -952,7 +957,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
 		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &cvss, &f.TrafficCount, &reproText, &f.DedupeKey, &f.Confidence,
-		&f.AssetURL, &companyID, &f.SeveritySource, &f.DossierState, &f.DossierVersion,
+		&f.AssetURL, &companyID, &f.SeveritySource, &f.DossierState, &f.DossierVersion, &f.EvidenceVerdict, &f.EvidenceVerdictReason,
 		&f.Report, &f.HTTPRequest, &f.HTTPResponse)
 	if companyID.Valid {
 		f.CompanyID = &companyID.Int64

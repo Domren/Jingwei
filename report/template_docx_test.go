@@ -29,7 +29,8 @@ func TestVulnNameOnlyAndURLDeduplication(t *testing.T) {
 func TestRenderTemplateDOCX(t *testing.T) {
 	fs := []*db.DBFinding{
 		{ID: 1, Name: "SQL 注入", VulnClass: "sqli", Severity: "critical",
-			Summary: "参数 id 直接拼接进 SQL", Report: "## SQL 注入\n参数 id 未过滤。",
+			EvidenceVerdict: "verified",
+			Summary:         "参数 id 直接拼接进 SQL", Report: "## SQL 注入\n参数 id 未过滤。",
 			HTTPRequest: "GET /a?id=1 HTTP/1.1\nHost: x.com", HTTPResponse: "HTTP/1.1 200 OK",
 			Confidence: "observed",
 			TrafficBindings: []db.FindingTrafficBinding{{
@@ -40,9 +41,11 @@ func TestRenderTemplateDOCX(t *testing.T) {
 				Expected: "200", Proves: "参数 id 被直接拼接进 SQL",
 			}}}},
 		{ID: 2, Name: "命令注入", VulnClass: "rce", Severity: "high",
-			Summary: "ping 参数可执行命令", Report: "## 命令注入", Confidence: "observed"},
+			EvidenceVerdict: "verified",
+			Summary:         "ping 参数可执行命令", Report: "## 命令注入", Confidence: "observed"},
 		{ID: 3, Name: "XSS", VulnClass: "xss", Severity: "medium",
-			Summary: "反射型跨站", Report: "## 反射型 XSS", Confidence: "observed"},
+			EvidenceVerdict: "verified",
+			Summary:         "反射型跨站", Report: "## 反射型 XSS", Confidence: "observed"},
 	}
 	out, err := RenderTemplateDOCX(DefaultTemplateDOCX, TemplateDOCXInput{
 		ReportName: "测试报告", GeneratedAt: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC), Findings: fs,
@@ -193,7 +196,7 @@ func TestStepPacketsReplaceSummary(t *testing.T) {
 	rawReq := "GET /a HTTP/1.1\nHost: x.com"
 	rawResp := "HTTP/1.1 500 Internal Server Error\nContent-Type: text/html\n\n<html>boom</html>"
 	f := &db.DBFinding{
-		ID: 1, Name: "配置泄露", Severity: "medium", Summary: "泄露配置",
+		ID: 1, Name: "配置泄露", Severity: "medium", EvidenceVerdict: "verified", Summary: "泄露配置",
 		HTTPRequest: rawReq, HTTPResponse: rawResp,
 		TrafficBindings: []db.FindingTrafficBinding{{
 			ID: 1, Snapshot: db.TrafficEvidenceSnapshot{URL: "https://x.com/a", Method: "GET", Status: 500},
@@ -231,7 +234,7 @@ func TestStepPacketsReplaceSummary(t *testing.T) {
 
 	// 无原始报文时：保留请求、标注响应缺失，不写摘要。
 	f2 := &db.DBFinding{
-		ID: 2, Name: "对照步骤", Severity: "low", Summary: "对照",
+		ID: 2, Name: "对照步骤", Severity: "low", EvidenceVerdict: "verified", Summary: "对照",
 		Reproduction: &db.Reproduction{Steps: []db.ReproStep{{
 			Request: "GET /b HTTP/1.1\nHost: x.com", Response: "HTTP/1.1 302 Found（强制认证）",
 			Proves: "对照证明",
@@ -278,7 +281,7 @@ func TestRenderFallsBackWhenTemplateIncomplete(t *testing.T) {
 	out, err := RenderTemplateDOCX(broken, TemplateDOCXInput{
 		GeneratedAt: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC),
 		Findings: []*db.DBFinding{{
-			ID: 1, Name: "SQL 注入", Severity: "high", Summary: "参数 id 可注入",
+			ID: 1, Name: "SQL 注入", Severity: "high", EvidenceVerdict: "verified", Summary: "参数 id 可注入",
 			Reproduction: &db.Reproduction{Steps: []db.ReproStep{{
 				Request: "GET /a?id=1 HTTP/1.1\nHost: x.com", Response: "HTTP/1.1 200 OK",
 			}}},
@@ -296,5 +299,65 @@ func TestRenderFallsBackWhenTemplateIncomplete(t *testing.T) {
 	}
 	if !strings.Contains(doc, "Consolas") {
 		t.Fatal("fallback did not render step cards")
+	}
+}
+
+// C4 死约束：正文只收「验证通过」的发现，其余一律进附录且写明缺口，
+// 正文里不得出现未通过校验的条目。
+func TestUnverifiedFindingsGoToAppendix(t *testing.T) {
+	verified := &db.DBFinding{
+		ID: 1, Name: "SQL 注入", Severity: "high", Summary: "参数 id 可注入",
+		EvidenceVerdict: "verified", EvidenceVerdictReason: "报文回显数据库报错",
+		Reproduction: &db.Reproduction{Steps: []db.ReproStep{{
+			Request: "GET /a?id=1 HTTP/1.1\nHost: x.com", Response: "HTTP/1.1 200 OK",
+			Proves: "参数 id 被拼接进 SQL",
+		}}},
+	}
+	unverified := &db.DBFinding{
+		ID: 2, Name: "疑似越权", Severity: "medium", Summary: "换个账号能看别人的单",
+		EvidenceVerdict:       "unverified",
+		EvidenceVerdictReason: "缺少第二个账号的对照报文",
+	}
+	refuted := &db.DBFinding{
+		ID: 3, Name: "疑似目录穿越", Severity: "low", Summary: "路径里带 .. 无回显",
+		EvidenceVerdict: "refuted", EvidenceVerdictReason: "响应为 404，未读到目标文件",
+	}
+	legacy := &db.DBFinding{ID: 4, Name: "存量条目", Severity: "low", Summary: "历史数据"}
+
+	out, err := RenderTemplateDOCX(DefaultTemplateDOCX, TemplateDOCXInput{
+		GeneratedAt: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC),
+		Findings:    []*db.DBFinding{verified, unverified, refuted, legacy},
+	})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	doc := documentXMLOf(t, out)
+	idx := strings.Index(doc, "附录 A")
+	if idx < 0 {
+		t.Fatal("appendix heading missing")
+	}
+	body, appendix := doc[:idx], doc[idx:]
+	if !strings.Contains(body, "SQL 注入") {
+		t.Fatal("verified finding missing from body")
+	}
+	for _, name := range []string{"疑似越权", "疑似目录穿越", "存量条目"} {
+		if strings.Contains(body, name) {
+			t.Errorf("%s leaked into body", name)
+		}
+		if !strings.Contains(appendix, name) {
+			t.Errorf("%s missing from appendix", name)
+		}
+	}
+	for _, want := range []string{"缺少第二个账号的对照报文", "已排除", "未判定（存量）"} {
+		if !strings.Contains(appendix, want) {
+			t.Errorf("appendix missing %q", want)
+		}
+	}
+	if hasPlaceholderResidue(out) {
+		t.Fatal("appendix output contains placeholder residue")
+	}
+	// 正文小节编号只按正文条目走，附录不得占用漏洞编号。
+	if strings.Contains(body, "2.2 ") {
+		t.Error("body contains a second vuln section for non-verified findings")
 	}
 }

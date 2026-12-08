@@ -377,6 +377,9 @@ func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.
 				in.RawResponse = packet.Response
 			}
 		}
+		// 准入判定（C1/C2）：用证明报文的响应正文对照该类最小证实标准。
+		// 必须在事务内算：判定结果与漏洞行要么一起落库，要么都不落。
+		in.EvidenceVerdict, in.EvidenceVerdictReason = s.assessVerdict(in, prepared, packet)
 		out, err = db.RecordFindingTx(ctx, tx, in, prepared)
 		return err
 	})

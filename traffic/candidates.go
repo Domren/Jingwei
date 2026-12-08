@@ -21,7 +21,7 @@ type Candidate struct {
 	TS       int64  `json:"ts"`
 	ReqLen   int64  `json:"req_len"`
 	RespLen  int64  `json:"resp_len"`
-	Match    string `json:"match"` // exact=方法与路径都一致 prefix=路径前缀 url=URL 子串
+	Match    string `json:"match"`  // exact=方法与路径都一致 prefix=路径前缀 url=URL 子串
 	SourceOf string `json:"source"` // proxy=录制代理 buffer=任务窗口缓冲
 }
 

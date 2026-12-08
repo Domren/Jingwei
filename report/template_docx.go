@@ -424,6 +424,71 @@ func docxCellParagraph(text string) string {
 		`</w:rPr><w:t xml:space="preserve">` + docxEscape(text) + `</w:t></w:r></w:p>`
 }
 
+// docxAppendix 渲染「未通过校验的发现」附录。
+//
+// 每条只写三件事：是什么、地址、为什么没进正文。不写利用细节——附录的作用是
+// 让读者知道「还有这些没定论」，不是给一份不可复现的操作指南。
+func docxAppendix(items []*db.DBFinding) string {
+	if len(items) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(docxHeadingParagraph("附录 A 未通过准入校验的发现（不构成交付结论）"))
+	b.WriteString(docxSmallLabel("以下发现缺少可交付的证据，未纳入正文。处理建议：补齐证明报文后重新导出，或标记为误报。"))
+	rows := make([][]string, 0, len(items))
+	for _, f := range items {
+		verdictLabel := "未验证"
+		if f.EvidenceVerdict == "refuted" {
+			verdictLabel = "已排除"
+		} else if f.EvidenceVerdict == "" {
+			verdictLabel = "未判定（存量）"
+		}
+		reason := strings.TrimSpace(f.EvidenceVerdictReason)
+		if reason == "" {
+			reason = "缺少可重放的证明报文"
+		}
+		rows = append(rows, []string{
+			vulnNameOnly(f),
+			templateSeverityLabel(f.Severity),
+			f.AssetURL,
+			verdictLabel + "：" + reason,
+		})
+	}
+	b.WriteString(docxTable([]string{"发现", "等级", "地址", "结论与缺口"}, rows, []int{2200, 700, 2300, 3100}))
+	return b.String()
+}
+
+// docxHeadingParagraph 渲染一个加粗小标题段落（附录用）。
+func docxHeadingParagraph(text string) string {
+	rPr := `<w:rFonts w:ascii="微软雅黑" w:hAnsi="微软雅黑" w:eastAsia="微软雅黑"/><w:b/>` +
+		`<w:color w:val="262626"/><w:sz w:val="22"/><w:szCs w:val="22"/>`
+	return `<w:p><w:pPr><w:spacing w:before="260" w:after="80" w:line="240" w:lineRule="auto"/><w:rPr>` +
+		rPr + `</w:rPr></w:pPr><w:r><w:rPr>` + rPr +
+		`</w:rPr><w:t xml:space="preserve">` + docxEscape(text) + `</w:t></w:r></w:p>`
+}
+
+// insertBeforeParagraphText 把 xml 插到「文字等于 marker 的段落」之前。
+func insertBeforeParagraphText(doc, marker, xml string) string {
+	token := "<w:t>" + marker + "</w:t>"
+	i := strings.Index(doc, token)
+	if i < 0 {
+		// 有些模板带 xml:space 等属性，退化到宽松匹配。
+		if j := strings.Index(doc, ">"+marker+"</w:t>"); j >= 0 {
+			i = j + 1
+		} else {
+			return doc
+		}
+	}
+	para := strings.LastIndex(doc[:i], "<w:p ")
+	if p2 := strings.LastIndex(doc[:i], "<w:p>"); p2 > para {
+		para = p2
+	}
+	if para < 0 {
+		return doc
+	}
+	return doc[:para] + xml + doc[para:]
+}
+
 // docxTable 渲染一张固定列宽的边框表格。
 //
 // 参数来源表要求排版确定：同一份数据两次导出必须逐字节一致（D1），所以列宽、
@@ -1033,8 +1098,19 @@ func renderTemplateDOCXOnce(template []byte, in TemplateDOCXInput) ([]byte, erro
 
 	// 2) Summary table: 涉及漏洞 = name only; 系统URL = concrete URL links;
 	//    威胁等级 = counts. HostLines are intentionally ignored.
-	items := append([]*db.DBFinding(nil), in.Findings...)
-	sortFindingsForExport(items)
+	all := append([]*db.DBFinding(nil), in.Findings...)
+	sortFindingsForExport(all)
+	// C4：正文只收通过准入校验的漏洞；其余进附录并写明缺什么。
+	// legacy（存量、未判定）同样进附录——「没判过」不等于「验证过」。
+	items := make([]*db.DBFinding, 0, len(all))
+	var appendix []*db.DBFinding
+	for _, f := range all {
+		if f.EvidenceVerdict == "verified" {
+			items = append(items, f)
+			continue
+		}
+		appendix = append(appendix, f)
+	}
 	sevCounts := map[string]int{}
 	for _, f := range items {
 		sevCounts[strings.ToLower(strings.TrimSpace(f.Severity))]++
@@ -1122,6 +1198,12 @@ func renderTemplateDOCXOnce(template []byte, in TemplateDOCXInput) ([]byte, erro
 			rebuilt.WriteString(replaceTextExact(block, "2.1 XX漏洞", "2.1 暂无漏洞"))
 		}
 		doc = doc[:paraStart] + rebuilt.String() + doc[paraEnd:]
+	}
+	// C4 附录段：未通过准入校验的发现单列，写明结论与缺口。
+	// 为什么不塞进正文：正文是要客户照着复现的，混进「未验证」就等于让报告
+	// 自己承认有不可复现的结论——那比少写一条更伤。
+	if xml := docxAppendix(appendix); xml != "" {
+		doc = insertBeforeParagraphText(doc, "2.2 XX漏洞", xml)
 	}
 	// Drop the trailing "2.2 XX漏洞" placeholder paragraph.
 	doc = removeParagraphsWithText(doc, "2.2 XX漏洞")
