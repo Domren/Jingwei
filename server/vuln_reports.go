@@ -273,6 +273,19 @@ func (s *Server) resolveReportTemplate(rep *db.VulnReport) ([]byte, error) {
 	return data, nil
 }
 
+// reportGeneratedAt 报告日期固定为「报告创建时刻」（本地时区、精确到秒）。
+//
+// 不能用导出时刻：同一份报告导出十次就是十个日期、十份字节、十个 hash，
+// 报告就不再是「同一输入同一字节」的可复核交付物。取名也共用这个时间，
+// 让「文件名里的日期」与「文档里的日期」永远一致。
+func reportGeneratedAt(rep *db.VulnReport) time.Time {
+	at := rep.CreatedAt
+	if at.IsZero() {
+		at = time.Now()
+	}
+	return at.In(report.ReportLocation()).Truncate(time.Second)
+}
+
 // renderVulnReportDOCX renders one report to DOCX bytes, reusing the same
 // evidence pipeline as the 发现页导出 so URLs and steps come from real traffic.
 func (s *Server) renderVulnReportDOCX(ctx context.Context, rep *db.VulnReport) ([]byte, error) {
@@ -303,7 +316,7 @@ func (s *Server) renderVulnReportDOCX(ctx context.Context, rep *db.VulnReport) (
 		hydrateFindingRawHTTP(fs, stage)
 	}
 	out, err := report.RenderTemplateDOCX(tplData, report.TemplateDOCXInput{
-		ReportName: rep.Name, GeneratedAt: report.Now(), Findings: fs,
+		ReportName: rep.Name, GeneratedAt: reportGeneratedAt(rep), Findings: fs,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("生成报告失败: %w", err)
@@ -329,7 +342,7 @@ func (s *Server) exportVulnReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-	w.Header().Set("Content-Disposition", contentDisposition(reportDocxFilename(rep, report.Now(), 1), "report.docx"))
+	w.Header().Set("Content-Disposition", contentDisposition(reportDocxFilename(rep, reportGeneratedAt(rep), 1), "report.docx"))
 	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
 	w.WriteHeader(200)
 	_, _ = w.Write(out)

@@ -23,7 +23,12 @@ func sortFindingsForExport(fs []*db.DBFinding) {
 		if ri != rj {
 			return ri < rj // sevRank 越小越严重
 		}
-		return fs[i].CreatedAt.After(fs[j].CreatedAt)
+		if !fs[i].CreatedAt.Equal(fs[j].CreatedAt) {
+			return fs[i].CreatedAt.After(fs[j].CreatedAt)
+		}
+		// 同等级同时刻（合并/补录常见）必须有稳定兜底，否则排序结果随输入顺序漂移，
+		// 报告字节也就跟着漂移。
+		return fs[i].ID < fs[j].ID
 	})
 }
 

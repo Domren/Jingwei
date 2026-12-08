@@ -1211,19 +1211,30 @@ func renderTemplateDOCXOnce(template []byte, in TemplateDOCXInput) ([]byte, erro
 	doc = removeParagraphsWithText(doc, "截图")
 
 	// 4) Repack, preserving every other part of the template byte-for-byte.
+	return repackDOCX(zr, map[string][]byte{"word/document.xml": []byte(doc)})
+}
+
+// repackDOCX 重打包 DOCX，替换 map 里点名的条目，其余条目按模板原始 header
+// 原样写回。
+//
+// 为什么不用 zw.Create(name)：那会给每个条目盖上 time.Now()，同一份报告导出
+// 两次字节就不同，sha256 也不同。报告是交付物，必须「同一输入同一字节」——
+// 否则无法用 hash 证明两份报告内容一致，也无法按 hash 去重留档。
+func repackDOCX(zr *zip.Reader, replace map[string][]byte) ([]byte, error) {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	for _, f := range zr.File {
-		w, err := zw.Create(f.Name)
+		hdr := f.FileHeader // 值拷贝：时间戳、压缩方式、外部属性全部沿用模板
+		w, err := zw.CreateHeader(&hdr)
 		if err != nil {
 			return nil, err
 		}
-		data, err := readZipFile(f)
-		if err != nil {
-			return nil, err
-		}
-		if f.Name == "word/document.xml" {
-			data = []byte(doc)
+		data, ok := replace[f.Name]
+		if !ok {
+			data, err = readZipFile(f)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if _, err := w.Write(data); err != nil {
 			return nil, err
