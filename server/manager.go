@@ -252,6 +252,11 @@ type Manager struct {
 	// their in-memory mirrors. lifecycleMu makes snapshots race-free, but without
 	// this outer write lock an older request could commit first and publish last.
 	taskStateMu sync.Mutex
+	// dynamicConc 是可选的动态并发上限（如「存活 LLM × 2」）。返回 ok=false 时回落到
+	// settings 里的静态 task_concurrency_limit。用独立锁：它每几秒被调度器调用，
+	// 不该与任务表锁互相等待。
+	concFnMu    sync.RWMutex
+	dynamicConc func() (int, bool)
 	mu          sync.RWMutex
 	tasks       map[string]*Task
 	active      string
@@ -339,6 +344,14 @@ func (m *Manager) ConcurrencyLimit() (enabled bool, limit int) {
 	if configured && strings.TrimSpace(on) != "true" {
 		return false, 0
 	}
+	// 动态口径优先（比如「一个存活 LLM 供两个任务」）。0 是合法值：所有 LLM 都失效时
+	// 一个任务也不该跑，全部排队等 LLM 恢复。
+	if n, ok := m.dynamicConcurrencyLimit(); ok {
+		if n < 0 {
+			n = 0
+		}
+		return true, n
+	}
 	limit = defaultConcurrencyLimit
 	if v, ok, _ := m.pg.GetSetting(settingConcurrencyLimit); ok {
 		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 1 {
@@ -346,6 +359,25 @@ func (m *Manager) ConcurrencyLimit() (enabled bool, limit int) {
 		}
 	}
 	return true, limit
+}
+
+// SetDynamicConcurrencyLimit installs a dynamic concurrency cap (e.g. live LLMs × 2).
+// Passing nil restores the static settings-based cap. The callback may return
+// ok=false to fall back for that call (e.g. DB temporarily unavailable).
+func (m *Manager) SetDynamicConcurrencyLimit(fn func() (int, bool)) {
+	m.concFnMu.Lock()
+	m.dynamicConc = fn
+	m.concFnMu.Unlock()
+}
+
+func (m *Manager) dynamicConcurrencyLimit() (int, bool) {
+	m.concFnMu.RLock()
+	fn := m.dynamicConc
+	m.concFnMu.RUnlock()
+	if fn == nil {
+		return 0, false
+	}
+	return fn()
 }
 
 // SetConcurrency persists the running-task concurrency cap. limit<1 is clamped to 1.

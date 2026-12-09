@@ -149,6 +149,9 @@ type Server struct {
 	// learned about which backends are out of credit / rate-limited.
 	llmHealth *llmpool.Registry
 
+	// liveCap 缓存「存活 LLM × 2」的并发口径，避免每次准入都查库遍历配置。
+	liveCap liveCapCache
+
 	// Explicit task chains use one task-scoped dynamic provider shared by goals,
 	// planner, workers, and the main agent. Bundles are stable; their runtime reads
 	// the persisted current profile at every new LLM call.
@@ -211,6 +214,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
 		tunnels: newTunnelBudget()}
 	s.resourceMgr = newResourceManager(s)
+	// 并发口径：一个存活 LLM 供两个任务。LLM 失效 → 槽位减少、任务排队；
+	// 恢复 → 槽位回来，调度器下一 tick（5s）按 FIFO 补位。
+	m.SetDynamicConcurrencyLimit(s.liveLLMCapacity)
 	s.initSideQuestions()
 	if m.pg != nil {
 		if err := s.basicAuth.load(m.pg); err != nil {
@@ -4183,9 +4189,12 @@ func (s *Server) settingsPayload() map[string]any {
 	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
 	concOn, concLimit := s.m.ConcurrencyLimit()
-	if concLimit == 0 {
-		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
+	if !concOn {
+		concLimit = defaultConcurrencyLimit // 关闭时回显一个合理默认值给 UI
 	}
+	// 动态口径（一个存活 LLM 供两个任务）：limit=0 是真实状态（所有 LLM 都失效，
+	// 全部排队），必须如实回显，不能像关闭那样盖成默认值。
+	concLive := s.liveLLMStats()
 	tunnelOn, tunnelTaskLimit, tunnelReqLimit, tunnelAnyProxy := s.tunnelSettings()
 	return map[string]any{
 		"traffic_capture":           s.m.TrafficEnabled(),
@@ -4212,7 +4221,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"python_interpreter":       strings.TrimSpace(pyStored),      // 用户/自动设的值(空=用运行时检测)
 		"workers":                  s.m.Workers(),                    // 并发工作 agent 数(默认3)；对之后启动的任务生效
 		"task_concurrency_enabled": concOn,                           // 任务并发上限开关(默认开)
-		"task_concurrency_limit":   concLimit,                        // 同时运行任务上限(默认 2)
+		"task_concurrency_limit":   concLimit,                        // 当前生效上限：存活 LLM × 2
+		"task_concurrency_live":    concLive,                         // 存活 LLM 明细(数量/容量/冷却中)
 		"scan_concurrency_limit":   s.scanMgr.scanConcurrencyLimit(), // 扫描专用并发上限(默认 8，不占 LLM 任务槽)
 		// 隧道/代理并发预算(F6)：同一条隧道上同时允许几个重任务，以及隧道内单次运行的
 		// 并发上限。默认开——一条 chisel/ssh 通道被 200 个并发拨号塞爆之后，报出来的
