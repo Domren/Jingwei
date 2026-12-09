@@ -390,8 +390,18 @@ func (e *Engine) idleHit(t *Task, pg *db.DB) bool {
 	defer taskProgressMu.Unlock()
 	st, ok := taskProgress[t.ID]
 	if !ok || st.traffic != traffic || st.findings != f || st.assets != a || st.doneIntent != d {
+		// 首次建立基准（或推进计数变化后重置基准）时，`at` 优先用 DB 里持久化的
+		// 最后活动时间。否则进程重启后 map 清空，一个已经空转数小时的任务会被
+		// 重新以 `now` 为基准，再白等一整个 idleWallClock 才判空跑。
+		at := now
+		if last, lerr := pg.LastActivityForExp(t.ExpID); lerr == nil && last > 0 {
+			at = time.Unix(last, 0)
+			if at.After(now) {
+				at = now // 时钟异常（未来时间）兜底
+			}
+		}
 		taskProgress[t.ID] = &taskProgressState{
-			findings: f, assets: a, doneIntent: d, traffic: traffic, atRound: rounds, at: now,
+			findings: f, assets: a, doneIntent: d, traffic: traffic, atRound: rounds, at: at,
 		}
 		return false
 	}

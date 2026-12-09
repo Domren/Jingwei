@@ -150,6 +150,9 @@ function SectionTitle({
 export default function DashboardPage() {
   // data state
   const [tasks, setTasks] = React.useState<Task[]>([]);
+  // 全量任务计数（来自 overview.tasks.counts）。tasks 数组只是最近若干条，
+  // 统计卡片必须用 counts，否则数字会随截断而偏小。
+  const [taskCounts, setTaskCounts] = React.useState<Record<string, number>>({});
   const [findings, setFindings] = React.useState<Finding[]>([]);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [settings, setSettings] = React.useState<Settings | null>(null);
@@ -167,46 +170,26 @@ export default function DashboardPage() {
   const [overview, setOverview] = React.useState<ApiOverview | null>(null);
   const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
 
-  // The task list is the most expensive dashboard source. Poll it independently
-  // so a large history cannot hold back every other dashboard panel.
+  // 全局追踪：一次拉三类工作单元（渗透/漏扫/子域名）。任务列表也来自这里
+  // （items 是后端截断后的最近若干条，counts 是全量计数）——此前单独轮询
+  // /api/tasks 会整包下发上千条任务全文（1.7MB/次，5 秒一轮），请求堆积后
+  // 超时，前端 catch 静默停在空数组，仪表盘就显示成 0 了。
   React.useEffect(() => {
     let alive = true;
     let loading = false;
-    let signature = "";
     const load = async () => {
       if (loading) return;
       loading = true;
       try {
-        const tr = await api.tasks();
+        const o = await api.overview();
         if (!alive) return;
-        const nextSignature = JSON.stringify(tr.tasks);
-        if (nextSignature !== signature) {
-          signature = nextSignature;
-          setTasks(tr.tasks);
-        }
+        setOverview(o);
+        setTasks(o.tasks?.items ?? []);
+        setTaskCounts(o.tasks?.counts ?? {});
       } catch {
         /* transient errors — next poll retries */
       } finally {
         loading = false;
-      }
-    };
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, []);
-
-  // 全局追踪：一次拉三类工作单元（渗透/漏扫/子域名），失败静默等下一轮。
-  React.useEffect(() => {
-    let alive = true;
-    const load = async () => {
-      try {
-        const o = await api.overview();
-        if (alive) setOverview(o);
-      } catch {
-        /* transient errors — next poll retries */
       }
     };
     void load();
@@ -295,10 +278,17 @@ export default function DashboardPage() {
   // ── derived ───────────────────────────────────────────────────────────────
 
   const tasksByStatus = React.useMemo(() => {
+    // counts 是全量口径；只有它还没到时才退回按已加载数组统计。
+    if (Object.keys(taskCounts).length > 0) return taskCounts;
     const m: Record<string, number> = {};
     for (const t of tasks) m[t.status] = (m[t.status] ?? 0) + 1;
     return m;
-  }, [tasks]);
+  }, [tasks, taskCounts]);
+
+  const taskTotal = React.useMemo(
+    () => Object.values(tasksByStatus).reduce((a, b) => a + b, 0),
+    [tasksByStatus],
+  );
 
   const findingsBySev = React.useMemo(() => {
     const m = { critical: 0, high: 0, medium: 0, low: 0 };
@@ -549,14 +539,14 @@ export default function DashboardPage() {
             </div>
             <div className="flex items-baseline gap-1.5">
               <span className="text-2xl font-semibold tabular-nums">{tasksByStatus.running ?? 0}</span>
-              <span className="text-xs text-muted-foreground">/ {tasks.length}</span>
+              <span className="text-xs text-muted-foreground">/ {taskTotal}</span>
             </div>
           </CardHeader>
           <CardContent className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px]">
             {(tasksByStatus.running ?? 0) > 0 && <span className="text-blue-400">探索 {tasksByStatus.running}</span>}
             {(tasksByStatus.paused ?? 0) > 0 && <span className="text-amber-400">暂停 {tasksByStatus.paused}</span>}
             {(tasksByStatus.done ?? 0) > 0 && <span className="text-emerald-400">完成 {tasksByStatus.done}</span>}
-            {tasks.length === 0 && <span className="text-muted-foreground">暂无任务</span>}
+            {taskTotal === 0 && <span className="text-muted-foreground">暂无任务</span>}
           </CardContent>
         </Card>
 
@@ -1164,7 +1154,7 @@ export default function DashboardPage() {
             任务
           </div>
           <div className="flex items-center gap-2">
-            <span className="text-[10px] text-muted-foreground">{tasks.length} 个任务</span>
+            <span className="text-[10px] text-muted-foreground">{taskTotal} 个任务</span>
             <Link
               href="/function/tasks"
               className="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground"

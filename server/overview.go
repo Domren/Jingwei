@@ -59,7 +59,10 @@ func (s *Server) overviewHandler(w http.ResponseWriter, r *http.Request) {
 		if t == nil {
 			continue
 		}
-		dtos = append(dtos, taskDTO(t, t.Status))
+		dto := taskDTO(t, t.Status)
+		dto.Description = ""
+		dto.Goal = ""
+		dtos = append(dtos, dto)
 	}
 	sort.SliceStable(dtos, func(i, j int) bool {
 		if overviewRank(dtos[i].Status) != overviewRank(dtos[j].Status) {
@@ -67,6 +70,15 @@ func (s *Server) overviewHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		return dtos[i].ID > dtos[j].ID
 	})
+	// 计数必须覆盖全部任务，但 items 只需够仪表盘展示的最近若干条。
+	// 此前把 1231 条任务（含 description/goal 全文）整包下发，响应 ~1.9MB、耗时 6s+，
+	// 而仪表盘每 5 秒轮询一次，请求必然堆积超时；前端 catch 静默后停在空数组，
+	// 界面于是显示「活跃任务 0/0、暂无任务」——数据其实一直在。
+	taskCounts := overviewCounts(dtos, func(t TaskDTO) string { return t.Status })
+	const overviewTaskItems = 40
+	if len(dtos) > overviewTaskItems {
+		dtos = dtos[:overviewTaskItems]
+	}
 
 	// POC 漏扫批次：最近的批次（批量漏扫动辄上百批，取 200 足够页面展示）。
 	scans, _, scanErr := pg.ListScanTasks(200, 0)
@@ -82,6 +94,11 @@ func (s *Server) overviewHandler(w http.ResponseWriter, r *http.Request) {
 
 	scanItems := make([]*db.ScanTask, 0, len(scans))
 	scanItems = append(scanItems, scans...)
+	scanCounts := overviewCounts(scanItems, func(t *db.ScanTask) string { return t.Status })
+	const overviewScanItems = 50
+	if len(scanItems) > overviewScanItems {
+		scanItems = scanItems[:overviewScanItems]
+	}
 	subItems := make([]*db.SubdomainTask, 0, len(subs))
 	subItems = append(subItems, subs...)
 
@@ -93,11 +110,11 @@ func (s *Server) overviewHandler(w http.ResponseWriter, r *http.Request) {
 		},
 		"tasks": map[string]any{
 			"items":  dtos,
-			"counts": overviewCounts(dtos, func(t TaskDTO) string { return t.Status }),
+			"counts": taskCounts,
 		},
 		"scans": map[string]any{
 			"items":  scanItems,
-			"counts": overviewCounts(scanItems, func(t *db.ScanTask) string { return t.Status }),
+			"counts": scanCounts,
 		},
 		"subdomains": map[string]any{
 			"items":  subItems,

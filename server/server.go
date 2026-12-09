@@ -1352,6 +1352,10 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
+		// 列表/聚合接口不下发 description/goal 全文（单任务详情接口才带），
+		// 否则 1000+ 任务的全文字段让 /api/tasks 响应膨胀到 ~1.8MB、耗时 40s+。
+		dto.Description = ""
+		dto.Goal = ""
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		metric := metrics[t.ExpID]
 		dto.Tokens = tokenTotalDTO(metric.Tokens)

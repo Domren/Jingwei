@@ -1398,6 +1398,22 @@ func (d *DB) LastActivityAll() (map[int64]int64, error) {
 	return out, rows.Err()
 }
 
+// LastActivityForExp returns the unix time of the most recent activity for a
+// single exploration (0 if none). Persisted, so it survives restarts and gives
+// the idle detector a correct "ran until" baseline after a process restart —
+// without it, a task that has been idle for hours gets a fresh `now` baseline
+// and another full idleWallClock grace period on every restart.
+func (d *DB) LastActivityForExp(explorationID int64) (int64, error) {
+	var ts int64
+	err := d.QueryRow(
+		`SELECT EXTRACT(EPOCH FROM MAX(created_at))::bigint FROM activity WHERE exploration_id = $1`,
+		explorationID).Scan(&ts)
+	if err != nil {
+		return 0, err
+	}
+	return ts, nil
+}
+
 // GoalCounts is the goal summary for one exploration.
 type GoalCounts struct{ Total, Met int }
 
