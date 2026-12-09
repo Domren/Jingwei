@@ -1518,8 +1518,11 @@ func (m *Manager) ApplyTaskPauseOrigin(id string, scheduled bool) error {
 		return err
 	}
 	var mode string
+	// status 一并落 paused：此前只改 paused 布尔，留下「status=running 且 paused=true」的
+	// 矛盾行——界面上显示「运行中」，实际已停。状态词表只有六种，暂停必须是 paused。
 	err = m.pg.QueryRow(`UPDATE tasks
-		SET paused=true, queued=false, queued_at=NULL, schedule_paused=$2, schedule_manual_until=NULL
+		SET status='paused', paused=true, queued=false, queued_at=NULL,
+		    schedule_paused=$2, schedule_manual_until=NULL
 		WHERE id=$1 AND deleted_at IS NULL AND paused=false
 		  AND status NOT IN ('done','failed','timeout')
 		RETURNING COALESCE(queue_mode,'')`, n, scheduled).Scan(&mode)
@@ -1532,6 +1535,7 @@ func (m *Manager) ApplyTaskPauseOrigin(id string, scheduled bool) error {
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.Status = "paused"
 			state.Paused = true
 			state.Queued = false
 			state.QueuedAt = 0

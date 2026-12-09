@@ -254,7 +254,8 @@ func TestTerminalTaskQueuedByAdmissionKeepsExecutionBarrier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !queued || !task.Queued || task.Status != "running" || !s.engine.IsPaused(task.ID) {
+	// 2026-12-09：排队任务的 status 现在就是 queued（不再用 running 兼职表示）。
+	if !queued || !task.Queued || task.Status != "queued" || !s.engine.IsPaused(task.ID) {
 		t.Fatalf("queued terminal admission lost gate: queued=%v task=%+v enginePaused=%v", queued, task, s.engine.IsPaused(task.ID))
 	}
 	if execCtx := s.engine.execContextFor(context.Background(), task.ID); execCtx.Err() == nil {
@@ -311,7 +312,7 @@ func TestTimedOutTaskRevivalResetsClockAndSettlingAcrossFIFO(t *testing.T) {
 		t.Fatal(err)
 	}
 	queuedState := task.lifecycleSnapshot()
-	if !queued || !queuedState.Queued || queuedState.Status != "running" ||
+	if !queued || !queuedState.Queued || queuedState.Status != "queued" ||
 		queuedState.FirstRunAt != 0 || queuedState.DeadlineAt != 0 {
 		t.Fatalf("timed-out task was not reset before FIFO wait: queued=%v state=%+v", queued, queuedState)
 	}

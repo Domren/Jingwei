@@ -250,9 +250,14 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 
 	status := lifecycle.Status
 	if wasTerminal || lifecycle.Status == "created" {
-		// 首次准入也立刻落 running：任务已拿到运行槽，引擎随后启动。留在
-		// created 会让并发计数把它当成“没在跑”，批量建任务时第 3 个就能绕过上限。
-		status = "running"
+		// 状态必须与实际相符：拿到槽才落 running；没拿到槽（达到并发上限/有更早的排队）
+		// 就落 queued。此前这里无条件写 running，导致「status=running 但 queued=true」
+		// 的矛盾行——界面显示"运行中"，实际一行都没跑。
+		if shouldQueue {
+			status = "queued"
+		} else {
+			status = "running"
+		}
 	}
 	if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued); err != nil {
 		if !engineWasPaused && !wasPaused && !wasQueued {
@@ -260,10 +265,11 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		}
 		return false, err
 	}
-	if lifecycle.Status == "timeout" && status == "running" {
+	if lifecycle.Status == "timeout" && (status == "running" || status == "queued") {
 		// ApplyTaskAdmission reset this timed-out run's persisted clock. Clear the
 		// matching Engine gates before either parking it in FIFO or starting work;
 		// otherwise the old settling flag would make every worker skip forever.
+		// 排队态（status=queued）同样要清：否则 FIFO 等到名额时旧 settling 闸门还在。
 		s.engine.resetTimeoutRevival(t.ID)
 	}
 	if shouldQueue {
