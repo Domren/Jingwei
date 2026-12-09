@@ -252,7 +252,10 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	}
 
 	status := lifecycle.Status
-	if wasTerminal || lifecycle.Status == "created" {
+	// 需要重新定状态的情形：终态复活、首次准入、以及从暂停态恢复。
+	// 暂停恢复此前漏了判定——status 保持 "paused"，配合 queued=true 又留下一批
+	// 「status=paused 但 paused=false、queued=true」的矛盾行。
+	if wasTerminal || lifecycle.Status == "created" || wasPaused || lifecycle.Status == "paused" {
 		// 状态必须与实际相符：拿到槽才落 running；没拿到槽（达到并发上限/有更早的排队）
 		// 就落 queued。此前这里无条件写 running，导致「status=running 但 queued=true」
 		// 的矛盾行——界面显示"运行中"，实际一行都没跑。

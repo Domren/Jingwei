@@ -533,7 +533,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     exploration_id BIGINT NOT NULL UNIQUE
                      REFERENCES explorations(id) ON DELETE RESTRICT,
     status         TEXT NOT NULL DEFAULT 'created'
-                     CHECK (status IN ('created','running','paused','done','failed','timeout','budget')),
+                     CHECK (status IN ('created','queued','running','paused','done','failed','timeout','budget')),
     paused         BOOLEAN NOT NULL DEFAULT false,
     queued         BOOLEAN NOT NULL DEFAULT false,
     queued_at      TIMESTAMPTZ,
@@ -579,6 +579,12 @@ ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_status_check;
 -- 2026-12-09：状态词表收敛为 创建/排队/运行中/暂停/完成/失败。
 -- queued 正式成为 status 取值（此前排队只用 queued 布尔表示、status 停在 running，
 -- 界面因此显示「运行中」但一行都没跑）。timeout/budget 仅是历史行兼容，新任务不再产生。
+-- 先清洗再建约束：约束已删除，此刻可自由改写，任何脏值（空串/大小写/历史词）都能兜住，
+-- 避免 ADD CONSTRAINT 因个别行失败而让整个 schema 迁移卡死、服务起不来。
+UPDATE tasks SET status='done'
+ WHERE status IS NULL
+    OR status NOT IN ('created','queued','running','paused','done','failed','timeout','budget');
+ALTER TABLE tasks ALTER COLUMN status SET DEFAULT 'created';
 ALTER TABLE tasks ADD CONSTRAINT tasks_status_check CHECK (status IN ('created','queued','running','paused','done','failed','timeout','budget'));
 -- R19 序 5：授权粒度（任务创建必选）。'ip_port'=只有清单登记的 host:port 可测；
 -- 'by_ip'=按 IP 授权、全部端口可测。空串=存量任务旧行为（等同 by_ip）；新任务
