@@ -115,8 +115,18 @@ func (c settleCause) settleKey() string {
 	return "budget"
 }
 
-// status 是收尾落库的终态名（timeout / budget；met 优先 done 由调用方决定）。
-func (c settleCause) status() string { return c.settleKey() }
+// status 是收尾落库的终态名。2026-12-09 起状态词表收敛为
+// 创建/排队/运行中/暂停/完成/失败六种，不再产生 budget：
+//   - 空跑收尾（settleIdle）是「正常结束、没有更多可做」，落 done（完成）；
+//   - 墙钟超时落 failed（失败）；
+//   - 轮数/token 预算已默认不设限（max_rounds=0/max_input_tokens=0），
+//     万一被显式设限而到顶，同样按「正常收尾」落 done。
+func (c settleCause) status() string {
+	if c == settleTimeout {
+		return "failed"
+	}
+	return "done"
+}
 
 // summary 是活动台账里「任务xx收尾」的短文案。
 func (c settleCause) summary() string {

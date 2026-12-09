@@ -232,15 +232,15 @@ function fmtDateTime(unix?: number): string {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+// 任务状态只有六种。timeout/budget 是历史终态，不再出现在筛选里
+// （历史数据在展示层映射为「失败」「完成」）。
 const STATUS_OPTIONS: { value: TaskStatus; label: string }[] = [
-  { value: "created", label: "已创建" },
-  { value: "queued", label: "排队中" },
+  { value: "created", label: "创建" },
+  { value: "queued", label: "排队" },
   { value: "running", label: "运行中" },
-  { value: "paused", label: "已暂停" },
-  { value: "done", label: "已完成" },
+  { value: "paused", label: "暂停" },
+  { value: "done", label: "完成" },
   { value: "failed", label: "失败" },
-  { value: "timeout", label: "已超时" },
-  { value: "budget", label: "预算到限" },
 ];
 
 // Select 不接受空字符串 value,所以「无分类」在筛选器、新建表单和批量移动里
@@ -251,7 +251,7 @@ const UNCATEGORIZED_VALUE = "uncategorized";
 // (done/failed/timeout 为终态);paused 才可继续。行内按钮与批量控制共用此判断,
 // 两边不会出现一个可点、另一个不可点的分歧。
 const PAUSABLE_STATUSES = new Set<TaskStatus>(["created", "queued", "running"]);
-const ARCHIVABLE_STATUSES = new Set<TaskStatus>(["paused", "done", "failed", "timeout"]);
+const ARCHIVABLE_STATUSES = new Set<TaskStatus>(["paused", "done", "failed", "timeout", "budget"]);
 
 function taskControlAction(status: TaskStatus): "pause" | "resume" | null {
   if (status === "paused") return "resume";
@@ -3469,7 +3469,7 @@ function CreateTaskSheet({
               <CollapsibleTrigger className="group flex w-full items-center gap-2 border-t pt-4 text-sm font-medium">
                 <ChevronRightIcon className="text-muted-foreground size-4 transition-transform group-data-[state=open]:rotate-90" />
                 高级设置
-                <span className="text-muted-foreground ml-auto text-xs font-normal">超时 · 预算 · 心跳 · 首个意图</span>
+                <span className="text-muted-foreground ml-auto text-xs font-normal">超时 · 心跳 · 首个意图</span>
               </CollapsibleTrigger>
               <CollapsibleContent className="grid gap-5 pt-5">
                 <div className="grid gap-2">
@@ -3484,37 +3484,7 @@ function CreateTaskSheet({
                     onChange={(e) => setTimeoutMin(e.target.value)}
                   />
                   <p className="text-muted-foreground text-xs">
-                    到点后触发优雅收尾（各 agent 写回 + planner 终局判定），任务进入 timeout 终态。
-                  </p>
-                </div>
-                <div className="grid gap-2">
-                  <Label htmlFor="task-max-rounds">规划轮数上限（可选）</Label>
-                  <Input
-                    id="task-max-rounds"
-                    type="number"
-                    min={0}
-                    className="w-40"
-                    placeholder="留空 = 不限"
-                    value={maxRoundsInput}
-                    onChange={(e) => setMaxRoundsInput(e.target.value)}
-                  />
-                  <p className="text-muted-foreground text-xs">
-                    任务级预算闸门：planner 规划轮数达到上限即触发优雅收尾，任务进入 budget 终态，停止原因写进台账。
-                  </p>
-                </div>
-                <div className="grid gap-2">
-                  <Label htmlFor="task-max-tokens">输入 token 上限（可选）</Label>
-                  <Input
-                    id="task-max-tokens"
-                    type="number"
-                    min={0}
-                    className="w-40"
-                    placeholder="留空 = 不限"
-                    value={maxTokensInput}
-                    onChange={(e) => setMaxTokensInput(e.target.value)}
-                  />
-                  <p className="text-muted-foreground text-xs">
-                    累计输入 token 达到上限即触发优雅收尾。按 token 计而不是只看轮数——轮数正常时钱照样可能烧穿。
+                    到点后触发优雅收尾（各 agent 写回 + planner 终局判定），任务标记为「失败」。
                   </p>
                 </div>
                 <div className="grid gap-2">

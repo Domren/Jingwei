@@ -8,13 +8,17 @@ import (
 // R19 序 4 预算闸门在 server 层的纯函数夹具（不连库）。用量查询与轮次计数已在
 // db 层夹具覆盖（TaskBudgetUsage / TokenByModel）；这里钉因果映射与协调器守卫。
 
-// settleCause → 终态/台账文案：budget 与 timeout 是两个终态，「为什么停」可读。
+// settleCause → 终态/台账文案。2026-12-09 起落库终态只有 done/failed：
+// 超时 → failed，空跑/预算 → done（状态词表收敛为六种，不再有 budget）。
 func TestSettleCauseMapping(t *testing.T) {
-	if got := settleTimeout.status(); got != "timeout" {
-		t.Fatalf("timeout cause must settle to timeout, got %q", got)
+	if got := settleTimeout.status(); got != "failed" {
+		t.Fatalf("timeout cause must settle to failed, got %q", got)
 	}
-	if got := settleBudgetRounds.status(); got != "budget" {
-		t.Fatalf("rounds cause must settle to budget, got %q", got)
+	if got := settleBudgetRounds.status(); got != "done" {
+		t.Fatalf("rounds cause must settle to done, got %q", got)
+	}
+	if got := settleIdle.status(); got != "done" {
+		t.Fatalf("idle cause must settle to done, got %q", got)
 	}
 	if got := settleBudgetTokens.settleKey(); got != "budget" {
 		t.Fatalf("tokens cause must feed TaskClock.Settle=budget, got %q", got)

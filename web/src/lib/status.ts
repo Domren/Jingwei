@@ -46,14 +46,19 @@ const intent: Record<string, StatusMeta> = {
   deleted: { label: "已删除", tone: "slate" },
 };
 
+// 任务状态词表只有六种：创建 / 排队 / 运行中 / 暂停 / 完成 / 失败。
+// timeout、budget 是 2026-12-09 之前的历史终态（预算闸门已取消，只保留空跑收尾）：
+// 它们不再新产生，这里仍映射到「失败」「完成」，避免历史任务显示成英文原值。
 const task: Record<string, StatusMeta> = {
-  created: { label: "已创建", tone: "slate" },
-  queued: { label: "排队中", tone: "amber" },
+  created: { label: "创建", tone: "slate" },
+  queued: { label: "排队", tone: "amber" },
   running: { label: "运行中", tone: "blue" },
-  paused: { label: "已暂停", tone: "amber" },
-  done: { label: "已完成", tone: "green" },
+  paused: { label: "暂停", tone: "amber" },
+  done: { label: "完成", tone: "green" },
   failed: { label: "失败", tone: "red" },
-  timeout: { label: "已超时", tone: "amber" },
+  // 历史兼容：超时视为失败；预算/空跑收尾视为完成。
+  timeout: { label: "失败", tone: "red" },
+  budget: { label: "完成", tone: "green" },
 };
 
 const severity: Record<string, StatusMeta> = {
