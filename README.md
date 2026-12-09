@@ -15,9 +15,12 @@
 
 ---
 
-## Jingwei 1.9.1
+## Jingwei 1.9.2
 
-> 1.9.1 是**调度与状态一致性版本**：并发上限不再写死，改为「一个存活 LLM 供两个任务」，
+> 1.9.2 是**稳定性修复版本**：修掉首页仪表盘数据整包下发导致显示全 0 的根因
+> （聚合接口不再携带任务全文、统计卡改用全量计数），并让空跑检测在进程重启后不再失准
+> （基准改用数据库持久化的最后活动时间，空转任务重启后约 30 秒即被收尾）。
+> 承接 1.9.1 的并发跟随存活 LLM、任务状态六态与漏扫两阶段流水线、
 > LLM 失效则槽位消失、任务排队或故障转移，恢复后自动补位；任务状态收敛为
 > 创建 / 排队 / 运行中 / 暂停 / 完成 / 失败六种，修掉了一批「状态与实际不符」的遗留问题
 > （排队伪装运行中、暂停不改状态、重启复活暂停任务）。漏扫改为资产发现与 POC 两阶段
@@ -53,6 +56,15 @@
 > 对话、任务执行与 Agent 自动规划需要先在「系统 → LLM」配置模型。
 
 ## 版本历史
+
+### 1.9.2 — 2026-12-09
+
+- **修复仪表盘数据显示为全 0**：`/api/overview` 与 `/api/tasks` 整包下发上千条任务全文
+  （约 1.9MB / 1.7MB），仪表盘每 5 秒轮询堆积超时、前端静默 catch 停在空数组。
+  列表 / 聚合接口不再携带全文，`overview` items 截断到 40、统计卡改用全量 `counts`，
+  前端仪表盘复用 `/api/overview` 的 `counts`。
+- **修复空跑检测重启后失准**：基准改用 DB 持久化的最后活动时间，空转任务重启后
+  约 30 秒即判空跑收尾，不再白等一个 25 分钟窗口。
 
 ### 1.9.1 — 2026-12-09
 
@@ -450,7 +462,7 @@
 ### 方式一：使用仓库内 Compose（推荐）
 
 ```bash
-git clone --depth 1 --branch v1.9.1 https://github.com/Domren/Jingwei.git
+git clone --depth 1 --branch v1.9.2 https://github.com/Domren/Jingwei.git
 cd Jingwei/deploy
 cp .env.example .env
 # 编辑 .env：至少修改 POSTGRES_PASSWORD
@@ -462,8 +474,8 @@ docker compose up -d
 
 ```bash
 mkdir jingwei && cd jingwei
-curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v1.9.1/docker-compose.yml
-curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v1.9.1/deploy/.env.example
+curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v1.9.2/docker-compose.yml
+curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v1.9.2/deploy/.env.example
 # 编辑 .env 后启动
 docker compose pull
 docker compose up -d
@@ -477,7 +489,7 @@ docker compose up -d
 镜像发布在 GitHub Container Registry：
 
 ```bash
-docker pull ghcr.io/domren/jingwei:1.9.1
+docker pull ghcr.io/domren/jingwei:1.9.2
 ```
 
 仓库维护者将 Package 设为公开后可直接拉取。若镜像仍为私有，请使用具备
@@ -495,7 +507,7 @@ echo "$GHCR_TOKEN" | docker login ghcr.io -u Domren --password-stdin
 | --- | :---: | --- |
 | `POSTGRES_PASSWORD` | 是 | 数据库密码，建议使用字母数字强随机值 |
 | `POSTGRES_USER` / `POSTGRES_DB` | 否 | 默认均为 `jingwei` |
-| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:1.9.1` |
+| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:1.9.2` |
 | `JINGWEI_WEB_PORT` | 否 | Web/API 宿主端口，默认 `9790` |
 | `JINGWEI_PROXY_PORT` | 否 | 流量代理宿主端口，默认 `9791`，仅绑定 `127.0.0.1` |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 否 | 也可启动后在 UI 配置 |
@@ -570,11 +582,11 @@ cd web && npm ci && npm run build:static && cd ..
 # 2. 嵌入前端并编译 Linux 二进制
 rm -rf server/webui/dist && cp -r web/out server/webui/dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags embedui -trimpath \
-  -ldflags "-s -w -X main.version=1.9.1" -o dist/amd64/jingwei ./cmd/jingwei
+  -ldflags "-s -w -X main.version=1.9.2" -o dist/amd64/jingwei ./cmd/jingwei
 
 # 3. 构建运行镜像
 docker build --network=host --build-arg TARGETARCH=amd64 \
-  -t jingwei:1.9.1 .
+  -t jingwei:1.9.2 .
 ```
 
 本地开发运行后端与前端的方法见 [DEPLOY.md](DEPLOY.md#从源码开发)。
