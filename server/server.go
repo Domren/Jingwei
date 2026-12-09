@@ -382,7 +382,9 @@ func (s *Server) restoreTaskRuntimes() {
 	// FIFO. Paused loops remain idle; queued tasks are admitted below as slots allow.
 	for _, t := range m.List() {
 		lifecycle := t.lifecycleSnapshot()
-		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
+		// 暂停的任务不重启：此前漏了 Paused 判断，重启后把用户暂停的任务一并 Run，
+		// 随后 startTaskEngine 把 status 覆盖成 running，留下「running + paused」的矛盾行。
+		if !lifecycle.Queued && !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) {
 			s.engine.Run(s.ctx, t)
 		}
 	}

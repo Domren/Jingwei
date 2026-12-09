@@ -53,7 +53,10 @@ func (s *Server) startTaskEngine(t *Task) {
 	// 预扫是同步的，目标一多就要跑几分钟到十几分钟。之前这段时间任务状态停在
 	// created、活动流里也没有预扫记录，页面看起来就是「建完没反应」（实测 #709：
 	// 303 个目标预扫 10 分钟，用户以为任务没启动）。这里显式标成运行中并播报。
-	_ = s.m.SetTaskStatus(t.ID, "running")
+	// 暂停中的任务不进 running（可能由并发对账/concurrent 路径误入）。
+	if !t.lifecycleSnapshot().Paused {
+		_ = s.m.SetTaskStatus(t.ID, "running")
+	}
 	s.prescanTask(ctx, t)
 	goals := s.createGoals(ctx, t, func(r db.Activity) {
 		s.engine.emitActivity(t, r)
@@ -101,7 +104,7 @@ func (s *Server) reconcileTaskStatuses() {
 			continue
 		}
 		if counts["running"]+counts["open"] > 0 {
-			if lc.Status != "running" {
+			if !lc.Paused && lc.Status != "running" {
 				_ = s.m.SetTaskStatus(t.ID, "running")
 			}
 			continue
