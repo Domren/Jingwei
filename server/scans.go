@@ -2329,7 +2329,11 @@ func (r *scanRun) persistResultsCtx(ctx context.Context, results []scanner.Nucle
 		httpReq := cleanPacketText(res.Request, maxStoredHTTPRequest, rawPacket)
 		httpResp := cleanPacketText(res.Response, maxStoredHTTPResponse, rawPacket)
 		var findingID int64
-		if r.task.CreateFindings && db.ValidSeverity(sev) {
+		// POC 漏扫命中（nuclei 模板确认的漏洞）一律落地 findings 证据，不再受
+		// CreateFindings 开关限制：命中即是有 severity 的确认漏洞，证据（HTTP 报文、
+		// 复现序列、报告）落地后能直接转给 LLM 核验（retester）。CreateFindings 只
+		// 继续控制「服务暴露/弱口令基线」这类旁路发现（见 scan_baseline.go / 1918 行）。
+		if db.ValidSeverity(sev) {
 			evidence := formatScanEvidence(res)
 			summary := fmt.Sprintf("%s 在 %s 命中（自动化漏扫 #%d）", displayOr(res.Name, res.TemplateID), displayOr(res.MatchedAt, res.Host), r.task.ID)
 			dedupeKey := findingDedupeKey(res.TemplateID, displayOr(res.MatchedAt, res.Host))
