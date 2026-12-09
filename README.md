@@ -15,13 +15,14 @@
 
 ---
 
-## Jingwei 1.9.0
+## Jingwei 1.9.1
 
-> 1.9.0 是**证据链与可交付版本**：每条漏洞按证明报文三档判定（verified / unverified / refuted），
-> 报告正文只收已验证项、附录列缺口；流量按任务窗口缓冲，中断后 proof 仍可补绑；
-> reproduction v2 让每个参数都能追到来源；报告/截图/模板字节入 blob 内容寻址，
-> 同字节只存一份、引用归零即回收，导出确定性（同输入同字节）。
-> 承接 1.8.4 的「结果一律入库」（ICP 四入口留痕 + 滑块截图上库上限 1 万）、
+> 1.9.1 是**调度与状态一致性版本**：并发上限不再写死，改为「一个存活 LLM 供两个任务」，
+> LLM 失效则槽位消失、任务排队或故障转移，恢复后自动补位；任务状态收敛为
+> 创建 / 排队 / 运行中 / 暂停 / 完成 / 失败六种，修掉了一批「状态与实际不符」的遗留问题
+> （排队伪装运行中、暂停不改状态、重启复活暂停任务）。漏扫改为资产发现与 POC 两阶段
+> 流水线并取消目标数上限。
+> 承接 1.9.0 的证据链三档判定与漏洞档案、1.8.4 的「结果一律入库」、
 > 1.8.3 的指纹库内嵌自愈、1.8.2 的指纹驱动漏扫与交付口径、1.8.1 的批量作业与交付证据。
 > 全部能力不拆 guard / 审批 / 台账 / 撤离闭环，只服务已授权测试。
 
@@ -52,6 +53,20 @@
 > 对话、任务执行与 Agent 自动规划需要先在「系统 → LLM」配置模型。
 
 ## 版本历史
+
+### 1.9.1 — 2026-12-09
+
+- **并发上限 = 存活 LLM 数 × 2**：存活性按池内可用、能构建 provider、未熔断冷却判定。
+  LLM 失效则该配置槽位消失、任务排队或经故障转移切到其他配置；恢复后调度器按 FIFO
+  自动补位。全部失效时容量为 0，不再沿用旧上限继续打失败请求。
+- **任务状态收敛为六种**：创建 / 排队 / 运行中 / 暂停 / 完成 / 失败。`queued` 正式成为
+  `status` 取值；历史 `budget` / `timeout` 迁移为完成 / 失败。
+- **状态一致性修复**：排队任务不再伪装成运行中；暂停会真正落 `paused`；重启不再复活
+  用户暂停的任务；从暂停恢复不再停在 `paused`；schema 迁移改为先删约束→清洗→重建，
+  脏数据不会再把进程卡在重启循环。
+- **漏扫两阶段流水线**：拆 `discover` / `poc` 两类任务，指纹完成自动激活 POC；
+  取消 100 目标上限改为排队；新增纯 POC 模式。
+- **取消任务级预算闸门输入**：空跑收尾是唯一自动收尾条件。
 
 ### 1.9.0 — 2026-12-08
 
@@ -435,7 +450,7 @@
 ### 方式一：使用仓库内 Compose（推荐）
 
 ```bash
-git clone --depth 1 --branch v1.9.0 https://github.com/Domren/Jingwei.git
+git clone --depth 1 --branch v1.9.1 https://github.com/Domren/Jingwei.git
 cd Jingwei/deploy
 cp .env.example .env
 # 编辑 .env：至少修改 POSTGRES_PASSWORD
@@ -447,8 +462,8 @@ docker compose up -d
 
 ```bash
 mkdir jingwei && cd jingwei
-curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v1.9.0/docker-compose.yml
-curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v1.9.0/deploy/.env.example
+curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v1.9.1/docker-compose.yml
+curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v1.9.1/deploy/.env.example
 # 编辑 .env 后启动
 docker compose pull
 docker compose up -d
@@ -462,7 +477,7 @@ docker compose up -d
 镜像发布在 GitHub Container Registry：
 
 ```bash
-docker pull ghcr.io/domren/jingwei:1.9.0
+docker pull ghcr.io/domren/jingwei:1.9.1
 ```
 
 仓库维护者将 Package 设为公开后可直接拉取。若镜像仍为私有，请使用具备
@@ -480,7 +495,7 @@ echo "$GHCR_TOKEN" | docker login ghcr.io -u Domren --password-stdin
 | --- | :---: | --- |
 | `POSTGRES_PASSWORD` | 是 | 数据库密码，建议使用字母数字强随机值 |
 | `POSTGRES_USER` / `POSTGRES_DB` | 否 | 默认均为 `jingwei` |
-| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:1.9.0` |
+| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:1.9.1` |
 | `JINGWEI_WEB_PORT` | 否 | Web/API 宿主端口，默认 `9790` |
 | `JINGWEI_PROXY_PORT` | 否 | 流量代理宿主端口，默认 `9791`，仅绑定 `127.0.0.1` |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 否 | 也可启动后在 UI 配置 |
@@ -555,11 +570,11 @@ cd web && npm ci && npm run build:static && cd ..
 # 2. 嵌入前端并编译 Linux 二进制
 rm -rf server/webui/dist && cp -r web/out server/webui/dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags embedui -trimpath \
-  -ldflags "-s -w -X main.version=1.9.0" -o dist/amd64/jingwei ./cmd/jingwei
+  -ldflags "-s -w -X main.version=1.9.1" -o dist/amd64/jingwei ./cmd/jingwei
 
 # 3. 构建运行镜像
 docker build --network=host --build-arg TARGETARCH=amd64 \
-  -t jingwei:1.9.0 .
+  -t jingwei:1.9.1 .
 ```
 
 本地开发运行后端与前端的方法见 [DEPLOY.md](DEPLOY.md#从源码开发)。
