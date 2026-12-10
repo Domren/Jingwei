@@ -662,6 +662,20 @@ export default function ScansPage() {
                         {active && <Loader2Icon className="size-3 animate-spin" />}
                         {meta.label}
                       </Badge>
+                      {task.is_group && (
+                        <div className="mt-1 w-40">
+                          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                            <span>{typeof task.progress.group_stage === "string" ? task.progress.group_stage : "派生子任务中"}</span>
+                            <span className="font-mono text-foreground">{num(task.progress.group_percent)}%</span>
+                          </div>
+                          <div className="mt-0.5 h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                            <div
+                              className="h-full rounded-full bg-sky-500 transition-all"
+                              style={{ width: `${Math.max(0, Math.min(100, num(task.progress.group_percent)))}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
                       {task.status === "queued" && typeof task.progress.queue_note === "string" && (
                         <div className="mt-1 max-w-44 text-[11px] text-amber-600">{task.progress.queue_note}</div>
                       )}

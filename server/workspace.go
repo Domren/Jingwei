@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -159,6 +160,75 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
 	})
 	writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "entries": out})
+}
+
+// GET /api/workspace/search?q=<keyword>&limit=<n>
+// 全局搜索：递归遍历工作区，按文件名/目录名做大小写不敏感的子串匹配。
+// 只读、不跟随符号链接（防止越界到工作区之外），结果按名称排序并受 limit 限制。
+func (s *Server) wsSearch(w http.ResponseWriter, r *http.Request) {
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	if q == "" {
+		writeJSON(w, 200, map[string]any{"q": "", "entries": []wsEntry{}, "total": 0, "truncated": false})
+		return
+	}
+	limit := 200
+	if v := strings.TrimSpace(r.URL.Query().Get("limit")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 1000 {
+			limit = n
+		}
+	}
+	base := filepath.Clean(s.m.dir)
+	out := make([]wsEntry, 0, limit)
+	total, truncated := 0, false
+
+	walkErr := filepath.WalkDir(base, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil // 单个条目不可读时跳过，不中断整棵树
+		}
+		if p == base {
+			return nil
+		}
+		// 不跟随符号链接：搜索只统计工作区真实内容，杜绝通过软链跳出根目录。
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.Contains(strings.ToLower(d.Name()), q) {
+			return nil
+		}
+		total++
+		if len(out) >= limit {
+			truncated = true
+			return nil // 继续走完以统计 total，但不再收集
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil
+		}
+		out = append(out, wsEntry{
+			Name:  d.Name(),
+			Path:  s.wsRel(p),
+			Dir:   d.IsDir(),
+			Size:  info.Size(),
+			MTime: info.ModTime().UnixMilli(),
+		})
+		return nil
+	})
+	if walkErr != nil {
+		writeErr(w, 500, walkErr.Error())
+		return
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Dir != out[j].Dir {
+			return out[i].Dir
+		}
+		return strings.ToLower(out[i].Path) < strings.ToLower(out[j].Path)
+	})
+	writeJSON(w, 200, map[string]any{
+		"q": q, "entries": out, "total": total, "truncated": truncated,
+	})
 }
 
 // GET /api/workspace/read?path=<rel> — inline text for view/edit. Binary or oversize

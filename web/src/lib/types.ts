@@ -349,6 +349,12 @@ export interface WorkspaceListing {
   path: string;
   entries: WorkspaceEntry[];
 }
+export interface WorkspaceSearchResult {
+  q: string;
+  entries: WorkspaceEntry[];
+  total: number;
+  truncated: boolean;
+}
 export interface WorkspaceFile {
   path: string;
   size: number;
@@ -1655,6 +1661,8 @@ export interface ScanTask {
   status: ScanStatus;
   stage: ScanStage;
   can_resume: boolean;
+  is_group?: boolean;
+  parent_id?: number;
   progress: Record<string, unknown>;
   summary: Record<string, unknown>;
   log?: string;

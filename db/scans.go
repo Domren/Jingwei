@@ -42,6 +42,9 @@ type ScanTask struct {
 	Phase      string     `json:"phase"`
 	DependsOn  int64      `json:"depends_on,omitempty"`
 	PocTaskID  int64      `json:"poc_task_id,omitempty"`
+	// 父子任务：父任务(is_group=true)代表一次专项扫描，子任务(parent_id>0)是执行明细。
+	ParentID   int64      `json:"parent_id,omitempty"`
+	IsGroup    bool       `json:"is_group,omitempty"`
 	Log        string     `json:"log,omitempty"`
 	Error      string     `json:"error,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`
@@ -67,6 +70,8 @@ type ScanTaskInput struct {
 	TimeoutSeconds int            `json:"timeout_seconds"`
 	Phase          string         `json:"phase,omitempty"`      // discover | poc | ""（single）
 	DependsOn      int64          `json:"depends_on,omitempty"` // POC 任务等待的指纹任务 ID
+	ParentID       int64          `json:"parent_id,omitempty"`  // 子任务归属的父任务 ID
+	IsGroup        bool           `json:"is_group,omitempty"`   // 父任务标记：汇总组，不进扫描队列
 }
 
 // ScanTaskAsset links one discovered asset to a scan task and keeps the
@@ -105,7 +110,7 @@ const scanTaskCols = `id, name, targets::text, mode, poc_ids::text, ports, min_s
        rate_limit, concurrency, timeout_seconds,
        status, stage, progress::text, summary::text, log, error,
        plan::text, resume_requested, created_at, started_at, finished_at,
-       phase, COALESCE(depends_on,0), COALESCE(poc_task_id,0)`
+       phase, COALESCE(depends_on,0), COALESCE(poc_task_id,0), COALESCE(parent_id,0), is_group`
 
 func scanOneScanTask(row interface{ Scan(...any) error }) (*ScanTask, error) {
 	var t ScanTask
@@ -115,7 +120,7 @@ func scanOneScanTask(row interface{ Scan(...any) error }) (*ScanTask, error) {
 		&t.RateLimit, &t.Concurrency, &t.TimeoutSeconds,
 		&t.Status, &t.Stage, &progressRaw, &summaryRaw, &t.Log, &t.Error,
 		&planRaw, &t.ResumeRequested, &t.CreatedAt, &t.StartedAt, &t.FinishedAt,
-		&t.Phase, &t.DependsOn, &t.PocTaskID); err != nil {
+		&t.Phase, &t.DependsOn, &t.PocTaskID, &t.ParentID, &t.IsGroup); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(targetsRaw), &t.Targets)
@@ -191,14 +196,15 @@ func (d *DB) CreateScanTask(in ScanTaskInput) (*ScanTask, error) {
 	row := d.QueryRow(`
 INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
                        create_findings, webshell_inject, webshell_params, proxy,
-                       rate_limit, concurrency, timeout_seconds, phase, depends_on)
-VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16)
+                       rate_limit, concurrency, timeout_seconds, phase, depends_on, parent_id, is_group)
+VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18)
 RETURNING `+scanTaskCols,
 		strings.TrimSpace(in.Name), jsonStringArray(in.Targets), in.Mode, jsonInt64Array(in.POCIDs),
 		in.Ports, in.MinSeverity, in.Fingerprint, in.CreateFindings,
 		in.WebshellInject, jsonObject(in.WebshellParams), strings.TrimSpace(in.Proxy),
 		in.RateLimit, in.Concurrency, in.TimeoutSeconds, in.Phase,
-		sql.NullInt64{Int64: in.DependsOn, Valid: in.DependsOn > 0})
+		sql.NullInt64{Int64: in.DependsOn, Valid: in.DependsOn > 0},
+		sql.NullInt64{Int64: in.ParentID, Valid: in.ParentID > 0}, in.IsGroup)
 	return scanOneScanTask(row)
 }
 
@@ -263,7 +269,8 @@ func (d *DB) ListScanTasksFiltered(limit, offset int, status, keyword string) ([
 	if offset < 0 {
 		offset = 0
 	}
-	where := " WHERE 1=1"
+	// 默认只列顶层任务：子任务(parent_id>0)是父任务的执行明细，不在列表显示。
+	where := " WHERE COALESCE(parent_id,0)=0"
 	args := []any{}
 	if s := strings.TrimSpace(status); s != "" && s != "all" {
 		args = append(args, s)
@@ -290,6 +297,7 @@ func (d *DB) ListScanTasksFiltered(limit, offset int, status, keyword string) ([
 		if err != nil {
 			return nil, 0, err
 		}
+		d.aggregateGroupProgress(t)
 		out = append(out, t)
 	}
 	return out, total, rows.Err()
@@ -300,6 +308,9 @@ func (d *DB) GetScanTask(id int64) (*ScanTask, error) {
 	t, err := scanOneScanTask(d.QueryRow(`SELECT `+scanTaskCols+` FROM scan_tasks WHERE id=$1`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrScanTaskNotFound
+	}
+	if err == nil {
+		d.aggregateGroupProgress(t)
 	}
 	return t, err
 }
@@ -319,7 +330,8 @@ func (d *DB) QueuedScanProxies(limit int) ([]QueuedProxyTask, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 200
 	}
-	rows, err := d.Query(`SELECT id, proxy FROM scan_tasks WHERE status='queued' ORDER BY id LIMIT $1`, limit)
+	// 父任务(is_group)只是汇总节点，不进扫描队列；只有真实子任务/普通任务才被执行。
+	rows, err := d.Query(`SELECT id, proxy FROM scan_tasks WHERE status='queued' AND NOT is_group ORDER BY id LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -394,14 +406,15 @@ func (d *DB) CreateScanTaskDirectPOC(in ScanTaskInput) (*ScanTask, error) {
 	row := d.QueryRow(`
 INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
                        create_findings, webshell_inject, webshell_params, proxy,
-                       rate_limit, concurrency, timeout_seconds, phase, status, stage)
+                       rate_limit, concurrency, timeout_seconds, phase, status, stage, parent_id, is_group)
 VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14,
-        'poc', 'queued', 'queued')
+        'poc', 'queued', 'queued', $15, $16)
 RETURNING `+scanTaskCols,
 		strings.TrimSpace(in.Name), jsonStringArray(in.Targets), in.Mode, jsonInt64Array(in.POCIDs),
 		in.Ports, in.MinSeverity, in.Fingerprint, in.CreateFindings,
 		in.WebshellInject, jsonObject(in.WebshellParams), strings.TrimSpace(in.Proxy),
-		in.RateLimit, in.Concurrency, in.TimeoutSeconds)
+		in.RateLimit, in.Concurrency, in.TimeoutSeconds,
+		sql.NullInt64{Int64: in.ParentID, Valid: in.ParentID > 0}, in.IsGroup)
 	return scanOneScanTask(row)
 }
 
@@ -420,14 +433,15 @@ func (d *DB) CreateScanTaskBlocked(in ScanTaskInput) (*ScanTask, error) {
 	row := d.QueryRow(`
 INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
                        create_findings, webshell_inject, webshell_params, proxy,
-                       rate_limit, concurrency, timeout_seconds, phase, depends_on, status, stage)
-VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, 'blocked', 'blocked')
+                       rate_limit, concurrency, timeout_seconds, phase, depends_on, status, stage, parent_id, is_group)
+VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, 'blocked', 'blocked', $17, $18)
 RETURNING `+scanTaskCols,
 		strings.TrimSpace(in.Name), jsonStringArray(in.Targets), in.Mode, jsonInt64Array(in.POCIDs),
 		in.Ports, in.MinSeverity, in.Fingerprint, in.CreateFindings,
 		in.WebshellInject, jsonObject(in.WebshellParams), strings.TrimSpace(in.Proxy),
 		in.RateLimit, in.Concurrency, in.TimeoutSeconds, in.Phase,
-		sql.NullInt64{Int64: in.DependsOn, Valid: in.DependsOn > 0})
+		sql.NullInt64{Int64: in.DependsOn, Valid: in.DependsOn > 0},
+		sql.NullInt64{Int64: in.ParentID, Valid: in.ParentID > 0}, in.IsGroup)
 	return scanOneScanTask(row)
 }
 
@@ -471,16 +485,17 @@ func (d *DB) CreatePocTaskForDiscover(discover *ScanTask) (*ScanTask, error) {
 	row := d.QueryRow(`
 INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
                        create_findings, webshell_inject, webshell_params, proxy,
-                       rate_limit, concurrency, timeout_seconds, phase, plan, resume_requested)
+                       rate_limit, concurrency, timeout_seconds, phase, plan, resume_requested, parent_id)
 VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14,
-        'poc', $15::jsonb, true)
+        'poc', $15::jsonb, true, $16)
 RETURNING `+scanTaskCols,
 		discover.Name+" · POC", jsonStringArray(discover.Targets), discover.Mode,
 		jsonInt64Array(discover.POCIDs), discover.Ports, discover.MinSeverity,
 		discover.Fingerprint, discover.CreateFindings, discover.WebshellInject,
 		jsonObject(discover.WebshellParams), discover.Proxy,
 		discover.RateLimit, discover.Concurrency, discover.TimeoutSeconds,
-		jsonObject(map[string]any{"plan": discover.Plan, "summary": discover.Summary}))
+		jsonObject(map[string]any{"plan": discover.Plan, "summary": discover.Summary}),
+		sql.NullInt64{Int64: discover.ParentID, Valid: discover.ParentID > 0})
 	return scanOneScanTask(row)
 }
 
@@ -1082,4 +1097,73 @@ WHERE id=$1 AND status IN ('failed','canceled')
 	}
 	n, _ := res.RowsAffected()
 	return n > 0, nil
+}
+
+// aggregateGroupProgress 对父任务(is_group)实时从子任务聚合状态/进度/阶段。
+// 父任务本身不入扫描队列，它的展示状态完全由派生的 discover/POC 子任务决定。
+func (d *DB) aggregateGroupProgress(t *ScanTask) {
+	if t == nil || !t.IsGroup {
+		return
+	}
+	var total, done, failed, running, queued, blocked, discTotal, discDone, pocTotal, pocDone int
+	err := d.QueryRow(`SELECT
+		count(*),
+		count(*) FILTER (WHERE status='done'),
+		count(*) FILTER (WHERE status='failed'),
+		count(*) FILTER (WHERE status='running'),
+		count(*) FILTER (WHERE status='queued'),
+		count(*) FILTER (WHERE status='blocked'),
+		count(*) FILTER (WHERE phase='discover'),
+		count(*) FILTER (WHERE phase='discover' AND status='done'),
+		count(*) FILTER (WHERE phase='poc'),
+		count(*) FILTER (WHERE phase='poc' AND status='done')
+	FROM scan_tasks WHERE parent_id=$1`, t.ID).Scan(
+		&total, &done, &failed, &running, &queued, &blocked,
+		&discTotal, &discDone, &pocTotal, &pocDone)
+	if err != nil {
+		return
+	}
+	finished := done + failed
+	pct := 0
+	if total > 0 {
+		pct = finished * 100 / total
+	}
+	if t.Progress == nil {
+		t.Progress = map[string]any{}
+	}
+	stage := fmt.Sprintf("指纹 %d/%d · POC %d/%d", discDone, discTotal, pocDone, pocTotal)
+	t.Progress["group_total"] = total
+	t.Progress["group_done"] = done
+	t.Progress["group_failed"] = failed
+	t.Progress["group_percent"] = pct
+	t.Progress["group_stage"] = stage
+	var results, findings int
+	_ = d.QueryRow(`SELECT
+		COALESCE(sum(COALESCE(summary->>'results','0')::int),0),
+		COALESCE(sum(COALESCE(summary->>'findings','0')::int),0)
+	FROM scan_tasks WHERE parent_id=$1`, t.ID).Scan(&results, &findings)
+	if t.Summary == nil {
+		t.Summary = map[string]any{}
+	}
+	t.Summary["results"] = results
+	t.Summary["findings"] = findings
+	t.Summary["group_total"] = total
+	t.Summary["group_done"] = done
+	t.Summary["group_failed"] = failed
+
+	switch {
+	case total == 0:
+		t.Status, t.Stage = "queued", "queued"
+	case running > 0:
+		t.Status = "running"
+		if discDone < discTotal {
+			t.Stage = "discover"
+		} else {
+			t.Stage = "scan"
+		}
+	case queued > 0 || blocked > 0:
+		t.Status, t.Stage = "queued", "queued"
+	default:
+		t.Status, t.Stage = "done", "done"
+	}
 }

@@ -2782,35 +2782,51 @@ func (s *Server) createScanTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "没有可扫描的目标")
 		return
 	}
+	// 父任务：代表这一整批 URL 的专项扫描，只建一条、进任务列表；引擎派生的
+	// discover/POC 子任务通过 parent_id 挂到它下面作为执行明细（列表隐藏）。
+	// 父任务 is_group=true，不进扫描队列，进度由子任务实时聚合而来。
+	groupReq := req
+	groupReq.Targets = req.Targets
+	groupReq.Phase = ""
+	groupReq.DependsOn = 0
+	groupReq.ParentID = 0
+	groupReq.IsGroup = true
+	group, err := pg.CreateScanTask(groupReq)
+	if err != nil {
+		writeErr(w, 500, "创建扫描父任务失败: "+err.Error())
+		return
+	}
+	parentID := group.ID
+
 	if req.Phase == "poc_direct" {
-		created := make([]*db.ScanTask, 0, len(req.Targets))
 		for i, target := range req.Targets {
 			one := req
 			one.Targets = []string{target}
 			one.Phase = "poc"
+			one.ParentID = parentID
 			one.Name = fmt.Sprintf("%s [%d/%d] %s", req.Name, i+1, len(req.Targets), target)
-			task, err := pg.CreateScanTaskDirectPOC(one)
+			_, err := pg.CreateScanTaskDirectPOC(one)
 			if err != nil {
 				writeErr(w, 500, fmt.Sprintf("创建 POC 任务失败（第 %d 个）: %s", i+1, err.Error()))
 				return
 			}
-			created = append(created, task)
 		}
 		if s.scanMgr != nil {
 			s.scanMgr.wakeup()
 		}
-		writeJSON(w, 201, map[string]any{
-			"created": len(created), "tasks": created,
-			"note": fmt.Sprintf("已建 %d 个纯 POC 任务，按并发上限排队", len(created)),
-		})
+		if group.Summary == nil {
+			group.Summary = map[string]any{}
+		}
+		group.Summary["note"] = fmt.Sprintf("已建 1 个父任务，派生 %d 个纯 POC 子任务，按并发上限排队", len(req.Targets))
+		writeJSON(w, 201, group)
 		return
 	}
-	created := make([]*db.ScanTask, 0, len(req.Targets)*2)
 	for i, target := range req.Targets {
 		one := req
 		one.Targets = []string{target}
 		one.Phase = "discover"
 		one.DependsOn = 0
+		one.ParentID = parentID
 		one.Name = fmt.Sprintf("%s [%d/%d] %s", req.Name, i+1, len(req.Targets), target)
 		discover, err := pg.CreateScanTask(one)
 		if err != nil {
@@ -2828,15 +2844,15 @@ func (s *Server) createScanTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = pg.LinkPocTask(discover.ID, pocTask.ID)
-		created = append(created, discover, pocTask)
 	}
 	if s.scanMgr != nil {
 		s.scanMgr.wakeup()
 	}
-	writeJSON(w, 201, map[string]any{
-		"created": len(created), "tasks": created,
-		"note": fmt.Sprintf("已建 %d 个目标 × 2 阶段 = %d 个任务，按并发上限排队", len(req.Targets), len(created)),
-	})
+	if group.Summary == nil {
+		group.Summary = map[string]any{}
+	}
+	group.Summary["note"] = fmt.Sprintf("已建 1 个父任务，派生 %d 个目标 × 2 阶段 = %d 个子任务，按并发上限排队", len(req.Targets), len(req.Targets)*2)
+	writeJSON(w, 201, group)
 }
 
 // normalizeScanWebshell validates the optional webshell-injection settings and

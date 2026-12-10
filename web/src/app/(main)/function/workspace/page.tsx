@@ -11,8 +11,10 @@ import {
   HardDriveIcon,
   RefreshCwIcon,
   SaveIcon,
+  SearchIcon,
   Trash2Icon,
   UploadIcon,
+  XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -45,7 +47,6 @@ import {
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
 import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
-
 function fmtSize(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
@@ -78,6 +79,16 @@ export default function WorkspacePage() {
   const [mkdirName, setMkdirName] = React.useState("");
   const uploadRef = React.useRef<HTMLInputElement>(null);
 
+  // 全局搜索：输入关键词后在工作区里递归按文件名/目录名查找。
+  const [query, setQuery] = React.useState("");
+  const [searching, setSearching] = React.useState(false);
+  const [results, setResults] = React.useState<WorkspaceEntry[]>([]);
+  const [searchTotal, setSearchTotal] = React.useState(0);
+  const [searchTruncated, setSearchTruncated] = React.useState(false);
+  const searchSeq = React.useRef(0);
+
+  const active = query.trim() !== "";
+
   const load = React.useCallback(
     (p: string) => {
       setLoading(true);
@@ -96,6 +107,37 @@ export default function WorkspacePage() {
   React.useEffect(() => {
     load("");
   }, [load]);
+
+  // 搜索防抖：停止输入 250ms 后发起；用递增序号丢弃过期响应，避免竞态覆盖。
+  React.useEffect(() => {
+    const q = query.trim();
+    if (!q) {
+      setResults([]);
+      setSearchTotal(0);
+      setSearchTruncated(false);
+      setSearching(false);
+      return;
+    }
+    setSearching(true);
+    const seq = ++searchSeq.current;
+    const timer = window.setTimeout(() => {
+      api
+        .workspaceSearch(q)
+        .then((r) => {
+          if (seq !== searchSeq.current) return; // 已有更新的请求，丢弃本次结果
+          setResults(r.entries);
+          setSearchTotal(r.total);
+          setSearchTruncated(r.truncated);
+        })
+        .catch((e) => {
+          if (seq === searchSeq.current) toast.error(`搜索失败：${(e as Error).message}`);
+        })
+        .finally(() => {
+          if (seq === searchSeq.current) setSearching(false);
+        });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [query]);
 
   const crumbs = React.useMemo(() => {
     const parts = path ? path.split("/") : [];
@@ -173,6 +215,28 @@ export default function WorkspacePage() {
 
   return (
     <div className="flex flex-col gap-4">
+      {/* 全局搜索：文件名/文件夹名，跨整个工作区递归匹配 */}
+      <div className="relative">
+        <SearchIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2" />
+        <Input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="全局搜索文件名或文件夹名…"
+          className="pr-9 pl-9"
+          spellCheck={false}
+        />
+        {query ? (
+          <button
+            type="button"
+            onClick={() => setQuery("")}
+            className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2 -translate-y-1/2 rounded p-1"
+            title="清空搜索"
+          >
+            <XIcon className="size-4" />
+          </button>
+        ) : null}
+      </div>
+
       {/* 头部：面包屑 + 操作 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-1 text-sm">
@@ -219,6 +283,83 @@ export default function WorkspacePage() {
         </div>
       </div>
 
+      {active ? (
+        /* 搜索结果：跨工作区递归匹配文件名/文件夹名 */
+        <Card>
+          <CardContent className="p-0">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>名称</TableHead>
+                  <TableHead className="w-28 text-right">大小</TableHead>
+                  <TableHead className="w-40">修改时间</TableHead>
+                  <TableHead className="w-24 text-right">操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {results.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={4} className="text-muted-foreground py-10 text-center text-sm">
+                      {searching ? "搜索中…" : `未找到匹配“${query.trim()}”的文件或文件夹`}
+                    </TableCell>
+                  </TableRow>
+                )}
+                {results.map((e) => (
+                  <TableRow key={e.path}>
+                    <TableCell>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          // 打开所在目录（对目录则直接进入），并清空搜索回到浏览态。
+                          const dirPath = e.dir
+                            ? e.path
+                            : e.path.includes("/")
+                              ? e.path.slice(0, e.path.lastIndexOf("/"))
+                              : "";
+                          setQuery("");
+                          load(dirPath);
+                          if (!e.dir) openFile(e);
+                        }}
+                        className="flex items-center gap-2 text-left hover:underline"
+                        title={e.path}
+                      >
+                        {e.dir ? (
+                          <FolderIcon className="size-4 shrink-0 text-blue-500" />
+                        ) : (
+                          <FileIcon className="text-muted-foreground size-4 shrink-0" />
+                        )}
+                        <span className="truncate font-mono text-sm">{e.path}</span>
+                      </button>
+                    </TableCell>
+                    <TableCell className="text-muted-foreground text-right font-mono text-xs">
+                      {e.dir ? "—" : fmtSize(e.size)}
+                    </TableCell>
+                    <TableCell className="text-muted-foreground text-xs">{fmtTime(e.mtime)}</TableCell>
+                    <TableCell>
+                      <div className="flex items-center justify-end gap-1">
+                        {!e.dir && (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="size-7"
+                            title="下载"
+                            onClick={() => api.workspaceDownload(e.path).catch((err) => toast.error(`下载失败：${(err as Error).message}`))}
+                          >
+                            <DownloadIcon className="size-3.5" />
+                          </Button>
+                        )}
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+            <div className="text-muted-foreground border-t px-3 py-2 text-xs">
+              共 {searchTotal} 个匹配{searchTruncated ? `，仅显示前 ${results.length} 个，请细化关键词` : ""}
+            </div>
+          </CardContent>
+        </Card>
+      ) : (
       <Card>
         <CardContent className="p-0">
           <Table>
@@ -288,6 +429,7 @@ export default function WorkspacePage() {
           </Table>
         </CardContent>
       </Card>
+      )}
 
       {/* 文件查看 / 编辑 */}
       <Sheet open={edit !== null} onOpenChange={(o) => !o && setEdit(null)}>

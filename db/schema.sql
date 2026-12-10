@@ -1742,6 +1742,11 @@ ALTER TABLE scan_tasks ADD COLUMN IF NOT EXISTS webshell_params JSONB NOT NULL D
 -- 可选代理：http(s):// 或 socks5(h)://，整轮扫描（发现/nuclei/弱口令/深度利用子任务）都经它出站。
 ALTER TABLE scan_tasks ADD COLUMN IF NOT EXISTS proxy TEXT NOT NULL DEFAULT '';
 
+-- 父子任务：父任务(is_group)汇总一批 URL 的专项扫描，子任务(parent_id)为执行明细。
+ALTER TABLE scan_tasks ADD COLUMN IF NOT EXISTS parent_id BIGINT REFERENCES scan_tasks(id) ON DELETE CASCADE;
+ALTER TABLE scan_tasks ADD COLUMN IF NOT EXISTS is_group BOOLEAN NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS idx_scan_tasks_parent ON scan_tasks(parent_id, id);
+
 CREATE TABLE IF NOT EXISTS scan_task_assets (
     scan_task_id BIGINT NOT NULL REFERENCES scan_tasks(id) ON DELETE CASCADE,
     asset_id     BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,

@@ -358,7 +358,7 @@ export default function ICPQueryPage() {
           <Textarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder={"企业全称，一行一个（或用逗号分隔）\n例如：\n浙江亚太药业股份有限公司\n绍兴市智仁科技有限公司"}
+            placeholder={"企业全称，一行一个（或用逗号分隔）"}
             className="min-h-[132px] font-mono text-xs"
             disabled={busy}
           />

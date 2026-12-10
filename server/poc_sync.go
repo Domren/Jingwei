@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,6 +22,28 @@ import (
 // 用 codeload 而不是 git clone：镜像里没有 git，也不该为了同步模板装一个。
 const nucleiTemplatesZip = "https://codeload.github.com/projectdiscovery/nuclei-templates/zip/refs/heads/main"
 
+// nucleiTemplatesMirrors 是内置的国内 GitHub 加速前缀，按顺序尝试。
+// 同步优先在线拉最新 main 分支（镜像内置库只是构建期快照，拿不到之后新披露的
+// CVE）；国内直连 codeload 常被限速到无法完成，所以先走这些加速前缀，全部失败
+// 再直连，最后才回退内置快照。
+var nucleiTemplatesMirrors = []string{
+	"https://ghfast.top/",
+	"https://ghproxy.net/",
+	"https://gh-proxy.com/",
+	"https://ghproxy.cc/",
+	"https://mirror.ghproxy.com/",
+}
+
+// nucleiTemplatesSrcs 返回依次尝试的下载地址：加速源包装在前，直连压后兜底。
+func nucleiTemplatesSrcs() []string {
+	out := make([]string, 0, len(nucleiTemplatesMirrors)+1)
+	for _, m := range nucleiTemplatesMirrors {
+		out = append(out, m+nucleiTemplatesZip)
+	}
+	out = append(out, nucleiTemplatesZip)
+	return out
+}
+
 // nucleiSyncWorkers 与 cmd/pocsync 保持一致：解析是 CPU 活，写库是 IO 活，
 // 8 路足够把一万多个模板压到一两分钟，又不会把容器内存打满。
 const nucleiSyncWorkers = 8
@@ -28,8 +51,16 @@ const nucleiSyncWorkers = 8
 var nucleiSkipDirs = map[string]bool{
 	"workflows": true, // 多模板编排，YAML 结构与单模板不同
 	"helpers":   true, // 片段包含，不是可执行模板
+	"profiles":  true, // 扫描档案：只列模板目录，没有 info.name，不是模板
 	".github":   true,
 	".git":      true,
+}
+
+// nucleiSkipFiles 是仓库里长得像 YAML、但不是可执行模板的配置文件（无 info.name）。
+var nucleiSkipFiles = map[string]bool{
+	".pre-commit-config.yml":  true,
+	"wappalyzer-mapping.yml":  true,
+	"wappalyzer-mapping.yaml": true,
 }
 
 // pocSyncState 记一次 nuclei 模板同步的进度。进程内单例：同一时间只允许一个
@@ -124,9 +155,10 @@ func (s *Server) pgNucleiSyncStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // bundledNucleiDir holds the nuclei-templates snapshot baked into the image at
-// build time. Runtime download from GitHub is often unusably slow on domestic
-// links, so the sync button prefers this local copy and only falls back to the
-// network when the image was built without it.
+// build time. It is a build-time snapshot and never contains CVEs disclosed
+// after the image was built, so the sync button now prefers pulling the latest
+// main branch online (via domestic mirrors) and only falls back to this copy
+// when every download source fails.
 const bundledNucleiDir = "/opt/nuclei-templates"
 
 func (s *Server) runNucleiSync() {
@@ -141,36 +173,51 @@ func (s *Server) runNucleiSync() {
 		st.mu.Unlock()
 	}()
 
-	root := bundledNucleiDir
+	// 优先在线拉最新 main 分支；加速源全失败且直连也失败时，才回退内置快照。
+	root := ""
 	cleanup := func() {}
-	if info, err := os.Stat(root); err != nil || !info.IsDir() {
-		tmp, err := tmpstore.Make(s.m.dir, tmpstore.KindWork, "nuclei-sync-*")
-		if err != nil {
-			st.fail(fmt.Errorf("创建临时目录失败: %w", err))
-			return
-		}
-		cleanup = func() { _ = os.RemoveAll(tmp) }
-
-		st.setStage("下载 nuclei 模板库")
-		zipPath := filepath.Join(tmp, "nuclei-templates.zip")
-		if err := downloadToFile(nucleiTemplatesZip, zipPath); err != nil {
-			st.fail(fmt.Errorf("下载模板库失败: %w", err))
-			return
-		}
-
-		st.setStage("解压模板库")
-		extractDir := filepath.Join(tmp, "extract")
-		if err := unzipTo(zipPath, extractDir); err != nil {
-			st.fail(fmt.Errorf("解压模板库失败: %w", err))
-			return
-		}
-		root, err = findNucleiRoot(extractDir)
-		if err != nil {
-			st.fail(err)
-			return
-		}
+	if tmp, err := tmpstore.Make(s.m.dir, tmpstore.KindWork, "nuclei-sync-*"); err != nil {
+		st.fail(fmt.Errorf("创建临时目录失败: %w", err))
+		return
 	} else {
-		st.setStage("导入镜像内置模板库")
+		cleanup = func() { _ = os.RemoveAll(tmp) }
+		zipPath := filepath.Join(tmp, "nuclei-templates.zip")
+
+		st.setStage("下载最新 nuclei 模板库")
+		usedURL, err := downloadFirstOK(nucleiTemplatesSrcs(), zipPath)
+		if err != nil {
+			log.Printf("[pocsync] 所有在线模板源均失败，回退内置快照: %v", err)
+			cleanup()
+			cleanup = func() {}
+			root = ""
+		} else {
+			log.Printf("[pocsync] 模板库下载源命中: %s", usedURL)
+			st.setStage("解压模板库")
+			extractDir := filepath.Join(tmp, "extract")
+			if err := unzipTo(zipPath, extractDir); err != nil {
+				log.Printf("[pocsync] 解压下载的模板库失败，回退内置快照: %v", err)
+				cleanup()
+				cleanup = func() {}
+				root = ""
+			} else if r, err := findNucleiRoot(extractDir); err != nil {
+				log.Printf("[pocsync] 定位模板根目录失败，回退内置快照: %v", err)
+				cleanup()
+				cleanup = func() {}
+				root = ""
+			} else {
+				root = r
+			}
+		}
+	}
+
+	if root == "" {
+		if info, err := os.Stat(bundledNucleiDir); err == nil && info.IsDir() {
+			root = bundledNucleiDir
+			st.setStage("在线不可用，导入镜像内置模板库")
+		} else {
+			st.fail(fmt.Errorf("在线下载失败且镜像无内置模板库"))
+			return
+		}
 	}
 	defer cleanup()
 
@@ -192,6 +239,7 @@ func (s *Server) runNucleiSync() {
 				content, err := os.ReadFile(path)
 				if err != nil {
 					atomic.AddInt64(&st.failed, 1)
+					log.Printf("[pocsync][failed][read] %s: %v", path, err)
 					continue
 				}
 				rel, _ := filepath.Rel(root, path)
@@ -200,6 +248,7 @@ func (s *Server) runNucleiSync() {
 				if err != nil {
 					// workflows/helpers 等非单模板文件本来就会被跳过，计入失败便于观察比例。
 					atomic.AddInt64(&st.failed, 1)
+					log.Printf("[pocsync][failed][parse] %s: %v", rel, err)
 					continue
 				}
 				sourceURL := "https://github.com/projectdiscovery/nuclei-templates/blob/main/" + filepath.ToSlash(rel)
@@ -211,6 +260,7 @@ func (s *Server) runNucleiSync() {
 					atomic.AddInt64(&st.dup, 1)
 				default:
 					atomic.AddInt64(&st.failed, 1)
+					log.Printf("[pocsync][failed][insert] %s: %v", rel, err)
 				}
 			}
 		}()
@@ -222,9 +272,36 @@ func (s *Server) runNucleiSync() {
 	wg.Wait()
 }
 
+// downloadFirstOK 依次尝试多个地址，第一个成功（HTTP 200 且完整写入）即返回其 URL。
+// 每个源失败都会清理半截文件并继续下一个，避免把残缺 zip 当成功。
+func downloadFirstOK(urls []string, dst string) (string, error) {
+	var lastErr error
+	for i, u := range urls {
+		if i > 0 {
+			_ = os.Remove(dst)
+		}
+		if err := downloadToFile(u, dst); err == nil {
+			return u, nil
+		} else {
+			lastErr = err
+			log.Printf("[pocsync] 模板源失败（%d/%d）%s: %v", i+1, len(urls), u, err)
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("无可用下载源")
+	}
+	return "", lastErr
+}
+
 func downloadToFile(url, dst string) error {
-	client := &http.Client{Timeout: 10 * time.Minute}
-	resp, err := client.Get(url)
+	// 单源限时 5 分钟：加速源若不可用要尽快失败、切下一个，而不是卡满 10 分钟。
+	client := &http.Client{Timeout: 5 * time.Minute}
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "jingwei-pocsync")
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -237,8 +314,15 @@ func downloadToFile(url, dst string) error {
 		return err
 	}
 	defer f.Close()
-	_, err = io.Copy(f, resp.Body)
-	return err
+	n, err := io.Copy(f, resp.Body)
+	if err != nil {
+		return err
+	}
+	// 空文件或明显过小视为失败（正常模板库压缩包 >1MB）。
+	if n < 1<<20 {
+		return fmt.Errorf("下载内容过小（%d 字节），疑似被拦截或截断", n)
+	}
+	return nil
 }
 
 func unzipTo(src, dst string) error {
@@ -312,6 +396,9 @@ func collectNucleiTemplates(root string) ([]string, error) {
 		}
 		ext := strings.ToLower(filepath.Ext(path))
 		if ext != ".yaml" && ext != ".yml" {
+			return nil
+		}
+		if nucleiSkipFiles[d.Name()] {
 			return nil
 		}
 		out = append(out, path)

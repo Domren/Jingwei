@@ -187,6 +187,7 @@ import type {
   WebshellInput,
   WorkspaceFile,
   WorkspaceListing,
+  WorkspaceSearchResult,
 } from "@/lib/types";
 
 export type ApiInit = RequestInit & { skipAuthRedirect?: boolean };
@@ -579,6 +580,8 @@ export const api = {
 
   // ---- workspace file manager (workDir) ----
   workspaceList: (path = "") => get<WorkspaceListing>(`/workspace/list?path=${encodeURIComponent(path)}`),
+  workspaceSearch: (q: string, limit = 200) =>
+    get<WorkspaceSearchResult>(`/workspace/search?q=${encodeURIComponent(q)}&limit=${limit}`),
   workspaceRead: (path: string) => get<WorkspaceFile>(`/workspace/read?path=${encodeURIComponent(path)}`),
   workspaceWrite: (path: string, content: string) =>
     post<{ ok: boolean; path: string }>(`/workspace/write`, { path, content }),
