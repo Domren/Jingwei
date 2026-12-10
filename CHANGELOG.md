@@ -2,6 +2,32 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.9.3] - 2026-12-10
+
+### 新增
+
+- **专项扫描「父任务 + 子任务」两级结构**：选一批 URL + POC 创建扫描时只生成一条父任务，
+  引擎按目标派生的 discover / POC 子任务通过 `parent_id` 挂在父任务下作为执行明细，
+  不再在任务列表里逐条刷屏。父任务不进扫描队列（`is_group`），实时聚合子任务进度
+  （完成百分比 + 「指纹 x/y · POC x/y」阶段）；子任务执行流水线逻辑保持不变。
+  `scan_tasks` 新增 `parent_id` / `is_group` 字段（迁移 `0002_scan_task_parent`）。
+- **工作空间全局搜索**：新增 `GET /api/workspace/search`，递归按文件名/文件夹名匹配；
+  前端工作空间顶部搜索框输入即搜（250ms 防抖），结果显示完整相对路径，可跳转所在目录或打开文件。
+
+### 变更
+
+- **POC 同步改为在线拉取最新模板库**：同步优先从内置的多个国内 GitHub 加速源
+  （`ghfast.top` / `ghproxy.net` / `gh-proxy.com` 等）下载 nuclei-templates 主分支，
+  直连兜底、镜像内置快照最后兜底——不再固定使用构建期快照，能拉到之后新披露的 CVE。
+  单源下载限时 5 分钟并校验最小体积，失败自动切换下一个源。
+- **同步跳过非模板配置文件**：`profiles/` 目录、`.pre-commit-config.yml`、
+  `wappalyzer-mapping.yml` 等没有 `info.name` 的配置不再计入同步失败。
+- 同步失败条目会打日志（`[pocsync][failed][parse|insert|read] <文件>: <原因>`）便于排查。
+
+### 修复
+
+- **ICP 查询输入框**：去掉占位符里的示例企业名，只保留「企业全称，一行一个（或用逗号分隔）」。
+
 ## [1.9.2] - 2026-12-09
 
 ### 修复
