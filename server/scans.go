@@ -1896,6 +1896,12 @@ func (r *scanRun) recordExposedService(pf scanner.PortFinding, service string, a
 	}
 	hostPort := net.JoinHostPort(pf.IP, strconv.Itoa(pf.Port))
 	templateID := "exposed-service-" + strings.ToLower(service)
+	// 只有 TCP 可连、没有协议级证据的端口不生成发现：中间设备会对任意端口 accept，
+	// 这类端口报成「服务对外暴露」就是误报。资产里仍保留该端口，只是不下结论。
+	if !pf.Verified {
+		r.logf("discover", "跳过服务暴露发现 %s（%s）：未取得协议级证据（%s）", hostPort, service, pf.VerifyDetail)
+		return false
+	}
 	// Banner 是端口探测唯一真实抓到的协议字节，渲染成 hexdump 后即可逐字节复现，
 	// 所以写入发现的原始报文列，而不是让报告落到「未采集到原始报文」。
 	packet := scanner.ProtocolBannerPacket(service, hostPort, pf.BannerRaw)

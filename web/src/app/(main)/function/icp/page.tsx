@@ -300,6 +300,14 @@ export default function ICPQueryPage() {
     toast.success("已导出 " + String(lines.length - 1) + " 行");
   };
 
+  // 导出「历史查询」：走服务端 CSV（/api/icp/export），口径与上面分页表一致（每企业最新一条），
+  // 不受本页内存 rows 影响，刷新后照样能导。
+  const exportHistory = () => {
+    const a = document.createElement("a");
+    a.href = `/api/icp/export?result=${histResult === "all" ? "" : histResult}`;
+    a.click();
+  };
+
   const counting = rows.some((r) => r.state === "running" || r.state === "pending");
 
   return (
@@ -578,7 +586,12 @@ export default function ICPQueryPage() {
               </SelectContent>
             </Select>
           </div>
-          <div className="text-muted-foreground text-xs">每页 {histPageSize} 条 · 按「查询时间」倒序（最新查过的在最上）</div>
+          <div className="flex items-center gap-3">
+            <Button variant="outline" size="sm" onClick={exportHistory} disabled={histTotal === 0}>
+              <DownloadIcon /> 导出历史 CSV
+            </Button>
+            <div className="text-muted-foreground text-xs">每页 {histPageSize} 条 · 按「查询时间」倒序（最新查过的在最上）</div>
+          </div>
         </div>
         <Table>
           <TableHeader>

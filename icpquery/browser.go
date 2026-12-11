@@ -289,7 +289,8 @@ async function solveAndDrag(page, company, tries) {
         const j = await resp.json().catch(() => null);
         page.__qBody = j ? JSON.stringify(j).slice(0, 600) : null;
         const picked = pickList(j);
-        if (picked) page.__qList = picked;
+        // 标记来源：自动查询（页面自己发的）可信度高于「会话直查」（sign 可能失效）。
+        if (picked) { page.__qList = picked; page.__qAuto = true; }
       }
       if (resp.url().includes('/api/image/checkImage')) {
         const j = await resp.json().catch(() => null);
@@ -557,7 +558,7 @@ async function queryOne(context, company, budgetMs, sliderTries) {
             window.__directList = (j && j.params && Array.isArray(j.params.list)) ? j.params.list : null;
           }, { uuid: page.__uuid, sign: page.__sign, company: company });
           const direct = await page.evaluate(() => window.__directList);
-          if (direct) page.__qList = direct;
+          if (direct) { page.__qList = direct; page.__qDirect = true; }
         } else {
           jlog(company + ' 缺 uuid/sign，无法直查（uuid=' + !!page.__uuid + ' sign=' + !!page.__sign + ' paramsType=' + page.__checkParamsType + ' body=' + page.__checkBody + '）');
         }
@@ -577,16 +578,34 @@ async function queryOne(context, company, budgetMs, sliderTries) {
       return els.map(r => Array.from(r.querySelectorAll('td')).map(td => td.innerText.trim()).filter(Boolean))
         .filter(a => a.length >= 5);
     });
-    // 首选：直接解析查询接口响应（结构化、含域名，不依赖表格渲染）。
+    // 结果判定（2026-12 用户口径重写）：
+    //   「确认无备案」必须有可靠佐证 —— 接口明确返回空列表 且 页面渲染出可见空态，
+    //   或无接口响应但页面有可见空态（真实空态）。二者都没有，一律判「查询失败」，
+    //   绝不冒充无备案。此前「空列表无条件判无备案」「无响应靠页面文案猜无备案」，
+    //   导致真实有备案的单位被大批误判（云端 96% 无备案的失真即源于此）。
     const apiList = page.__qList;
     const records = [];
-    // 接口明确返回了 list（哪怕是空数组）就算查询完成：空数组 = 该单位确认无备案，
-    // 这是正常业务结果，不能当查询失败。没抓到响应（null）才走表格兜底。
-    if (Array.isArray(apiList)) {
-      if (apiList.length === 0) {
-        jlog(company + ' 接口返回空列表（确认无 ICP 备案）');
-        return { records: [], noRecord: true };
-      }
+    // 空态检测：只认「可见」的明确空态文案，避免命中被 CSS 隐藏的默认占位元素。
+    const detectEmptyState = async () => {
+      return await page.evaluate(() => {
+        const sels = '.el-table__empty-text, .ant-empty-description, .empty-text, .no-data, .el-empty__description';
+        const visible = (el) => {
+          if (!el) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        for (const el of Array.from(document.querySelectorAll(sels))) {
+          if (visible(el) && el.innerText && el.innerText.trim()) return el.innerText.trim();
+        }
+        const body = document.body ? document.body.innerText : '';
+        const m = body.match(/暂无数据|暂无查询结果|没有找到|未查询到|无相关数据|查询结果为空/);
+        return m ? m[0] : '';
+      }).catch(() => '');
+    };
+    // 1) 有接口记录 → 有备案（可靠，直接返回）。
+    if (Array.isArray(apiList) && apiList.length > 0) {
       const seenRec = {};
       for (const it of apiList) {
         const key = (it.serviceLicence || '') + '|' + (it.unitName || '');
@@ -605,46 +624,46 @@ async function queryOne(context, company, budgetMs, sliderTries) {
       jlog(company + ' 接口返回 ' + apiList.length + ' 条（去重后 ' + records.length + '），域名: ' + records.map(r => r.siteDomain).join(','));
       return { records, noRecord: false };
     }
-    // 兜底：接口没抓到就回到表格行解析。
-    jlog(company + ' 接口无数据，回退表格解析（行数 ' + rows.length + '）');
-    const seenRec = {};
-    for (const r of rows) {
-      if (r[0] && !isNaN(parseInt(r[0]))) {
-        const key = (r[3] || '') + '|' + (r[1] || '');
-        if (seenRec[key]) continue;
-        seenRec[key] = 1;
-        records.push({ unitName: r[1], unitNature: r[2], siteLicense: r[3], updateDate: r[4] });
+    // 2) 接口没抓到响应（apiList=null）→ 回退表格解析（表格有记录仍算有备案）。
+    if (!Array.isArray(apiList)) {
+      jlog(company + ' 接口无数据，回退表格解析（行数 ' + rows.length + '）');
+      const seenRec = {};
+      for (const r of rows) {
+        if (r[0] && !isNaN(parseInt(r[0]))) {
+          const key = (r[3] || '') + '|' + (r[1] || '');
+          if (seenRec[key]) continue;
+          seenRec[key] = 1;
+          records.push({ unitName: r[1], unitNature: r[2], siteLicense: r[3], updateDate: r[4] });
+        }
       }
-    }
-    // 详情页抓「网站域名」+ 主体备案号（表格兜底时才需要；失败不阻断）。
-    if (records.length > 0) {
-      try {
-        await page.locator('text=详情').first().click();
-        await sleep(1500);
-        const body = await page.evaluate(() => document.body.innerText);
-        const m = body.match(/网站域名：\s*\n?\s*([^\n]+)/);
-        if (m && m[1]) { const dom = m[1].trim(); for (const rec of records) rec.siteDomain = dom; }
-        const ml = body.match(/ICP备案\/许可证号：\s*\n?\s*([^\n]+)/);
-        if (ml && ml[1]) for (const rec of records) rec.mainLicense = ml[1].trim();
-      } catch (e) { jlog(company + ' 详情页抓取失败（不影响记录）: ' + e.message); }
-    }
-    if (records.length === 0) {
-      // 接口响应没抓到（或被改版）时，用页面空态文案判定「确认无备案」。
-      // 没有空态标记就是真的没查到东西（查询失败），不能猜。
-      const emptyTxt = await page.evaluate(() => {
-        const el = document.querySelector('.el-table__empty-text, .ant-empty-description, .empty-text, .no-data');
-        if (el && el.innerText && el.innerText.trim()) return el.innerText.trim();
-        const body = document.body ? document.body.innerText : '';
-        const m = body.match(/暂无数据|暂无查询结果|没有找到|未查询到|无相关数据|查询结果为空/);
-        return m ? m[0] : '';
-      }).catch(() => '');
-      if (emptyTxt) {
-        jlog(company + ' 表格空态（' + emptyTxt + '）→ 判定确认无备案');
-        return { records: [], noRecord: true };
+      // 详情页抓「网站域名」+ 主体备案号（表格兜底时才需要；失败不阻断）。
+      if (records.length > 0) {
+        try {
+          await page.locator('text=详情').first().click();
+          await sleep(1500);
+          const body = await page.evaluate(() => document.body.innerText);
+          const m = body.match(/网站域名：\s*\n?\s*([^\n]+)/);
+          if (m && m[1]) { const dom = m[1].trim(); for (const rec of records) rec.siteDomain = dom; }
+          const ml = body.match(/ICP备案\/许可证号：\s*\n?\s*([^\n]+)/);
+          if (ml && ml[1]) for (const rec of records) rec.mainLicense = ml[1].trim();
+        } catch (e) { jlog(company + ' 详情页抓取失败（不影响记录）: ' + e.message); }
       }
-      jlog(company + ' 无接口响应且无空态标记，响应体片段=' + String(page.__qBody || '(null)').slice(0, 200));
+      if (records.length > 0) return { records, noRecord: false };
     }
-    return { records, noRecord: false };
+    // 3) 到这里既无接口记录也无表格记录。区分「确认无备案」与「查询失败」：
+    //    - 会话直查（sign/uuid 可能失效，接口对无效请求返回空而非报错）的空不可信 → 判失败；
+    //    - 其余情况必须有「可见空态」佐证才算确认无备案。
+    if (page.__qDirect) {
+      jlog(company + ' 会话直查返回空列表（sign 有效性不可信）→ 判为查询失败，不冒充无备案');
+      throw new Error('会话直查返回空列表，无法确认无备案，判为查询失败');
+    }
+    const emptyTxt = await detectEmptyState();
+    if (emptyTxt) {
+      jlog(company + ' 可见空态（' + emptyTxt + '）→ 判定确认无备案');
+      return { records: [], noRecord: true };
+    }
+    jlog(company + ' 无接口记录且无可见空态，判为查询失败（响应体片段=' + String(page.__qBody || '(null)').slice(0, 200) + '）');
+    throw new Error('查询无结果且无可见空态佐证（接口改版/风控/未授权），判为查询失败，不冒充无备案');
   } finally {
     try { await page.close(); } catch (_) {}
     void budgetMs;
@@ -905,7 +924,11 @@ func QueryBatchBrowser(ctx context.Context, companies []string) BatchResult {
 		out.Fail = len(clean)
 		return out
 	}
-	raw, _ := json.Marshal(map[string]any{"companies": clean, "slider_tries": 8, "gap_ms": 800})
+	raw, _ := json.Marshal(map[string]any{
+		"companies":    clean,
+		"slider_tries": 8,
+		"gap_ms":       800,
+	})
 	inputPath := filepath.Join(dir, "input.json")
 	if err := os.WriteFile(inputPath, raw, 0o600); err != nil {
 		out.Runs = map[string]BrowserRun{}

@@ -28,6 +28,10 @@ type PortFinding struct {
 	BannerRaw []byte `json:"-"`
 	TLS       bool   `json:"tls,omitempty"`
 	CertCN    string `json:"cert_cn,omitempty"`
+	// Verified 表示该端口拿到了协议级证据（banner / TLS / 主动探测应答）。
+	// 只有 TCP 可连、没有协议应答的端口 Verified=false，不应据此生成「服务对外暴露」发现。
+	Verified     bool   `json:"verified,omitempty"`
+	VerifyDetail string `json:"verify_detail,omitempty"`
 }
 
 // WebService is one reachable HTTP(S) service discovered during the scan.
@@ -136,6 +140,8 @@ func Discover(ctx context.Context, targets []Target, opts DiscoverOptions) (*Dis
 	// without blindly sending GET requests to every open service.
 	fingerprints := FingerprintPorts(ctx, open, CoveredServicePorts(services, resolved.DomainsByIP), logf)
 	applyFingerprints(open, fingerprints)
+	// 被动指纹之后补一次协议级核验：只有 TCP 可连、对端不说话的不算服务暴露。
+	VerifyOpenPorts(ctx, open, 50, 3*time.Second, logf)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

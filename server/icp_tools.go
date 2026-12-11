@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -511,6 +513,73 @@ func (s *Server) icpQueriesHandler(w http.ResponseWriter, r *http.Request) {
 		"items": items, "total": total, "page": page, "page_size": pageSize,
 		"result": strings.TrimSpace(q.Get("result")),
 	})
+}
+
+// icpExportHandler GET /api/icp/export?result=&company=&limit=
+//
+// 导出 ICP 历史查询为 CSV（下载）。与页面上「历史查询」同源（每企业最新一条），
+// 每个备案域名一行，无备案/失败的企业也各占一行，便于核对全量名单。
+// result: record(有备案) / no_record(无备案) / error(失败) / 空(全部)。
+func (s *Server) icpExportHandler(w http.ResponseWriter, r *http.Request) {
+	if s.m == nil || s.m.PG() == nil {
+		writeErr(w, 503, "database unavailable")
+		return
+	}
+	q := r.URL.Query()
+	limit := 20000
+	if v := strings.TrimSpace(q.Get("limit")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 50000 {
+			limit = n
+		}
+	}
+	recs, err := s.m.PG().ListICPQueriesAll(strings.TrimSpace(q.Get("result")), strings.TrimSpace(q.Get("company")), limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+
+	name := "ICP备案查询_" + time.Now().Format("20060102_150405") + ".csv"
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(name))
+	w.Header().Set("Cache-Control", "no-store")
+
+	// UTF-8 BOM：Excel 双击打开不乱码。
+	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
+	cw := csv.NewWriter(w)
+	defer cw.Flush()
+	_ = cw.Write([]string{"企业名称", "查询状态", "网站域名", "网站备案号", "主体备案号", "主办单位性质", "更新时间", "是否入资产", "查询来源", "查询时间"})
+
+	for _, rec := range recs {
+		state := "无备案"
+		if strings.TrimSpace(rec.Error) != "" {
+			state = "查询失败"
+		}
+		var items []struct {
+			UnitNature  string `json:"unitNature"`
+			SiteLicense string `json:"siteLicense"`
+			SiteDomain  string `json:"siteDomain"`
+			MainLicense string `json:"mainLicense"`
+			UpdateDate  string `json:"updateDate"`
+		}
+		if len(rec.Records) > 0 {
+			_ = json.Unmarshal(rec.Records, &items)
+		}
+		if len(items) > 0 {
+			state = "有备案"
+		}
+		registered := "否"
+		if rec.Registered > 0 {
+			registered = "是"
+		}
+		if len(items) == 0 {
+			_ = cw.Write([]string{rec.Company, state, "", "", "", "", "", "", rec.Source, rec.CreatedAt})
+			continue
+		}
+		for _, it := range items {
+			_ = cw.Write([]string{rec.Company, state, it.SiteDomain, it.SiteLicense,
+				it.MainLicense, it.UnitNature, it.UpdateDate, registered, rec.Source, rec.CreatedAt})
+		}
+	}
 }
 
 // icpQueryBatchHandler POST /api/icp/query-batch {"companies":[...],"concurrency":3}

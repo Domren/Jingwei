@@ -1004,6 +1004,7 @@ func (s *Server) Handler() http.Handler {
 	// ICP 备案资产测绘：企业名称 → 工信部备案查询 → 域名/IP（agent 工具 query_icp 与预扫回退共用）
 	mux.HandleFunc("POST /api/icp/query", s.icpQueryHandler)
 	mux.HandleFunc("GET /api/icp/queries", s.icpQueriesHandler)         // 历史查询回放（分页）
+	mux.HandleFunc("GET /api/icp/export", s.icpExportHandler)           // 历史查询导出 CSV
 	mux.HandleFunc("POST /api/icp/query-batch", s.icpQueryBatchHandler) // 3 并发独立会话批量查询
 	// 验证码截图（滑块主图）入库回看：列表只给元数据，单张直出 PNG。
 

@@ -12,6 +12,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -122,6 +123,33 @@ func (d *DB) ListICPQueriesPage(page, pageSize int, result string) ([]ICPQueryRe
 	defer rows.Close()
 	out, err := scanICPQueries(rows)
 	return out, total, err
+}
+
+// ListICPQueriesAll 导出用：不分页，返回筛选后的全部记录（每企业最新一条）。
+// result 口径同 icpResultWhere；company 非空时按企业名模糊匹配。
+func (d *DB) ListICPQueriesAll(result, company string, limit int) ([]ICPQueryRecord, error) {
+	if limit <= 0 || limit > 50000 {
+		limit = 20000
+	}
+	where := icpResultWhere(result)
+	var args []any
+	if c := strings.TrimSpace(company); c != "" {
+		if where == "" {
+			where = " WHERE "
+		} else {
+			where += " AND "
+		}
+		args = append(args, "%"+c+"%")
+		where += "company ILIKE $1"
+	}
+	args = append(args, limit)
+	q := icpQueryBase + where + " ORDER BY created_at DESC LIMIT $" + strconv.Itoa(len(args))
+	rows, err := d.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanICPQueries(rows)
 }
 
 func scanICPQueries(rows *sql.Rows) ([]ICPQueryRecord, error) {
