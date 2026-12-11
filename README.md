@@ -15,16 +15,14 @@
 
 ---
 
-## Jingwei 1.9.3
+## Jingwei 1.9.4
 
-> 1.9.3 是**易用性改进版本**：专项扫描改为「父任务 + 子任务」两级结构——选一批 URL + POC
-> 创建扫描只生成一条父任务，引擎派生的 discover / POC 子任务作为执行明细挂在父任务下，
-> 任务列表不再逐条刷屏，父任务实时聚合进度百分比与「指纹 x/y · POC x/y」阶段，
-> 子任务执行流水线逻辑保持不变。
-> POC 同步改为优先从内置的多个国内加速源在线拉取最新 nuclei-templates（不再固定用镜像快照），
-> 并跳过 profiles 等非模板配置文件，能拉到之后新披露的 CVE。
-> 工作空间新增文件名/文件夹名全局搜索，输入即搜、结果可跳转。ICP 查询输入框去掉示例企业名。
-> 承接 1.9.2 的仪表盘全 0 修复与空跑检测重启不失准、1.9.1 的并发跟随存活 LLM 与任务状态六态
+> 1.9.4 是**判定口径修正版本**：端口暴露改为协议级主动核验——TCP 可连但没有协议应答的
+> 端口（CDN / WAF / 蜜罐无差别 accept）不再生成「服务对外暴露」假发现；ICP 查询的
+> 「确认无备案」必须有可见空态佐证，避免真实有备案的单位被大批误判；新增 ICP 历史查询
+> 导出 CSV，按企业导出全部备案域名，无备案 / 失败也各占一行。
+> 承接 1.9.3 的专项扫描父子任务结构、POC 在线同步与工作空间全局搜索、
+> 1.9.2 的仪表盘全 0 修复与空跑检测重启不失准、1.9.1 的并发跟随存活 LLM 与任务状态六态
 > 及漏扫两阶段流水线（取消目标数上限）、1.9.0 的证据链三档判定与漏洞档案、
 > 1.8.4 的「结果一律入库」、1.8.3 的指纹库内嵌自愈、1.8.2 的指纹驱动漏扫与交付口径、
 > 1.8.1 的批量作业与交付证据。
@@ -57,6 +55,18 @@
 > 对话、任务执行与 Agent 自动规划需要先在「系统 → LLM」配置模型。
 
 ## 版本历史
+
+### 1.9.4 — 2026-12-11
+
+- **端口暴露协议级核验**：TCP 握手成功不再等于服务存在。对没有被动 banner、也没有 TLS
+  的端口补一次按服务类型的最小协议探测，只有拿到该协议应有的应答字节才记为 `Verified`；
+  只 accept 不说话的端口仍留在资产里，但不再生成「服务对外暴露」发现，日志写明跳过原因。
+- **ICP 查询判定重写**：「确认无备案」必须有可见空态佐证——接口明确返回空列表且页面渲染
+  可见空态，或无接口响应但页面有可见空态；否则一律判「查询失败」，不再把真实有备案的
+  单位误判成无备案。空态检测排除 `display:none` 与零尺寸的默认占位。
+- **ICP 历史查询导出 CSV**：`GET /api/icp/export`，支持 `result` / `company` / `limit`
+  过滤，每个备案域名一行，无备案 / 失败企业也各占一行；UTF-8 BOM 保证 Excel 不乱码，
+  前端历史查询页加导出按钮。
 
 ### 1.9.3 — 2026-12-10
 
@@ -477,7 +487,7 @@
 ### 方式一：使用仓库内 Compose（推荐）
 
 ```bash
-git clone --depth 1 --branch v1.9.3 https://github.com/Domren/Jingwei.git
+git clone --depth 1 --branch v1.9.4 https://github.com/Domren/Jingwei.git
 cd Jingwei/deploy
 cp .env.example .env
 # 编辑 .env：至少修改 POSTGRES_PASSWORD
@@ -489,8 +499,8 @@ docker compose up -d
 
 ```bash
 mkdir jingwei && cd jingwei
-curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v1.9.3/docker-compose.yml
-curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v1.9.3/deploy/.env.example
+curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v1.9.4/docker-compose.yml
+curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v1.9.4/deploy/.env.example
 # 编辑 .env 后启动
 docker compose pull
 docker compose up -d
@@ -504,7 +514,7 @@ docker compose up -d
 镜像发布在 GitHub Container Registry：
 
 ```bash
-docker pull ghcr.io/domren/jingwei:1.9.3
+docker pull ghcr.io/domren/jingwei:1.9.4
 ```
 
 仓库维护者将 Package 设为公开后可直接拉取。若镜像仍为私有，请使用具备
@@ -522,7 +532,7 @@ echo "$GHCR_TOKEN" | docker login ghcr.io -u Domren --password-stdin
 | --- | :---: | --- |
 | `POSTGRES_PASSWORD` | 是 | 数据库密码，建议使用字母数字强随机值 |
 | `POSTGRES_USER` / `POSTGRES_DB` | 否 | 默认均为 `jingwei` |
-| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:1.9.3` |
+| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:1.9.4` |
 | `JINGWEI_WEB_PORT` | 否 | Web/API 宿主端口，默认 `9790` |
 | `JINGWEI_PROXY_PORT` | 否 | 流量代理宿主端口，默认 `9791`，仅绑定 `127.0.0.1` |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 否 | 也可启动后在 UI 配置 |
@@ -597,11 +607,11 @@ cd web && npm ci && npm run build:static && cd ..
 # 2. 嵌入前端并编译 Linux 二进制
 rm -rf server/webui/dist && cp -r web/out server/webui/dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags embedui -trimpath \
-  -ldflags "-s -w -X main.version=1.9.3" -o dist/amd64/jingwei ./cmd/jingwei
+  -ldflags "-s -w -X main.version=1.9.4" -o dist/amd64/jingwei ./cmd/jingwei
 
 # 3. 构建运行镜像
 docker build --network=host --build-arg TARGETARCH=amd64 \
-  -t jingwei:1.9.3 .
+  -t jingwei:1.9.4 .
 ```
 
 本地开发运行后端与前端的方法见 [DEPLOY.md](DEPLOY.md#从源码开发)。
