@@ -336,6 +336,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
 	}
 	s.restoreTaskRuntimes()
+	if m.pg != nil {
+		// 反弹 shell 监听器配置在库里，重启后要重新 bind——目标端的载荷带重试
+		// 循环，监听一恢复就会自动回连。
+		s.restoreReverseShellListeners(m.pg)
+	}
 	go s.reconcileConcurrency()
 	go s.startTaskStatusReconciler(s.ctx)
 	s.startTaskArchiveWorker()

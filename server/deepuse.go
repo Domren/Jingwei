@@ -1242,16 +1242,22 @@ func (r *deepRun) runWebshellInject(summary map[string]any) (string, string, str
 	if uploadURL == "" {
 		return "failed", "failed", "缺少上传地址", summary
 	}
-	shellType := stringParam(r.task.Params, "shell_type")
+	landURL := stringParam(r.task.Params, "land_url")
 	fieldName := stringParam(r.task.Params, "field_name")
 	fileName := stringParam(r.task.Params, "file_name")
-	landURL := stringParam(r.task.Params, "land_url")
 	extra := mapParam(r.task.Params, "extra")
 	headers := mapParam(r.task.Params, "headers")
 	protocol := strings.ToLower(stringParam(r.task.Params, "protocol"))
 	if protocol != scanner.ShellProtocolLegacy {
 		protocol = scanner.ShellProtocolV2
 	}
+
+	// shell_type 留空时自动选型：显式指定 > 落地扩展名 > 上传入口扩展名 >
+	// 目标指纹 > 默认 php。选型只决定用哪个模板，不碰授权判断。
+	shellType, typeReason := resolveShellType(r.pg,
+		stringParam(r.task.Params, "shell_type"), landURL, uploadURL, r.task.Target)
+	summary["shell_type"] = shellType
+	summary["shell_type_reason"] = typeReason
 
 	var payload scanner.ShellPayload
 	var sealedSecret string

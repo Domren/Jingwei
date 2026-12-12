@@ -719,13 +719,73 @@ WHERE id=$1`, id, secret, strings.TrimSpace(carrier), strings.TrimSpace(payloadS
 }
 
 // DeleteWebshell removes a webshell record.
+//
+// 删壳前先把它关联的内网会话标记为失效。intranet_sessions.webshell_id 是
+// SET NULL：直接删壳会让会话变成「列表里还在、exec 时才发现没有壳」的僵尸，
+// 报错与真实原因对不上，排障时很难联想到是删过壳。
+//
+// 这里选择「标记失效 + 保留记录」而不是连带删除：会话下面的事件、产物、隧道
+// 都是审计证据，删掉就找不回来了。
+//
+// 两步必须在同一个事务里——只标记不删壳，壳还在但会话已被误关；只删壳不标记，
+// 就退回成僵尸状态。
 func (d *DB) DeleteWebshell(id int64) (bool, error) {
-	res, err := d.Exec(`DELETE FROM webshells WHERE id=$1`, id)
+	tx, err := d.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 先确认壳存在，顺便取 URL 写进会话 metadata 留证。
+	var wsURL, wsType string
+	err = tx.QueryRow(`SELECT url, shell_type FROM webshells WHERE id=$1`, id).Scan(&wsURL, &wsType)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	if _, err := markSessionsOrphanedTx(tx, id, wsURL, wsType); err != nil {
+		return false, err
+	}
+
+	res, err := tx.Exec(`DELETE FROM webshells WHERE id=$1`, id)
 	if err != nil {
 		return false, err
 	}
 	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
 	return n > 0, nil
+}
+
+// markSessionsOrphanedTx 把绑定在该壳上的活跃会话关掉，并在 metadata 里记下
+// 壳的 URL 与类型——壳行本身马上就没了，不留快照就再也查不到会话当初连的是谁。
+//
+// 已经 closed 的会话不动：重复标记会把 note 堆满，也会覆盖掉更早的关闭原因。
+func markSessionsOrphanedTx(tx *sql.Tx, wsID int64, wsURL, wsType string) (int64, error) {
+	meta, err := json.Marshal(map[string]any{
+		"orphaned_by_webshell_delete": true,
+		"orphaned_webshell_id":        wsID,
+		"orphaned_webshell_url":       wsURL,
+		"orphaned_shell_type":         wsType,
+	})
+	if err != nil {
+		return 0, err
+	}
+	reason := fmt.Sprintf("webshell #%d 已删除（%s），会话随之失效", wsID, wsURL)
+	res, err := tx.Exec(`UPDATE intranet_sessions
+SET status = $2,
+    note = CASE WHEN note = '' THEN $3 ELSE note || E'\n' || $3 END,
+    metadata = COALESCE(metadata, '{}'::jsonb) || $4::jsonb,
+    updated_at = now()
+WHERE webshell_id = $1 AND status <> $2`, wsID, IntranetSessionClosed, reason, string(meta))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // WebshellFamilyID returns the stable grouping key for a payload template at a
@@ -792,15 +852,57 @@ func (d *DB) UpdateWebshellsSecretByFamily(familyID, secret, carrier, payloadSHA
 // DeleteWebshellsByFamily removes every record in a family in one statement and
 // returns the count. Evacuation verifies removal on the target first; this only
 // clears the ledger rows for shells already confirmed gone.
+//
+// 和单条删除一样要处理僵尸会话：一个族可能对应多个壳，每个壳下面都可能挂着
+// 会话，批量删完不做标记就是成片的僵尸。
 func (d *DB) DeleteWebshellsByFamily(familyID string) (int64, error) {
 	if strings.TrimSpace(familyID) == "" {
 		return 0, errors.New("族 ID 为空，拒绝批量删除")
 	}
-	res, err := d.Exec(`DELETE FROM webshells WHERE family_id=$1`, familyID)
+	tx, err := d.Begin()
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	defer func() { _ = tx.Rollback() }()
+
+	// 逐个标记：markSessionsOrphanedTx 需要壳的 URL/类型写进 metadata 留证，
+	// 而壳行马上要删，只能先查出来。
+	rows, err := tx.Query(`SELECT id, url, shell_type FROM webshells WHERE family_id=$1`, familyID)
+	if err != nil {
+		return 0, err
+	}
+	type victim struct {
+		id         int64
+		url, sType string
+	}
+	var victims []victim
+	for rows.Next() {
+		var v victim
+		if err := rows.Scan(&v.id, &v.url, &v.sType); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		victims = append(victims, v)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	for _, v := range victims {
+		if _, err := markSessionsOrphanedTx(tx, v.id, v.url, v.sType); err != nil {
+			return 0, err
+		}
+	}
+
+	res, err := tx.Exec(`DELETE FROM webshells WHERE family_id=$1`, familyID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // JavaMemshell is one in-memory endpoint injected through a v2 webshell. The

@@ -2,6 +2,7 @@ package db
 
 import (
 	"encoding/json"
+	"net/url"
 	"strings"
 )
 
@@ -107,6 +108,39 @@ func (d *DB) POCVersionRanges() (map[int64][2]string, error) {
 			return nil, err
 		}
 		out[id] = [2]string{lo, hi}
+	}
+	return out, rows.Err()
+}
+
+// FingerprintProductsByURL 返回该 URL 所在主机上命中的指纹 product（小写）。
+//
+// 指纹是按具体 URL 存的（http://host/path），而注入任务拿到的是目标根地址，
+// 所以按 scheme://host 前缀匹配——同一个站点不同路径上的技术栈通常一致。
+//
+// 只取 state=hit 的记录：confirmed / suspected 的可信度不够，拿来选壳模板会选错。
+func (d *DB) FingerprintProductsByURL(rawURL string) ([]string, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return nil, nil
+	}
+	prefix := u.Scheme + "://" + u.Host
+	rows, err := d.Query(`SELECT DISTINCT lower(product) FROM asset_fingerprints
+WHERE state=hit AND (url = $1 OR url LIKE $2)`, rawURL, prefix+"%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
 	}
 	return out, rows.Err()
 }
