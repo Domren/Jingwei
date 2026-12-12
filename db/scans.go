@@ -829,6 +829,32 @@ ORDER BY r.id DESC LIMIT $2`, parentID, limit)
 	return out, rows.Err()
 }
 
+// ResolveScanResultTaskID 返回「真正产生结果的那个任务 ID」。
+//
+// 扫描是两阶段流水线：父任务只做汇总，结果写在 POC 子任务名下。所以要把
+// 深度任务挂到扫描上时，语义上应该挂到子任务——扫描自带的自动编排（exploit /
+// waf_bypass / sqli_probe / xss_probe）就是这么做的。
+//
+// 2026-12-12 数据关联验证发现：外部编排 API 直接用 URL 里的父任务 ID 建任务，
+// 于是同一个扫描组下出现两种指向：自动编排的挂 POC 子任务、外部编排的挂父任务。
+// 关联语义不一致会让「按任务追结果」这类查询漏掉一半数据。
+//
+// 没有结果时返回父任务 ID 本身——编排可能在扫描刚启动、结果还没落库时调用，
+// 这时没有子任务可挂，退回父任务比返回 0 更安全。
+func (d *DB) ResolveScanResultTaskID(scanID int64) int64 {
+	var id int64
+	err := d.QueryRow(`SELECT r.scan_task_id
+FROM scan_task_results r
+LEFT JOIN scan_tasks t ON t.id = r.scan_task_id
+WHERE r.scan_task_id = $1 OR t.parent_id = $1
+ORDER BY (t.parent_id IS NOT NULL) DESC, r.id DESC
+LIMIT 1`, scanID).Scan(&id)
+	if err != nil || id <= 0 {
+		return scanID
+	}
+	return id
+}
+
 // ListEnabledPOCMetadata returns enabled templates without their YAML bodies,
 // used to match fingerprints before loading only the selected templates.
 func (d *DB) ListEnabledPOCMetadata() ([]POCTemplate, error) {
