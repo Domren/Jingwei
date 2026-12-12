@@ -19,8 +19,8 @@ func TestRealmFromSPN(t *testing.T) {
 	}{
 		{"MSSQLSvc/dc1.jwlab.local:1433", "JWLAB.LOCAL", "dc1.jwlab.local", false},
 		{"HTTP/dc.jingwei.local", "JINGWEI.LOCAL", "dc.jingwei.local", false},
-		{"host/shortname", "", "shortname", true},        // NetBIOS 短名且无 env → 报错
-		{"nohost", "", "", true},                          // 缺 host 部分
+		{"host/shortname", "", "shortname", true},                          // NetBIOS 短名且无 env → 报错
+		{"nohost", "", "", true},                                           // 缺 host 部分
 		{"cifs/dc1.jwlab.local.", "JWLAB.LOCAL", "dc1.jwlab.local", false}, // 尾点归一
 	}
 	for _, c := range cases {

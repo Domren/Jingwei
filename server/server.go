@@ -1073,6 +1073,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/deep/java-chains/status", s.javaChainsStatus)
 	// 内网两阶段 MVP：会话 / 隧道 / 范围审批 / 任务交接（与 agent 工具共用数据）
 	s.registerIntranet(mux)
+	// 反弹 shell：平台侧监听器 + 目标侧载荷（与内网会话分开的生命周期）。
+	s.registerReverseShell(mux)
+	// C2：把已落地的 webshell 升级成可编排 agent（心跳 + 任务队列）。
+	s.registerC2(mux)
+	// 内部突防规则引擎：不依赖 LLM 的自动决策（先规划、可审计、再执行）。
+	s.registerIntranetAuto(mux)
+	// 外部突防自动编排：扫描发现 → 自动接成验证/利用任务（只建任务，不绕 RCE 闸门）。
+	s.registerExploitOrchestrator(mux)
 	// 内网信息收集脚本库（F3）：脚本目录、按会话执行与历史。
 	mux.HandleFunc("GET /api/intranet/scripts", s.listIntranetScripts)
 	mux.HandleFunc("GET /api/intranet/sessions/{id}/scripts", s.listIntranetScriptRuns)

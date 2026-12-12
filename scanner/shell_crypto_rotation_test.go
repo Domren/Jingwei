@@ -65,11 +65,8 @@ func TestRotateShellKeyTransitionEndToEnd(t *testing.T) {
 	useOldForAck := true
 
 	readToken := func(r *http.Request) string {
-		if strings.HasPrefix(payload.Carrier, "X-") {
-			return r.Header.Get(payload.Carrier)
-		}
-		_ = r.ParseForm()
-		return r.PostFormValue(payload.Carrier)
+		// 与壳侧一致的提取逻辑：header / form / JSON body 都要认。
+		return ShellRequestTokenFromHTTP(r, payload.Carrier)
 	}
 	writeToken := func(w http.ResponseWriter, k []byte, plain string) {
 		token, err := sealShellToken(k, mode, []byte(plain), time.Now())

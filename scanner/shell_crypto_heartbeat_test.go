@@ -50,12 +50,7 @@ func TestShellNoIdleWireTraffic(t *testing.T) {
 	if n := requests.Load(); n != 1 {
 		t.Fatalf("一次操作应恰好一条请求，got %d", n)
 	}
-	token := ""
-	if strings.HasPrefix(payload.Carrier, "X-") {
-		token = req.Headers[payload.Carrier]
-	} else {
-		token = strings.TrimPrefix(req.Body, payload.Carrier+"=")
-	}
+	token := shellRequestToken(req, payload.Carrier)
 	pt, err := openShellToken(payload.Key, mode, token, time.Now())
 	if err != nil || len(pt) < 2 || pt[0] != 'E' {
 		t.Fatalf("wire 应为 E 操作而非自发 ping，pt=%q err=%v", pt, err)
@@ -86,11 +81,8 @@ func TestShellReplayAndTimestampStillEnforced(t *testing.T) {
 	seen := map[string]bool{}
 	var mu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		token := r.PostFormValue(payload.Carrier)
-		if token == "" {
-			token = r.Header.Get(payload.Carrier)
-		}
+		// 用与壳侧一致的提取逻辑：header / form / JSON body 都要认。
+		token := ShellRequestTokenFromHTTP(r, payload.Carrier)
 		mu.Lock()
 		replayed := seen[token]
 		seen[token] = true

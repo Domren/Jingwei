@@ -169,10 +169,10 @@ func keytabFromNTHash(user, realm string, ntHash []byte) (*keytab.Keytab, error)
 		entry = append(entry, realm...)
 		put16(uint16(len(user))) // 唯一 component = 账号名
 		entry = append(entry, user...)
-		put32(1)          // name_type = KRB5_NT_PRINCIPAL
-		put32(0)          // timestamp
+		put32(1)                          // name_type = KRB5_NT_PRINCIPAL
+		put32(0)                          // timestamp
 		entry = append(entry, byte(kvno)) // KVNO8
-		put16(23)         // enctype arcfour-hmac-md5
+		put16(23)                         // enctype arcfour-hmac-md5
 		put16(uint16(len(ntHash)))
 		entry = append(entry, ntHash...)
 		// entry 尾部的可选 32-bit kvno（gokrb5 读了它就覆盖 KVNO8）——必须带上，

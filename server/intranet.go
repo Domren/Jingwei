@@ -1830,7 +1830,16 @@ func autoSelectTunnelCommand(kind string, info intranetProbeInfo, t *db.Intranet
 				" 会被拒（现象：ssh 会话存活但控制端没有监听，verify 失败）"
 			return deploy, reason, db.IntranetListenSidePivot
 		} else {
-			return "", "目标上没有 chisel/ssh，无法自动建 SOCKS5；请手动提供 deploy_command", listenSide
+			// SOCKS5 needs a protocol-speaking proxy on the target; netcat/python cannot
+			// fake one. Say so plainly and point at the forward kinds that do work here,
+			// instead of leaving the operator to guess why no command came back.
+			alt := ""
+			if intranetHasBin(info, "python3") || intranetNcBinName(info) != "" {
+				alt = "；该目标可以用 port_forward / reverse_forward 代替（python3 或 nc+FIFO 兜底），" +
+					"按具体内网服务逐个转发"
+			}
+			return "", "目标上没有 chisel/ssh，无法自动建 SOCKS5（netcat/python 做不了 SOCKS 协议）" + alt +
+				"；或手动提供 deploy_command", listenSide
 		}
 
 	case db.IntranetTunnelKindPort, db.IntranetTunnelKindRemote:
@@ -1889,8 +1898,25 @@ func autoSelectTunnelCommand(kind string, info intranetProbeInfo, t *db.Intranet
 				" 的连接由目标发起，所以能打到只有目标可达的内网服务（2026-11-05 真机验证 200）。" +
 				"前提：控制端 chisel server 带 --reverse。" + chiselPinNote()
 			return deploy, reason, db.IntranetListenSidePivot
+		} else if intranetHasBin(info, "python3") {
+			// python3 is preferred over netcat here: it handles concurrent connections and
+			// needs no FIFO, so a busy pivot does not serialise on one shell pipeline.
+			deploy = intranetPythonForward(t.ID, t.ListenHost, listenPort, remoteHost, remotePort)
+			reason = "目标没有 socat/ssh/chisel，用 python3 起一个目标侧转发：" + strconv.Itoa(listenPort) +
+				" 上监听，对 " + remoteHost + ":" + strconv.Itoa(remotePort) +
+				" 的连接由目标发起，所以能打到只有目标可达的内网服务。python3 版支持并发连接，" +
+				"优于 netcat+FIFO（后者一次只转发一条连接）。进程由 nohup 托管，PID 写入隧道 tag 文件供 teardown 使用"
+			return deploy, reason, db.IntranetListenSideTarget
+		} else if ncBin := intranetNcBinName(info); ncBin != "" {
+			deploy = intranetFifoForward(t.ID, t.ListenHost, listenPort, remoteHost, remotePort, ncBin)
+			reason = "目标没有 socat/ssh/chisel/python3，用 " + ncBin + " + 命名管道做目标侧转发：" +
+				"监听 " + strconv.Itoa(listenPort) + "，对 " + remoteHost + ":" + strconv.Itoa(remotePort) +
+				" 的连接由目标发起。FIFO 让两条 nc 互为对方的 stdin/stdout，实现双向转发" +
+				"（busybox 的 nc 没有 -c，只能用管道拼）。注意：一次只转发一条连接，" +
+				"新连接要等上一条断开；需要并发时请手动提供 deploy_command 或改用 python3"
+			return deploy, reason, db.IntranetListenSideTarget
 		} else {
-			return "", "目标上没有 socat/ssh/chisel，无法自动生成转发命令；请手动提供 deploy_command", listenSide
+			return "", "目标上没有 socat/ssh/chisel/python3/nc/busybox，无法自动生成转发命令；请手动提供 deploy_command", listenSide
 		}
 		return deploy, reason, listenSide
 	}
@@ -1918,6 +1944,94 @@ func intranetBackgroundTunnel(tunnelID int64, inner string) string {
 		return "nohup " + inner + " </dev/null >/dev/null 2>&1 & echo JW_PID:$!"
 	}
 	return "nohup " + inner + " </dev/null >" + tag + ".log 2>&1 & p=$!; echo $p >" + tag + ".pid; echo JW_PID:$p"
+}
+
+// intranetNcBinName returns the netcat flavour to call on the target: bare `nc`
+// when it is on PATH, otherwise `busybox nc` (Alpine/IoT images ship only the
+// busybox applet, and plain `nc` is then absent). Both accept `-l -p PORT`;
+// neither implements -c/-e on busybox, which is why the forward is built from
+// a FIFO instead of `nc -c`.
+func intranetNcBinName(info intranetProbeInfo) string {
+	if intranetHasBin(info, "nc") || intranetHasBin(info, "ncat") {
+		return "nc"
+	}
+	if intranetHasBin(info, "busybox") {
+		return "busybox nc"
+	}
+	return ""
+}
+
+// intranetFifoForward builds a target-side listener that relays to remoteHost:remotePort
+// using only a FIFO and two netcat processes. This is the last-resort forward for
+// minimal targets (containers, Alpine, IoT) that have neither socat nor ssh nor chisel.
+//
+// The FIFO makes the relay bidirectional: `nc -l -p LISTEN < fifo | nc REMOTE > fifo`
+// wires the listener's stdin to the dialer's stdout and vice versa. `-l -p` is the
+// spelling both GNU netcat and the busybox applet understand; busybox has no `-c`, so
+// the shell pipeline is what carries the second half of the connection.
+//
+// A single nc pair handles exactly one connection at a time and the FIFO must be
+// recreated per tunnel, so the tag keeps concurrent tunnels from colliding.
+func intranetFifoForward(tunnelID int64, listenHost string, listenPort int, remoteHost string, remotePort int, ncBin string) string {
+	tag := intranetTunnelTag(tunnelID)
+	if tag == "" {
+		tag = "/tmp/jw_tunnel_fwd"
+	}
+	fifo := tag + ".fifo"
+	listen := "-l -p " + strconv.Itoa(listenPort)
+	if h := strings.TrimSpace(listenHost); h != "" && h != "0.0.0.0" && h != "::" {
+		// busybox nc takes -l ADDR PORT (no -p) for a bound listener; GNU nc takes
+		// -s ADDR with -l. Only emit the GNU form when an explicit bind is asked for
+		// and let busybox fall back to all-interfaces, which is what a pivot wants.
+		if ncBin == "nc" {
+			listen = "-l -s " + shQuote(h) + " -p " + strconv.Itoa(listenPort)
+		}
+	}
+	inner := "rm -f " + fifo + " && mkfifo " + fifo + " && " +
+		ncBin + " " + listen + " <" + fifo + " | " +
+		ncBin + " " + shQuote(remoteHost) + " " + strconv.Itoa(remotePort) + " >" + fifo
+	// The pipeline must run under its own `sh -c`: intranetBackgroundTunnel appends
+	// `nohup … &`, and without the wrapper `nohup` binds only to the first command of
+	// the && chain while the trailing pipeline keeps the caller's shell waiting on an
+	// open pipe. Deploy then times out even though the relay is already listening
+	// (verified on busybox: bare form hangs the deploy step, wrapped form returns at once).
+	return intranetBackgroundTunnel(tunnelID, "sh -c "+shQuote(inner))
+}
+
+// intranetPythonForward builds the same target-side relay in Python, for targets that
+// have python3 but no usable netcat. It is preferred over the FIFO variant because it
+// accepts concurrent connections and needs no shell pipeline.
+func intranetPythonForward(tunnelID int64, listenHost string, listenPort int, remoteHost string, remotePort int) string {
+	bind := strings.TrimSpace(listenHost)
+	if bind == "" || bind == "0.0.0.0" || bind == "::" {
+		bind = "0.0.0.0"
+	}
+	script := "import socket,threading\n" +
+		"def pipe(a,b):\n" +
+		" try:\n" +
+		"  while True:\n" +
+		"   d=a.recv(65536)\n" +
+		"   if not d: break\n" +
+		"   b.sendall(d)\n" +
+		" except Exception: pass\n" +
+		" finally:\n" +
+		"  for s in (a,b):\n" +
+		"   try: s.close()\n" +
+		"   except Exception: pass\n" +
+		"s=socket.socket()\n" +
+		"s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n" +
+		"s.bind((" + strconv.Quote(bind) + "," + strconv.Itoa(listenPort) + "))\n" +
+		"s.listen(64)\n" +
+		"while True:\n" +
+		" c,_=s.accept()\n" +
+		" try: r=socket.create_connection((" + strconv.Quote(remoteHost) + "," + strconv.Itoa(remotePort) + "),10)\n" +
+		" except Exception:\n" +
+		"  c.close(); continue\n" +
+		" threading.Thread(target=pipe,args=(c,r),daemon=True).start()\n" +
+		" threading.Thread(target=pipe,args=(r,c),daemon=True).start()\n"
+	// python3 -c with a single-quoted payload: the script contains no single quotes
+	// (strconv.Quote emits double quotes), so shQuote is safe here.
+	return intranetBackgroundTunnel(tunnelID, "python3 -c "+shQuote(script))
 }
 
 // intranetTunnelTeardown kills the captured PID and, when the ledger lost it, the

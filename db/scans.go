@@ -39,9 +39,9 @@ type ScanTask struct {
 	CanResume       bool `json:"can_resume"`
 	// 两阶段流水线：phase=single（旧单任务）| discover（指纹）| poc（POC 漏扫）。
 	// POC 任务通过 DependsOn 指向其指纹任务；指纹完成后由 ActivatePocTasks 激活。
-	Phase      string     `json:"phase"`
-	DependsOn  int64      `json:"depends_on,omitempty"`
-	PocTaskID  int64      `json:"poc_task_id,omitempty"`
+	Phase     string `json:"phase"`
+	DependsOn int64  `json:"depends_on,omitempty"`
+	PocTaskID int64  `json:"poc_task_id,omitempty"`
 	// 父子任务：父任务(is_group=true)代表一次专项扫描，子任务(parent_id>0)是执行明细。
 	ParentID   int64      `json:"parent_id,omitempty"`
 	IsGroup    bool       `json:"is_group,omitempty"`
@@ -764,6 +764,49 @@ func (d *DB) ListScanTaskResults(taskID int64, limit int) ([]ScanTaskResult, err
        r.type, r.curl_command, r.extracted::text, r.raw::text, COALESCE(f.status,''), r.created_at
 FROM scan_task_results r LEFT JOIN findings f ON f.id=r.finding_id
 WHERE r.scan_task_id=$1 ORDER BY r.id DESC LIMIT $2`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ScanTaskResult{}
+	for rows.Next() {
+		var r ScanTaskResult
+		var extractedRaw, rawRaw string
+		if err := rows.Scan(&r.ID, &r.FindingID, &r.TemplateID, &r.Name, &r.Severity, &r.Host, &r.MatchedAt,
+			&r.Type, &r.Curl, &extractedRaw, &rawRaw, &r.FindingStatus, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(extractedRaw), &r.Extracted)
+		_ = json.Unmarshal([]byte(rawRaw), &r.Raw)
+		if r.Extracted == nil {
+			r.Extracted = []string{}
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListScanTaskResultsForGroup returns the results of a scan task **and all of
+// its child tasks**.
+//
+// 扫描是两阶段流水线：父任务只做汇总，真正的执行明细是子任务——
+// discover（指纹）和 poc（漏洞验证）。扫描结果写在 POC 子任务名下，
+// 所以只按父任务 ID 查会一条都拿不到。
+//
+// 2026-12-12 实测：对 Drupal 8.5.0 的一次扫描里，2 条 POC 命中
+// （含 1 条 critical）挂在子任务 #17 上，父任务 #15 一条都没有，
+// 外部突防编排因此产出了空计划。
+func (d *DB) ListScanTaskResultsForGroup(parentID int64, limit int) ([]ScanTaskResult, error) {
+	if limit <= 0 || limit > 5000 {
+		limit = 5000
+	}
+	rows, err := d.Query(`SELECT r.id, r.finding_id, r.template_id, r.name, r.severity, r.host, r.matched_at,
+       r.type, r.curl_command, r.extracted::text, r.raw::text, COALESCE(f.status,''), r.created_at
+FROM scan_task_results r
+LEFT JOIN findings f ON f.id = r.finding_id
+WHERE r.scan_task_id = $1
+   OR r.scan_task_id IN (SELECT id FROM scan_tasks WHERE COALESCE(parent_id,0) = $1)
+ORDER BY r.id DESC LIMIT $2`, parentID, limit)
 	if err != nil {
 		return nil, err
 	}

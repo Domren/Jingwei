@@ -92,3 +92,6 @@ ui-visual.md
 
 # 本地清库备份（含真实流量/凭据/报告，绝不入库）
 /data.bak-*/
+
+# WorkBuddy 工作目录（会话记忆，不进版本库）
+.workbuddy/
