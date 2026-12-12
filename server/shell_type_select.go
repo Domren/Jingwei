@@ -113,6 +113,22 @@ func shellTypeFromProducts(products []string) string {
 	return ""
 }
 
+// shellTemplateSupported 判断该语言是否有可用的 v2 壳模板。
+//
+// 经典 ASP（VBScript）目前**没有**模板：它没有 AES/HMAC 库，纯 VBScript 实现
+// 加密要另起一套协议，而本机没有 IIS 无法实测。识别得到但没有模板，所以
+// 自动选型必须跳过它——否则注入会在生成载荷时报「不支持的加密 shell 类型」。
+//
+// 显式指定 asp 时不做这个过滤：那是调用方明确要求，让它带着清晰的错误失败，
+// 比悄悄换成 php 更诚实。
+func shellTemplateSupported(shellType string) bool {
+	switch shellType {
+	case shellTypePHP, shellTypeJSP, shellTypeASPX:
+		return true
+	}
+	return false
+}
+
 // resolveShellType 决定注入用哪种语言的壳模板，返回（类型, 理由）。
 //
 // 优先级从高到低：
@@ -122,17 +138,37 @@ func shellTypeFromProducts(products []string) string {
 //  4. 目标指纹 —— 扫描阶段认出来的技术栈
 //  5. 默认 php —— 历史默认行为
 //
+// 自动推断出来的类型如果没有对应模板（如经典 asp），继续往下一个线索走，
+// 理由里会说明跳过了什么——不静默降级。
+//
 // 这里只决定「用哪个模板」，不碰任何授权判断：任务能跑到这一步说明注入闸门
 // 已经放行，选型不构成绕过。
 func resolveShellType(pg *db.DB, explicit, landURL, uploadURL, target string) (string, string) {
 	if t := normalizeShellType(explicit); t != "" {
+		// 显式指定不做模板可用性过滤：调用方要的就是这个，失败要失败得清楚。
 		return t, "显式指定 shell_type=" + t
 	}
+	var skipped []string
+	accept := func(t, why string) (string, string, bool) {
+		if shellTemplateSupported(t) {
+			if len(skipped) > 0 {
+				why += "（已跳过无模板的 " + strings.Join(skipped, "/") + "）"
+			}
+			return t, why, true
+		}
+		skipped = append(skipped, t)
+		return "", "", false
+	}
+
 	if t := shellTypeFromURL(landURL); t != "" {
-		return t, "落地路径扩展名推断为 " + t
+		if got, why, ok := accept(t, "落地路径扩展名推断为 "+t); ok {
+			return got, why
+		}
 	}
 	if t := shellTypeFromURL(uploadURL); t != "" {
-		return t, "上传入口扩展名推断为 " + t
+		if got, why, ok := accept(t, "上传入口扩展名推断为 "+t); ok {
+			return got, why
+		}
 	}
 	if pg != nil {
 		for _, candidate := range []string{landURL, uploadURL, target} {
@@ -145,9 +181,16 @@ func resolveShellType(pg *db.DB, explicit, landURL, uploadURL, target string) (s
 				continue
 			}
 			if t := shellTypeFromProducts(products); t != "" {
-				return t, "目标指纹命中 " + strings.Join(products, "/") + "，推断为 " + t
+				why := "目标指纹命中 " + strings.Join(products, "/") + "，推断为 " + t
+				if got, w, ok := accept(t, why); ok {
+					return got, w
+				}
 			}
 		}
 	}
-	return shellTypePHP, "无法判断目标技术栈，回落默认 php"
+	reason := "无法判断目标技术栈，回落默认 php"
+	if len(skipped) > 0 {
+		reason = "识别到 " + strings.Join(skipped, "/") + " 但暂无可用模板，回落默认 php"
+	}
+	return shellTypePHP, reason
 }

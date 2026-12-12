@@ -1,6 +1,9 @@
 package server
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNormalizeShellType(t *testing.T) {
 	cases := map[string]string{
@@ -131,6 +134,51 @@ func TestResolveShellTypeReasonAlwaysSet(t *testing.T) {
 		_, reason := resolveShellType(nil, in[0], in[1], in[2], in[3])
 		if reason == "" {
 			t.Errorf("输入 %v 的选型理由为空", in)
+		}
+	}
+}
+
+// TestResolveShellTypeSkipsASPWithoutTemplate 经典 ASP 没有模板：自动选型
+// 识别到它必须继续往下推断或回落 php，不能选出一个生成载荷时必报错的类型。
+func TestResolveShellTypeSkipsASPWithoutTemplate(t *testing.T) {
+	// 落地路径是 .asp，上传入口是 .php：应跳过 asp 用 php。
+	got, reason := resolveShellType(nil, "", "http://h/shell.asp", "http://h/upload.php", "http://h/")
+	if got != "php" {
+		t.Errorf("应跳过无模板的 asp 用 php，实际 %q (%s)", got, reason)
+	}
+	if !strings.Contains(reason, "asp") {
+		t.Errorf("理由应说明跳过了 asp，实际 %q", reason)
+	}
+
+	// 只有 asp 线索时回落 php，理由要说清是「无模板」而不是「无法判断」。
+	got, reason = resolveShellType(nil, "", "http://h/shell.asp", "http://h/up", "http://h/")
+	if got != "php" {
+		t.Errorf("只有 asp 线索时应回落 php，实际 %q", got)
+	}
+	if !strings.Contains(reason, "无可用模板") {
+		t.Errorf("理由应指明是缺模板而非无法判断，实际 %q", reason)
+	}
+}
+
+// TestResolveShellTypeKeepsExplicitASP 显式指定 asp 不做模板过滤：
+// 调用方要的就是它，让它带着清晰错误失败，比悄悄换成 php 诚实。
+func TestResolveShellTypeKeepsExplicitASP(t *testing.T) {
+	got, reason := resolveShellType(nil, "asp", "http://h/shell.php", "http://h/up", "http://h/")
+	if got != "asp" {
+		t.Errorf("显式指定 asp 应原样保留，实际 %q (%s)", got, reason)
+	}
+}
+
+// TestShellTemplateSupported 只有有模板的语言才返回 true。
+func TestShellTemplateSupported(t *testing.T) {
+	for _, t2 := range []string{"php", "jsp", "aspx"} {
+		if !shellTemplateSupported(t2) {
+			t.Errorf("%s 应有模板", t2)
+		}
+	}
+	for _, t2 := range []string{"asp", "", "python", "cfm"} {
+		if shellTemplateSupported(t2) {
+			t.Errorf("%q 不应有模板", t2)
 		}
 	}
 }
