@@ -133,24 +133,57 @@ func normalizeC2Jitter(pct int) int {
 	return pct
 }
 
-// CreateC2Agent 把一个 webshell 注册成 agent。同一个 webshell 重复注册会
-// 返回已有记录（幂等），避免误建多个 agent 抢同一把密钥。
-func (d *DB) CreateC2Agent(in C2AgentInput) (*C2Agent, error) {
+// CreateC2Agent 把一个 webshell 注册成 agent。同一个 webshell 重复注册是幂等的：
+// 返回已有记录并**更新调用方明确传入的配置**，第二个返回值 created 告诉调用方
+// 这次是新建还是复用。
+//
+// 为什么要更新配置而不是原样返回：一个 webshell 只能有一个 agent（表上有 UNIQUE
+// 约束，两把密钥抢同一个壳只会互相踢掉），但调用方 POST 时传的 name/sleep/jitter
+// 是明确意图。早期实现直接返回旧记录，配置被静默忽略——2026-12-12 全流程回归里，
+// 对已存在的 agent POST 新名字，列表里查不到新名字、后续按名字取 agent 拿到空，
+// 一路表现为 404 空响应，很难定位。
+//
+// created=false 时调用方应当知道「这不是新建」，避免重复计数或误以为配置生效。
+func (d *DB) CreateC2Agent(in C2AgentInput) (*C2Agent, bool, error) {
 	if in.WebshellID <= 0 {
-		return nil, errors.New("webshell_id 必填")
+		return nil, false, errors.New("webshell_id 必填")
 	}
 	status := strings.TrimSpace(in.Status)
 	if status == "" {
 		status = C2AgentIdle
 	}
 	if existing, err := d.GetC2AgentByWebshell(in.WebshellID); err == nil && existing != nil {
-		return existing, nil
+		// 只覆盖调用方真正传了的字段：留空表示「保持原样」，
+		// 否则一个只想改 sleep 的请求会把 name 清空。
+		name := strings.TrimSpace(in.Name)
+		if name == "" {
+			name = existing.Name
+		}
+		sleep := existing.SleepSeconds
+		if in.SleepSeconds > 0 {
+			sleep = normalizeC2Sleep(in.SleepSeconds)
+		}
+		jitter := existing.JitterPercent
+		if in.JitterPercent > 0 {
+			jitter = normalizeC2Jitter(in.JitterPercent)
+		}
+		row := d.QueryRow(`UPDATE c2_agents SET name=$2, sleep_seconds=$3, jitter_percent=$4, updated_at=now()
+			WHERE id=$1 RETURNING `+c2AgentCols, existing.ID, name, sleep, jitter)
+		updated, err := scanC2Agent(row)
+		if err != nil {
+			return nil, false, err
+		}
+		return updated, false, nil
 	}
 	row := d.QueryRow(`INSERT INTO c2_agents (webshell_id, name, status, sleep_seconds, jitter_percent)
 		VALUES ($1,$2,$3,$4,$5) RETURNING `+c2AgentCols,
 		in.WebshellID, strings.TrimSpace(in.Name), status,
 		normalizeC2Sleep(in.SleepSeconds), normalizeC2Jitter(in.JitterPercent))
-	return scanC2Agent(row)
+	agent, err := scanC2Agent(row)
+	if err != nil {
+		return nil, false, err
+	}
+	return agent, true, nil
 }
 
 func (d *DB) GetC2Agent(id int64) (*C2Agent, error) {

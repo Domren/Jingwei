@@ -52,7 +52,7 @@ func (s *Server) createC2Agent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	agent, err := pg.CreateC2Agent(db.C2AgentInput{
+	agent, created, err := pg.CreateC2Agent(db.C2AgentInput{
 		WebshellID:    req.WebshellID,
 		Name:          req.Name,
 		SleepSeconds:  req.SleepSeconds,
@@ -64,7 +64,9 @@ func (s *Server) createC2Agent(w http.ResponseWriter, r *http.Request) {
 	}
 	c2Sched.setServer(s)
 	c2Sched.start(s.ctx, agent.ID, pg)
-	writeJSON(w, 200, map[string]any{"agent": agent})
+	// created=false 表示复用并更新了已有 agent：调用方要能区分，
+	// 否则会以为新建了一个、随后按新名字去查却查不到。
+	writeJSON(w, 200, map[string]any{"agent": agent, "created": created})
 }
 
 func (s *Server) listC2Agents(w http.ResponseWriter, r *http.Request) {
