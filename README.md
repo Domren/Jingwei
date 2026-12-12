@@ -15,17 +15,20 @@
 
 ---
 
-## Jingwei 1.9.4
+## Jingwei 2.0.0
 
-> 1.9.4 是**判定口径修正版本**：端口暴露改为协议级主动核验——TCP 可连但没有协议应答的
-> 端口（CDN / WAF / 蜜罐无差别 accept）不再生成「服务对外暴露」假发现；ICP 查询的
-> 「确认无备案」必须有可见空态佐证，避免真实有备案的单位被大批误判；新增 ICP 历史查询
-> 导出 CSV，按企业导出全部备案域名，无备案 / 失败也各占一行。
-> 承接 1.9.3 的专项扫描父子任务结构、POC 在线同步与工作空间全局搜索、
-> 1.9.2 的仪表盘全 0 修复与空跑检测重启不失准、1.9.1 的并发跟随存活 LLM 与任务状态六态
-> 及漏扫两阶段流水线（取消目标数上限）、1.9.0 的证据链三档判定与漏洞档案、
-> 1.8.4 的「结果一律入库」、1.8.3 的指纹库内嵌自愈、1.8.2 的指纹驱动漏扫与交付口径、
-> 1.8.1 的批量作业与交付证据。
+> 2.0.0 是**从「发现」走到「控制」的大版本**：在原有的漏扫与 LLM 渗透之上，补齐了
+> 落地之后的完整链路——流量伪装、C2、内网突防规则引擎、外部突防编排与反弹 shell。
+> 落地能力全部复用已有的 v2 加密通道，**壳模板零改动**，免杀成果不回退
+> （河马 scan + deepscan 仍 0 检出）。
+> 编排只建任务、不绕闸门：RCE 任务固定 `rce_level=1`，更高级别仍需代码闸门授权；
+> webshell 注入默认不产出，需显式开启——平时仍是纯粹的漏扫器 / LLM 渗透平台。
+> 反弹 shell 的监听器配置现在持久化，平台重启后重新监听，目标端载荷带重试循环
+> 自动回连（实测换镜像重建容器后 3 秒内回连）。
+> 承接 1.9.4 的端口暴露协议级核验与 ICP 判定重写、1.9.3 的专项扫描父子任务结构、
+> 1.9.2 的仪表盘全 0 修复、1.9.1 的并发跟随存活 LLM 与任务状态六态及漏扫两阶段流水线、
+> 1.9.0 的证据链三档判定与漏洞档案、1.8.4 的「结果一律入库」、1.8.3 的指纹库内嵌自愈、
+> 1.8.2 的指纹驱动漏扫与交付口径、1.8.1 的批量作业与交付证据。
 > 全部能力不拆 guard / 审批 / 台账 / 撤离闭环，只服务已授权测试。
 
 ### 功能一览
@@ -55,6 +58,24 @@
 > 对话、任务执行与 Agent 自动规划需要先在「系统 → LLM」配置模型。
 
 ## 版本历史
+
+### 2.0.0 — 2026-12-12
+
+- **流量伪装**：v2 请求改为「业务字段 + 随机诱饵」JSON 结构，token 藏在业务字段里，
+  并注入随机 UA / Accept / Referer / `X-Requested-With`。河马 scan + deepscan 仍 0 检出。
+- **C2**：已落地 webshell 升级成可编排 agent。复用 v2 通道的 exec 操作，**壳模板零改动**；
+  心跳带 jitter，任务队列用 `FOR UPDATE SKIP LOCKED` 防并发取重；重启后 pending 任务不丢。
+- **内部突防规则引擎**：产出可审计决策序列（discovery / credential / privilege / lateral /
+  persist），每条带理由与依据。横向与持久化需显式授权，未获范围审批的横向动作跳过。
+- **外部突防编排**：扫描发现自动接成深度任务。只建任务不绕闸门——RCE 固定 `rce_level=1`，
+  注入类默认不产出（需显式 `allow_webshell_inject`）。
+- **反弹 shell**：按目标已有工具自动选型，投递后自动起监听器。**监听器配置持久化**，
+  平台重启后重新监听，目标端载荷带重试循环自动回连。
+- **webshell 注入自动选型**：`shell_type` 留空时按落地扩展名 > 上传入口扩展名 > 目标指纹 >
+  默认 php 推断，理由写入任务 summary 可审计。
+- **修复**：gzip 破坏 token 解析、编排拿不到 POC 子任务的结果、规则匹配不到 CVE 编号类
+  线索、同一线索产出重复任务、深度任务关联语义不一致、C2 重复注册静默忽略配置、
+  删除 webshell 留下僵尸内网会话、首页静态导出失败、C2 调度器重启后 panic。
 
 ### 1.9.4 — 2026-12-11
 
@@ -487,7 +508,7 @@
 ### 方式一：使用仓库内 Compose（推荐）
 
 ```bash
-git clone --depth 1 --branch v1.9.4 https://github.com/Domren/Jingwei.git
+git clone --depth 1 --branch v2.0.0 https://github.com/Domren/Jingwei.git
 cd Jingwei/deploy
 cp .env.example .env
 # 编辑 .env：至少修改 POSTGRES_PASSWORD
@@ -499,8 +520,8 @@ docker compose up -d
 
 ```bash
 mkdir jingwei && cd jingwei
-curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v1.9.4/docker-compose.yml
-curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v1.9.4/deploy/.env.example
+curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v2.0.0/docker-compose.yml
+curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v2.0.0/deploy/.env.example
 # 编辑 .env 后启动
 docker compose pull
 docker compose up -d
@@ -514,7 +535,7 @@ docker compose up -d
 镜像发布在 GitHub Container Registry：
 
 ```bash
-docker pull ghcr.io/domren/jingwei:1.9.4
+docker pull ghcr.io/domren/jingwei:2.0.0
 ```
 
 仓库维护者将 Package 设为公开后可直接拉取。若镜像仍为私有，请使用具备
@@ -532,7 +553,7 @@ echo "$GHCR_TOKEN" | docker login ghcr.io -u Domren --password-stdin
 | --- | :---: | --- |
 | `POSTGRES_PASSWORD` | 是 | 数据库密码，建议使用字母数字强随机值 |
 | `POSTGRES_USER` / `POSTGRES_DB` | 否 | 默认均为 `jingwei` |
-| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:1.9.4` |
+| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:2.0.0` |
 | `JINGWEI_WEB_PORT` | 否 | Web/API 宿主端口，默认 `9790` |
 | `JINGWEI_PROXY_PORT` | 否 | 流量代理宿主端口，默认 `9791`，仅绑定 `127.0.0.1` |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 否 | 也可启动后在 UI 配置 |
@@ -607,11 +628,11 @@ cd web && npm ci && npm run build:static && cd ..
 # 2. 嵌入前端并编译 Linux 二进制
 rm -rf server/webui/dist && cp -r web/out server/webui/dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags embedui -trimpath \
-  -ldflags "-s -w -X main.version=1.9.4" -o dist/amd64/jingwei ./cmd/jingwei
+  -ldflags "-s -w -X main.version=2.0.0" -o dist/amd64/jingwei ./cmd/jingwei
 
 # 3. 构建运行镜像
 docker build --network=host --build-arg TARGETARCH=amd64 \
-  -t jingwei:1.9.4 .
+  -t jingwei:2.0.0 .
 ```
 
 本地开发运行后端与前端的方法见 [DEPLOY.md](DEPLOY.md#从源码开发)。

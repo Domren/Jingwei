@@ -3014,7 +3014,10 @@ func (s *Server) listScanTaskResults(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	results, err := pg.ListScanTaskResults(id, atoiDefault(r.URL.Query().Get("limit"), 2000))
+	// 两阶段流水线里结果挂在 POC 子任务名下，只查父任务会返回空列表
+	// （扫描详情页看起来「一条结果都没有」，而编排却能拿到结果）。
+	// 与编排用同一个 group 查询，保持两边口径一致。
+	results, err := pg.ListScanTaskResultsForGroup(id, atoiDefault(r.URL.Query().Get("limit"), 2000))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

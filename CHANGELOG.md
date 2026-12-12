@@ -2,6 +2,57 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [2.0.0] - 2026-12-12
+
+### 新增
+
+- **流量伪装**：v2 加密通道请求改为「业务字段 + 随机诱饵」JSON 结构，token 藏在业务字段里，
+  并注入随机 UA / Accept / Referer / `X-Requested-With`。实测河马 scan + deepscan 均 0 检出。
+- **C2**：已落地的 webshell 升级成可编排 agent。复用 v2 加密通道的 exec 操作，
+  **壳模板零改动**（免杀不回退）；心跳带 jitter，任务队列用 `FOR UPDATE SKIP LOCKED`
+  防并发取重；平台重启后 pending 任务仍在库里。
+- **内部突防规则引擎**：对内网会话产出可审计决策序列（discovery / credential / privilege /
+  lateral / persist），每条带理由与依据。横向与持久化需显式授权，未获范围审批的横向动作跳过。
+- **外部突防编排**：扫描发现自动接成深度任务（rce_verify / webshell_inject / sqli_probe /
+  xss_probe / waf_bypass）。只建任务不绕闸门：RCE 任务固定 `rce_level=1`，更高级别仍需
+  代码闸门授权；注入类默认不产出，需显式开启 `allow_webshell_inject`。
+- **反弹 shell**：按目标已探测工具自动选型（socat / bash / python3 / perl / nc / php），
+  投递后自动起监听器。**监听器配置持久化**，平台重启后重新监听；目标端载荷带重试循环，
+  平台恢复后自动回连（实测换镜像重建容器后 3 秒内回连）。
+- **webshell 注入自动选型**：`shell_type` 留空时按「落地路径扩展名 > 上传入口扩展名 >
+  目标指纹 > 默认 php」推断，选型理由写入任务 summary 可审计。
+
+### 修复
+
+- **gzip 破坏 token 解析**：请求头带 `Accept-Encoding: gzip` 触发 nginx 全局 gzip，
+  base64url token 响应被压成二进制导致正则扫不到。改发 `identity` 并给解码加 gunzip 兜底。
+- **编排拿不到扫描结果**：结果挂在 POC 子任务名下，只按父任务 ID 查一条都拿不到。
+  新增按父子任务组查询，编排与扫描结果列表统一口径（原先结果列表返回 0、编排读到 2 条）。
+- **规则匹配不到 CVE 编号类线索**：实测 critical 是 `CVE-2026-136716`
+  「Exposed Installer Access Bypass」（CVSS 9.8、KEV），模板名与 CVE 编号里没有
+  rce / sqli / xss 字样。匹配信号纳入 `raw` 与 `extracted`，新增「安装器暴露」规则
+  （要求 install 与 exposure 同时出现）。
+- **同一线索产出重复任务**：去重键由「规则 + 目标」改为「任务类型 + 目标」，
+  优先级高的规则胜出。
+- **深度任务关联语义不一致**：自动编排挂 POC 子任务、外部编排挂父任务，
+  「按任务追结果」会漏掉一半数据。统一为挂到真正产生结果的任务。
+- **C2 重复注册静默忽略配置**：一个 webshell 只能有一个 agent，原实现遇到已存在的
+  直接返回旧记录，传的 name / sleep / jitter 被忽略且无提示。改为 upsert，
+  更新明确传入的字段、留空字段保持原样，响应带 `created` 标识。
+- **删除 webshell 留下僵尸内网会话**：`webshell_id` 是 SET NULL，删壳后会话变成
+  「列表里还在、exec 时才发现没壳」。删壳时在同一事务里把关联会话标记失效，
+  并在 metadata 留壳的 URL / 类型快照；批量删壳同样处理。
+- **首页静态导出失败**：`redirect()` 在 `output: export` 下渲染成错误页，
+  改为客户端跳转并保留无 JS 降级链接。
+- **C2 调度器 panic**：全局 db 在容器重启后为 nil，改为显式传参。
+
+### 升级提示
+
+- 新增迁移 `0003_c2_agents_tasks.sql` 与 `0004_reverse_shell_listeners.sql`，升级时自动执行。
+- 外部突防编排默认**不产出** webshell 注入任务，需显式传 `allow_webshell_inject: true`——
+  保持「平时只当漏扫器 / LLM 渗透平台用」的默认口径。
+- 升级前已投递的反弹 shell 载荷不带重试循环，不会自动回连，需要重新投递一次。
+
 ## [1.9.4] - 2026-12-11
 
 ### 新增
