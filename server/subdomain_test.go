@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/scanner"
@@ -46,13 +47,19 @@ func stubSubdomainEngine(t *testing.T, enumerate func(context.Context, []string,
 	discover func(context.Context, []scanner.Target, scanner.DiscoverOptions) (*scanner.DiscoverResult, error)) {
 	t.Helper()
 	oldEnum, oldDisc := subdomainEnumerate, subdomainDiscover
+	oldResolve, oldAXFR := reconResolveCandidateNames, reconTryZoneTransfer
 	subdomainEnumerate = enumerate
 	if discover != nil {
 		subdomainDiscover = discover
 	}
+	// 阶段 4/6 默认也不出网：除非用例自己覆盖，否则直接视为无命中。
+	reconResolveCandidateNames = func(*scanRun, []string, time.Duration) []string { return nil }
+	reconTryZoneTransfer = func(context.Context, string, time.Duration) ([]string, error) { return nil, nil }
 	t.Cleanup(func() {
 		subdomainEnumerate = oldEnum
 		subdomainDiscover = oldDisc
+		reconResolveCandidateNames = oldResolve
+		reconTryZoneTransfer = oldAXFR
 	})
 }
 

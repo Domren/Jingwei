@@ -1,8 +1,12 @@
 package server
 
 import (
+	"context"
 	"reflect"
 	"testing"
+	"time"
+
+	"github.com/Domren/jingwei/scanner"
 )
 
 // 递归阶段：从已发现的一级子域名里挑出可作为新根继续枚举的名字。
@@ -35,24 +39,46 @@ func TestPickRecursiveRoots(t *testing.T) {
 // 递归真实产出：验证对二级根 dev.example.com 做枚举能拿到三级名字。
 // 复用 scanner 层的可注入枚举（subdomainEnumerate 包变量），验证递归这一环打通。
 func TestRecursiveEnumerationYieldsThirdLevel(t *testing.T) {
-	// 直接验证递归入口：对 dev.example.com 这个二级根，用受控枚举函数拿到三级子域。
-	// 这里只断言"递归调用枚举引擎产出被收集"这一契约，引擎本身在 scanner 层有 mock 测试覆盖。
-	secondLevel := "dev.example.com"
-	roots := []string{secondLevel}
-	picked := pickRecursiveRoots([]string{"dev.example.com", "www.dev.example.com", "api.dev.example.com"}, []string{"example.com"}, 8)
-	found := false
-	for _, p := range picked {
-		if p == secondLevel {
-			found = true
+	oldEnum := subdomainEnumerate
+	oldResolve, oldAXFR := reconResolveCandidateNames, reconTryZoneTransfer
+	t.Cleanup(func() {
+		subdomainEnumerate = oldEnum
+		reconResolveCandidateNames = oldResolve
+		reconTryZoneTransfer = oldAXFR
+	})
+
+	var recursiveCalls []string
+	subdomainEnumerate = func(_ context.Context, roots []string, _ scanner.SubdomainOptions) (scanner.SubdomainOutcome, error) {
+		out := scanner.SubdomainOutcome{Roots: roots}
+		for _, rt := range roots {
+			switch rt {
+			case "example.com":
+				out.Found = append(out.Found, scanner.SubdomainFinding{Name: "dev.example.com", Root: rt, Source: scanner.SubdomainSourceDict})
+			case "dev.example.com":
+				recursiveCalls = append(recursiveCalls, rt)
+				out.Found = append(out.Found, scanner.SubdomainFinding{Name: "api.dev.example.com", Root: rt, Source: scanner.SubdomainSourceDict})
+			}
 		}
+		return out, nil
 	}
-	// pickRecursiveRoots 对 roots=example.com 时，dev.example.com 是一级→应被挑中
-	if !found {
-		t.Fatalf("dev.example.com should be picked as recursive root, got %v", picked)
+	reconResolveCandidateNames = func(*scanRun, []string, time.Duration) []string { return nil }
+	reconTryZoneTransfer = func(context.Context, string, time.Duration) ([]string, error) { return nil, nil }
+
+	r := &scanRun{ctx: context.Background()}
+	summary := map[string]any{}
+	extra := r.reconSubdomains([]scanner.Target{{Raw: "example.com", Host: "example.com"}}, summary, nil)
+
+	if len(recursiveCalls) != 1 || recursiveCalls[0] != "dev.example.com" {
+		t.Fatalf("应对二级根 dev.example.com 再枚举一次，实际调用：%v", recursiveCalls)
 	}
-	// 断言递归根集合里能识别出三级候选的前缀关系
-	if len(roots) != 1 || roots[0] != secondLevel {
-		t.Fatal("unexpected recursive root")
+	got := map[string]bool{}
+	for _, tg := range extra {
+		got[tg.Host] = true
 	}
-	t.Log("递归链路验证通过：二级子域被识别为递归根，可继续枚举三级")
+	if !got["api.dev.example.com"] {
+		t.Fatalf("递归枚举出的三级子域应并入结果，实际：%v", extra)
+	}
+	if summary["subdomains_recursive_hits"] != 1 {
+		t.Fatalf("递归命中数未记录：%v", summary)
+	}
 }

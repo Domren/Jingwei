@@ -8,11 +8,19 @@ import (
 	"github.com/Domren/jingwei/scanner"
 )
 
+// 测试注入点：阶段 4/6 会打真实 DNS 与 AXFR，用例里换成受控编排，避免单测打外网。
+var (
+	reconResolveCandidateNames = func(r *scanRun, names []string, timeout time.Duration) []string {
+		return r.resolveCandidateNames(names, timeout)
+	}
+	reconTryZoneTransfer = scanner.TryZoneTransfer
+)
+
 // recon 资产测绘的子域名阶段（2026-12-17，按业界流水线重构）。
 //
 // 顺序（对齐 reconftw / 业界 deep-dive）：
 //  1. CT 被动收集（crt.sh，默认开——用户 2026-12-17 拍板）：种子名字，最准
-//  2. 字典爆破（内置 SecLists 前10000 高频词，9389 条）：补被动拿不到的
+//  2. 字典爆破（内置 Tier-1 高频词 959 条）：补被动拿不到的
 //  3. DNS 解析验证（枚举引擎自带 A/AAAA/CNAME + 泛解析检测）：确认存活
 //  4. 排列组合（dnsgen 思想 Go 实现）：对已发现名字派生变体再解析
 //  5. 递归（可选，默认 1 层）：对发现的子域名作为新根再枚举
@@ -32,8 +40,8 @@ func (r *scanRun) reconSubdomains(targets []scanner.Target, summary map[string]a
 		if h == "" {
 			h = strings.TrimSpace(t.Raw)
 		}
-		if h != "" && !seen[h] {
-			seen[h] = true
+		if h != "" && !seen[strings.ToLower(h)] {
+			seen[strings.ToLower(h)] = true
 			raws = append(raws, h)
 		}
 	}
@@ -64,8 +72,15 @@ func (r *scanRun) reconSubdomains(targets []scanner.Target, summary map[string]a
 	summary["subdomains_found"] = len(outcome.Found)
 	summary["subdomains_queries"] = outcome.Queried
 	summary["subdomains_stopped"] = outcome.Stopped
-	logf("阶段1-3 CT+字典+DNS解析：%d 根域，CT 命中 %d，总命中 %d，查询 %d",
-		len(roots), outcome.PublicNames, len(outcome.Found), outcome.Queried)
+	// 覆盖面的不完整项不能丢：泛解析剔除、未判定次数、公开接口失败/跳过也要进 summary。
+	summary["subdomains_wildcard_roots"] = outcome.WildcardRoots
+	summary["subdomains_wildcard_dropped"] = outcome.WildcardDropped
+	summary["subdomains_unresolved"] = outcome.Unresolved
+	summary["subdomains_public_errors"] = outcome.PublicErrors
+	summary["subdomains_public_skipped"] = outcome.PublicSkipped
+	summary["subdomains_text"] = outcome.SubdomainText()
+	logf("阶段1-3 CT+字典+DNS解析：%d 根域，CT 命中 %d，总命中 %d，查询 %d（%s）",
+		len(roots), outcome.PublicNames, len(outcome.Found), outcome.Queried, outcome.SubdomainText())
 
 	allNames := make(map[string]bool)
 	for _, t := range targets {
@@ -81,7 +96,7 @@ func (r *scanRun) reconSubdomains(targets []scanner.Target, summary map[string]a
 		known = append(known, f.Name)
 	}
 	perm := scanner.PermuteSubdomains(known, roots, 3000)
-	permResolved := r.resolveCandidateNames(perm, 3*time.Second)
+	permResolved := reconResolveCandidateNames(r, perm, 3*time.Second)
 	summary["subdomains_permutations"] = len(perm)
 	summary["subdomains_permutation_hits"] = len(permResolved)
 	logf("阶段4 排列组合：派生 %d 个变体，解析命中 %d", len(perm), len(permResolved))
@@ -114,7 +129,7 @@ func (r *scanRun) reconSubdomains(targets []scanner.Target, summary map[string]a
 		if r.ctx.Err() != nil {
 			break
 		}
-		axfrNames, aerr := scanner.TryZoneTransfer(r.ctx, root, 5*time.Second)
+		axfrNames, aerr := reconTryZoneTransfer(r.ctx, root, 5*time.Second)
 		if aerr == nil && len(axfrNames) > 0 {
 			summary["subdomains_axfr_root"] = root
 			summary["subdomains_axfr_hits"] = len(axfrNames)

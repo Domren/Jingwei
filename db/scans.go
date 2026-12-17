@@ -16,7 +16,7 @@ type ScanTask struct {
 	ID             int64          `json:"id"`
 	Name           string         `json:"name"`
 	Targets        []string       `json:"targets"`
-	Mode           string         `json:"mode"` // auto | selected | full
+	Mode           string         `json:"mode"` // auto | selected | full | recon
 	POCIDs         []int64        `json:"poc_ids"`
 	Ports          string         `json:"ports"` // web | top100 | full | custom spec
 	MinSeverity    string         `json:"min_severity"`

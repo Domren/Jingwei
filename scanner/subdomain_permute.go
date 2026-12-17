@@ -41,15 +41,15 @@ func PermuteSubdomains(known []string, roots []string, maxOut int) []string {
 	seen := map[string]bool{}
 	out := make([]string, 0)
 	add := func(name string) {
+		if maxOut > 0 && len(out) >= maxOut {
+			return // 已满，后续候选不再入列
+		}
 		name = strings.ToLower(strings.TrimSpace(name))
 		if name == "" || seen[name] {
 			return
 		}
 		seen[name] = true
 		out = append(out, name)
-		if maxOut > 0 && len(out) >= maxOut {
-			return
-		}
 	}
 
 	// 从每个已知名字里取出「标签前缀」和「根域」。

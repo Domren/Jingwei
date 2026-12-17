@@ -360,6 +360,56 @@ func TestSubdomainCrtshParsesAndFiltersForeignNames(t *testing.T) {
 	}
 }
 
+// 多根时 crt.sh 必须逐根查询：重复 q 在 crt.sh 是 AND 语义，一次带多个根会恒空。
+func TestSubdomainCrtshQueriesEachRootSeparately(t *testing.T) {
+	var mu sync.Mutex
+	var queries [][]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := append([]string(nil), r.URL.Query()["q"]...)
+		mu.Lock()
+		queries = append(queries, q)
+		mu.Unlock()
+		var body []crtshEntry
+		for _, v := range q {
+			switch v {
+			case "*.example.com":
+				body = append(body, crtshEntry{NameValue: "a.example.com"})
+			case "*.example.org":
+				body = append(body, crtshEntry{NameValue: "b.example.org"})
+			}
+		}
+		_ = json.NewEncoder(w).Encode(body)
+	}))
+	defer srv.Close()
+	withCrtsh(t, srv.URL)
+
+	res := newFakeResolver()
+	res.answer("a.example.com", "1.1.1.1")
+	res.answer("b.example.org", "1.1.1.2")
+	out, err := EnumerateSubdomains(context.Background(), []string{"example.com", "example.org"}, SubdomainOptions{
+		Words: []string{"zzz-not-a-real-prefix"}, Sources: []string{"crtsh"}, Resolver: res,
+		HTTPClient: srv.Client(), MaxQueries: 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.PublicErrors != 0 {
+		t.Fatalf("逐根查询不该失败：%+v", out)
+	}
+	if len(queries) != 2 {
+		t.Fatalf("两个根应发两次请求，实际 %d 次：%v", len(queries), queries)
+	}
+	for _, q := range queries {
+		if len(q) != 1 {
+			t.Fatalf("每次请求只应带一个 q，实际：%v", q)
+		}
+	}
+	got := strings.Join(namesOf(out), ",")
+	if !strings.Contains(got, "a.example.com") || !strings.Contains(got, "b.example.org") {
+		t.Fatalf("两个根的结果都应合并进来，实际：%s", got)
+	}
+}
+
 // 第三方挂了不算本轮失败：字典照跑，但结论里必须说清那部分覆盖面缺失。
 func TestSubdomainCrtshFailureDoesNotBreakRun(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

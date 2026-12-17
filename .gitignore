@@ -71,6 +71,8 @@ Thumbs.db
 /bench/
 /Dockerfile.bench
 /Dockerfile.bench.v2
+# 本地 2.1.0 镜像构建用（基于已发布 2.0.0 只换二进制，不发布）
+/Dockerfile.210
 
 # 本地靶场验收证据（含目标地址/会话细节，仅保留在开发机）
 /evidence/local-linux-lab/

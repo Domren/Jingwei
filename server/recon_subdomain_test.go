@@ -13,8 +13,13 @@ func TestReconSubdomainsMergedIntoTasks(t *testing.T) {
 	// 注入枚举结果：命中 www/api 两个子域。
 	stubSubdomainEngine(t, func(ctx context.Context, roots []string, opts scanner.SubdomainOptions) (scanner.SubdomainOutcome, error) {
 		return scanner.SubdomainOutcome{
-			Roots:   []string{root},
-			Queried: 10,
+			Roots:           []string{root},
+			Queried:         10,
+			WildcardRoots:   []string{root},
+			WildcardDropped: 3,
+			Unresolved:      2,
+			PublicOn:        true,
+			PublicErrors:    1,
 			Found: []scanner.SubdomainFinding{
 				{Name: "www." + root, Root: root, Source: scanner.SubdomainSourceDict},
 				{Name: "api." + root, Root: root, Source: scanner.SubdomainSourceDict},
@@ -37,6 +42,14 @@ func TestReconSubdomainsMergedIntoTasks(t *testing.T) {
 	}
 	if summary["subdomains_found"] != 2 || summary["subdomains_added"] != 2 {
 		t.Errorf("summary missing subdomain counts: %+v", summary)
+	}
+	// 覆盖率缺口字段必须保留在 summary 里，不能只留在引擎结构体里。
+	if summary["subdomains_wildcard_dropped"] != 3 || summary["subdomains_unresolved"] != 2 ||
+		summary["subdomains_public_errors"] != 1 {
+		t.Errorf("summary 丢了覆盖面字段: %+v", summary)
+	}
+	if txt, _ := summary["subdomains_text"].(string); txt == "" || txt == "本轮枚举完整" {
+		t.Errorf("summary 应记录不完整结论，实际 %q", txt)
 	}
 }
 

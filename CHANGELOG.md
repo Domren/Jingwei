@@ -22,7 +22,17 @@
   不存在任务返回 404 中文提示，修正内存任务用未规范化 id 查找。
 - **recon 展示对齐**：资产测绘父任务聚合文案按 mode 区分（recon 显示"测绘 x/y"而非
   "指纹/POC 0/0"）；前端模式网格改 2 列，recon 模式隐藏仅漏扫生效的最低危险等级、
-  结果写入发现、Webshell 注入表单项。
+  结果写入发现、Webshell 注入表单项；内嵌前端 `server/webui/dist` 已随二进制重建。
+- **crt.sh 多根查询恒空**：crt.sh 重复 `q` 参数为 AND 语义，多根时一次带上会恒返回空、
+  长期靠 certspotter 兜底掩盖；改为逐根请求后合并去重，部分根失败时保留成功结果。
+- **测绘结论丢覆盖面字段**：recon summary 补齐 wildcard_roots/wildcard_dropped/unresolved/
+  public_errors/public_skipped 与 `SubdomainText`，日志与报告不再只看到命中数。
+- **停止原因被覆盖**：`MaxNames` 截断仅在无停止原因时置 budget，不再把 canceled 覆写成 budget。
+- **版本物料补齐**：DEPLOY.md / deploy compose / .env.example / README 安装与构建命令更新到
+  2.1.0，新增 `.github/release-notes/v2.1.0.md`；进度手册统计数字按 `tools/stats.sh` 刷新。
+- **低危清理**：移除死变量 ctOK、修正排列 `add()` 无效上限判断、去重 idleRounds 注释、
+  重写同义反复的递归用例为真实断言、recon 单测注入解析/AXFR 桩不再打真网、seen 大小写归一、
+  过时字典数量与 mode 注释更新、Dockerfile.210 加入 .gitignore。
 
 - **LLM 单发超时不换链导致批量空跑**：`llmpool.shouldFailover` 原先把
   `context.DeadlineExceeded` 明确排除（"单发 HTTP 超时保持原口径"），此前只覆盖了

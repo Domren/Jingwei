@@ -375,7 +375,6 @@ func EnumerateSubdomains(ctx context.Context, roots []string, opts SubdomainOpti
 	// 公开接口：按 Sources 顺序查，任一成功即纳入；crt.sh 失败时自动 fallback 到
 	// certspotter（2026-12-17：crt.sh 源站 nginx 502 频发，单点依赖会让 CT 这一路全废）。
 	// 只有所有源都失败才算 PublicErrors，避免一个源挂了就把 CT 覆盖记成完全缺失。
-	ctOK := false
 	for _, src := range opts.Sources {
 		var names []string
 		var err error
@@ -397,7 +396,6 @@ func EnumerateSubdomains(ctx context.Context, roots []string, opts SubdomainOpti
 			opts.Logf("公开接口 %s 查询失败或为空：%v（会尝试其它源）", src, err)
 			continue
 		}
-		ctOK = true
 		out.PublicNames += len(names)
 		opts.Logf("公开接口 %s 拿到 %d 个名字", src, len(names))
 		for _, n := range names {
@@ -407,7 +405,6 @@ func EnumerateSubdomains(ctx context.Context, roots []string, opts SubdomainOpti
 		}
 		break // 一个源成功就够了，CT 源之间高度重叠，不必都查
 	}
-	_ = ctOK
 
 	// 2) 泛解析基线：先知道「这个根的 * 答什么」，后面的命中才有对照。
 	wildcard := map[string][]string{}
@@ -498,7 +495,9 @@ feed:
 	out.Stopped = st.stopped()
 	if len(out.Found) > opts.MaxNames {
 		out.Found = out.Found[:opts.MaxNames]
-		out.Stopped = "budget"
+		if out.Stopped == "" {
+			out.Stopped = "budget" // 已有停止原因（如 canceled）时保留第一个，不被截断覆写
+		}
 	}
 	sort.Slice(out.Found, func(i, j int) bool {
 		if out.Found[i].Name == out.Found[j].Name {
@@ -704,16 +703,56 @@ func fetchCrtshNames(ctx context.Context, opts SubdomainOptions, roots []string)
 	clone.CheckRedirect = redirectGuard
 	clone.Timeout = subPublicTimeout
 
-	query := url.Values{"output": []string{"json"}}
-	for _, r := range roots {
-		query.Add("q", "*."+r) // 通配符必须转义：手拼的 "%.example.com" 会让查询参数整个丢掉
+	// crt.sh 对重复的 q 参数按 AND 解释：一次带多个根时几乎恒为空，多根场景下
+	// 等于这一路一直白跑（过去靠 certspotter 兜底掩盖）。改为逐根查询再合并去重。
+	seen := map[string]bool{}
+	out := make([]string, 0)
+	okRoots := 0
+	var firstErr error
+	for _, root := range roots {
+		names, err := fetchCrtshForRoot(ctx, &clone, base, root, roots)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		okRoots++
+		for _, name := range names {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			out = append(out, name)
+			if len(out) >= subPublicMaxNames {
+				opts.Logf("公开接口返回的名字超过 %d 条，只取前 %d 条", subPublicMaxNames, subPublicMaxNames)
+				return out, nil
+			}
+		}
 	}
-	base.RawQuery = query.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String(), nil)
+	if okRoots == 0 {
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		return nil, errors.New("crt.sh 没有返回结果")
+	}
+	if firstErr != nil {
+		opts.Logf("crt.sh 部分根查询失败（%d/%d 成功）：%v", okRoots, len(roots), firstErr)
+	}
+	return out, nil
+}
+
+// fetchCrtshForRoot 只查一个根：单个 q=*.root 才符合 crt.sh 的语义。
+func fetchCrtshForRoot(ctx context.Context, client *http.Client, base *url.URL, root string, roots []string) ([]string, error) {
+	u := *base
+	query := url.Values{"output": []string{"json"}}
+	query.Add("q", "*."+root) // 通配符必须转义：手拼的 "%.example.com" 会让查询参数整个丢掉
+	u.RawQuery = query.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := clone.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -740,10 +779,6 @@ func fetchCrtshNames(ctx context.Context, opts SubdomainOptions, roots []string)
 			}
 			seen[name] = true
 			out = append(out, name)
-			if len(out) >= subPublicMaxNames {
-				opts.Logf("公开接口返回的名字超过 %d 条，只取前 %d 条", subPublicMaxNames, subPublicMaxNames)
-				return out, nil
-			}
 		}
 	}
 	return out, nil
