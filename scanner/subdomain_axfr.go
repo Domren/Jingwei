@@ -122,11 +122,17 @@ func axfrFromNS(ctx context.Context, root, ns, resolver string, timeout time.Dur
 	if serverIP == "" {
 		return nil, fmt.Errorf("NS %s 无 A 记录", ns)
 	}
+	// 抽成独立函数，serverAddr 可注入——生产传 NS:53，测试可传本地 DNS 服务器地址。
+	return axfrFromServer(ctx, root, net.JoinHostPort(serverIP, "53"), timeout)
+}
 
+// axfrFromServer 对一个明确的 serverAddr(host:port) 发起 AXFR 并汇总名字。
+// 独立于 NS 解析，便于用本地自建 DNS 服务器验证成功路径。
+func axfrFromServer(ctx context.Context, root, serverAddr string, timeout time.Duration) ([]string, error) {
 	t := new(dns.Transfer)
 	msg := new(dns.Msg)
 	msg.SetAxfr(dns.Fqdn(root))
-	ch, err := t.In(msg, net.JoinHostPort(serverIP, "53"))
+	ch, err := t.In(msg, serverAddr)
 	if err != nil {
 		return nil, err
 	}
