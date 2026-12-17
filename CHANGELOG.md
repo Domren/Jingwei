@@ -2,7 +2,7 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [2.0.1] - 2026-12-17
+## [2.1.0] - 2026-12-17
 
 ### 修复
 
@@ -36,7 +36,10 @@
 - **进程守护脚本（P1）**：`jw_watchdog.sh` 每 60s 检查 watcher 与 ICP 查询进程并自动拉起、写告警日志。
 - **并发口径**：`tasksPerLiveLLM` 从 2 改为 1（每 LLM 一个任务，12-16 用户口径，正式落库）。
 
-- **CT 备用源 certspotter**：crt.sh 源站 502 时自动 fallback，recon 默认双源；真实验证拿到 github.com 子域。
+- **CT 三源容错（2026-12-17）**：crt.sh 源站 nginx 502/429 频发（连首页都挂），单点依赖导致 CT 这一路全废。新增两个备用源并按顺序 fallback，任一成功即纳入：
+  - `certspotter`（`api.certspotter.com`）：稳定直连，真实验证拿到 47 个 github.com 子域；
+  - `SSLBoard`（`sslboard.com/api/subdomains`，国内直连、免费、CT 子域名树、30 天缓存）：前两源都失败时兜底，独立 8s 短超时防冷门域拖慢，真实验证拿到 156 个 baidu.com 子域。
+  recon 默认 `Sources=[crtsh, certspotter, sslboard]`；全程直连，**不需要开 clash**。
 
 ## [2.0.0] - 2026-12-12
 

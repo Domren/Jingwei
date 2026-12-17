@@ -3,6 +3,7 @@ package scanner
 import (
 	"context"
 	"net/http"
+	"os"
 	"testing"
 	"time"
 )
@@ -10,6 +11,9 @@ import (
 // 真实验证（非 mock）：certspotter 公开 API 对 github.com 能否拿到子域名。
 // 这是端到端确认「CT 备用源真的能工作」，源站可达时才跑，不可达则 skip。
 func TestCertspotterLiveAPI(t *testing.T) {
+	if os.Getenv("JINGWEI_LIVE_TEST") != "1" {
+		t.Skip("live CT API test: set JINGWEI_LIVE_TEST=1 to run (external network + rate limits)")
+	}
 	client := &http.Client{Timeout: 30 * time.Second}
 	// 先探活，不通就 skip（避免把网络问题当成代码 bug）
 	resp, err := client.Get("https://api.certspotter.com/v1/issuances?domain=example.com&include_subdomains=true&expand=dns_names")

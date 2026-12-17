@@ -97,7 +97,7 @@ type SubdomainOptions struct {
 	Timeout     time.Duration
 	MaxQueries  int
 	MaxNames    int
-	// Sources 是公开接口名单，支持 "crtsh" 与 "certspotter"；空表示完全不碰第三方。
+	// Sources 是公开接口名单，支持 "crtsh"/"certspotter"/"sslboard"；空表示完全不碰第三方。
 	Sources []string
 	// KeepWildcard 保留与泛解析基线一致的命中（只打标，不丢）。
 	KeepWildcard bool
@@ -322,7 +322,7 @@ func subOptionsDefault(o SubdomainOptions) SubdomainOptions {
 }
 
 // SubdomainSourceNames 是支持的公开接口。界面、文档与校验都从这里取，别处不再抄一份。
-func SubdomainSourceNames() []string { return []string{"crtsh", "certspotter"} }
+func SubdomainSourceNames() []string { return []string{"crtsh", "certspotter", "sslboard"} }
 
 // subState 是并发阶段的共享计数，全部由 mu 保护。
 type subState struct {
@@ -384,6 +384,8 @@ func EnumerateSubdomains(ctx context.Context, roots []string, opts SubdomainOpti
 			names, err = fetchCrtshNames(ctx, opts, clean)
 		case "certspotter":
 			names, err = fetchCertspotterNames(ctx, opts, clean)
+		case "sslboard":
+			names, err = fetchSSLBoardNames(ctx, opts, clean)
 		default:
 			out.PublicSkipped++
 			opts.Logf("未知的公开接口来源 %q，已跳过（不假装查过）", src)
