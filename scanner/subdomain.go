@@ -287,30 +287,8 @@ func SubdomainRootsFromTargets(raw []string) ([]string, error) {
 	return roots, nil
 }
 
-// SubdomainWordlist 是内置的精简子域名字典：高信号优先，不做全量爆破。
-// 全量爆破该由操作员自己导字典；默认给的是「十分钟内跑得完且值得看」的那一批。
-var SubdomainWordlist = []string{
-	"www", "mail", "webmail", "smtp", "pop", "imap", "ns1", "ns2", "dns", "mx",
-	"api", "api2", "gateway", "gw", "dev", "test", "staging", "stage", "pre", "prod",
-	"uat", "sit", "sandbox", "demo", "poc", "beta", "canary", "internal", "intranet", "extranet",
-	"admin", "adm", "manage", "manager", "console", "panel", "cp", "control", "dashboard", "backoffice",
-	"erp", "crm", "oa", "hr", "finance", "pay", "payment", "shop", "store", "mall",
-	"cms", "blog", "news", "portal", "wiki", "docs", "doc", "git", "gitlab", "gitea",
-	"svn", "jira", "confluence", "zentao", "nextcloud", "drive",
-	"vpn", "proxy", "jump", "bastion", "remote", "rdp", "ssh",
-	"jenkins", "ci", "build", "deploy", "runner", "harbor", "registry", "nexus", "artifactory",
-	"nacos", "apollo", "eureka", "consul", "config", "sentinel", "seata", "dubbo", "zipkin", "skywalking",
-	"mysql", "db", "database", "redis", "mongo", "mongodb", "postgres", "pgsql", "oracle", "mssql",
-	"elasticsearch", "es", "kibana", "logstash", "graylog", "clickhouse", "tidb", "doris",
-	"rabbitmq", "kafka", "rocketmq", "zookeeper", "zk", "mqtt", "emqx", "minio", "oss",
-	"monitor", "prometheus", "grafana", "zabbix", "nagios", "alert", "metric", "trace", "log", "logs",
-	"file", "files", "upload", "download", "img", "image", "static", "cdn", "assets", "res",
-	"m", "mobile", "wap", "app", "h5", "mini", "weixin", "wx",
-	"open", "oauth", "sso", "auth", "login", "account", "passport", "user",
-	"test1", "test2", "temp", "tmp", "old", "new", "backup", "bak",
-	"status", "health", "metrics", "swagger", "graphql", "rest", "rpc", "ws",
-	"report", "bi", "data", "bigdata", "dw", "etl", "spark", "hive", "flink",
-}
+// SubdomainWordlist 定义在 subdomain_wordlist.go：由 go:embed 从
+// subdata/tier1.txt 加载 SecLists 前 10000 高频词（清洗后 9389 条）。
 
 func subOptionsDefault(o SubdomainOptions) SubdomainOptions {
 	if len(o.Words) == 0 {
