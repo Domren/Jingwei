@@ -94,6 +94,42 @@ func TestVerifyPortService_WrongProtocolIsNotVerified(t *testing.T) {
 	}
 }
 
+// 首连静默、次连说话：服务端先说话型协议（mysql）在扫描风暴后偶发首包缺失，
+// 第二次连接必须重试而不是直接判「仅 TCP 可连」。
+func TestVerifyPortService_RetriesSilentFirstConnect(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	accepted := 0
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted++
+			go func(n int, c net.Conn) {
+				defer c.Close()
+				if n == 1 {
+					return // 第一条连接：accept 后保持静默（模拟被风暴拖住的服务端）
+				}
+				// mysql 是服务端先说话：第二条连接直接发问候包。
+				_, _ = c.Write([]byte("J\x00\x00\x00\x0a11.8.6-MariaDB\x00"))
+			}(accepted, c)
+		}
+	}()
+	addr := ln.Addr().(*net.TCPAddr)
+	ok, detail := VerifyPortService(context.Background(), addr.IP.String(), addr.Port, "mysql", 2*time.Second)
+	if !ok {
+		t.Fatalf("首连静默后重连应能确认 mysql（detail=%s, accepted=%d）", detail, accepted)
+	}
+	if accepted != 2 {
+		t.Fatalf("应恰好重试一次（accepted=%d）", accepted)
+	}
+}
+
 func TestVerifyOpenPorts_MarksVerified(t *testing.T) {
 	silentIP, silentPort := listenSilent(t)
 	okIP, okPort := listenReply(t, []byte("+PONG\r\n"))

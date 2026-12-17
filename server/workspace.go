@@ -81,6 +81,15 @@ func (s *Server) wsResolve(rel string) (string, bool) {
 			return "", false
 		}
 	}
+	// 防御纵深：即使 os.Root 存在符号链接逃逸（GO-2026-4970）或检查后被替换，
+	// 最终解析路径也必须仍落在工作区根内。路径尚不存在（新建文件）时跳过。
+	if realBase, err := filepath.EvalSymlinks(base); err == nil {
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			if real != realBase && !strings.HasPrefix(real, realBase+string(os.PathSeparator)) {
+				return "", false
+			}
+		}
+	}
 	return abs, true
 }
 
@@ -302,11 +311,11 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "目标是目录")
 		return
 	}
-	if err := root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
+	if err := root.MkdirAll(filepath.Dir(rel), 0o750); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	file, err := root.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	file, err := root.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -340,7 +349,7 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
-	if err := root.MkdirAll(s.wsRel(abs), 0o755); err != nil {
+	if err := root.MkdirAll(s.wsRel(abs), 0o750); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -466,7 +475,7 @@ func saveUploadRoot(root *os.Root, hdr *multipart.FileHeader, rel string) error 
 		return err
 	}
 	defer src.Close()
-	out, err := root.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	out, err := root.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -520,10 +529,10 @@ func (s *Server) saveWorkspaceExport(name string, write func(*os.File) error) (s
 		if !ok {
 			return "", fmt.Errorf("非法导出路径 %q", rel)
 		}
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
 			return "", err
 		}
-		f, err := os.OpenFile(abs, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		f, err := os.OpenFile(abs, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if os.IsExist(err) {
 			continue
 		}

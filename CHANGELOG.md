@@ -2,6 +2,34 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [2.1.1] - 2026-12-17
+
+### 安全
+
+- **工具链与依赖升级**：Go 1.26.12（`go.mod` 的 `go`/`toolchain` 同步），
+  `golang.org/x/net` v0.58.0 → v0.64.0，`github.com/klauspost/compress` v1.18.6 → v1.20.2。
+  `govulncheck` 可调用漏洞由 33 个降为 **0**（含 GO-2026-4970 `os.Root` 符号链接逃逸）。
+- **工作区逃逸防御纵深**：`server/workspace.go` 的 `wsResolve()` 在逐段 `Lstat` 拒绝符号链接
+  之后，再用 `filepath.EvalSymlinks` 校验最终路径必须仍落在工作区根内。
+- **权限收紧**：工作区、流量、归档、技能目录由 `0755/0644` 收紧为 `0750/0600`
+  （`selfupdate` 的可执行位保持 `0755`）。
+- **上传/解压设界**：报告模板上传补 `http.MaxBytesReader`（64 MiB）；POC 模板解压新增
+  条目数 20000 / 单条目 64 MiB / 整包 512 MiB 上限，防解压炸弹。
+- **审计留痕**：`repeater` 使用 insecure TLS 时打印审计日志。
+
+### 修复
+
+- **mysql/oracle 端口协议核验恒失败**：`probeFor` 的 `expect` 原本是空切片，匹配循环一次
+  都不进，直接落到「应答与协议不符」；改为 `[]string{""}` 后走「只要求有服务端首包」分支，
+  首连静默重试用例 `TestVerifyPortService_RetriesSilentFirstConnect` 随之转绿。
+- **LLM 密钥解封失败日志刷屏**：按 profile 去重，成功后清除。
+- **recon 模式静默不写发现**：前端在 recon 模式下强制 `create_findings: true`。
+
+### 工程
+
+- 新增 `tools/gosec-baseline.sh`：排除已核对为噪声的 `G104,G115,G706,G501,G505`，
+  其余规则继续扫描（原始 596 条 → 基线 251 条）。
+
 ## [2.1.0] - 2026-12-17
 
 ### 修复

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 )
 
@@ -112,6 +113,11 @@ func (d *DB) ListProfiles() ([]*LLMProfile, error) {
 	return out, rows.Err()
 }
 
+// sealFailLogged 记录已打过「解封失败」日志的配置 id。调度器每 2-5 秒轮询一次
+// 存活容量，同一个换过签名密钥的配置会让这条日志每轮刷一遍（实测 36 行/分钟）。
+// 打过一次就记住，解封成功后清除——之后再次坏掉才会再打。
+var sealFailLogged sync.Map // int64 -> struct{}
+
 // openProfileKey swaps the stored seal for the plaintext key. A seal that will not
 // open clears the key instead of leaving ciphertext in it: a provider built from a
 // ciphertext sends a garbage Authorization header and comes back as a 401 that
@@ -123,10 +129,13 @@ func (d *DB) openProfileKey(p *LLMProfile) {
 	}
 	plain, err := d.openLLMKey(p.APIKey)
 	if err != nil {
-		log.Printf("[seal] 模型配置 #%d (%s) 密钥解封失败：%v", p.ID, p.Name, err)
+		if _, dup := sealFailLogged.LoadOrStore(p.ID, struct{}{}); !dup {
+			log.Printf("[seal] 模型配置 #%d (%s) 密钥解封失败：%v", p.ID, p.Name, err)
+		}
 		p.APIKey = ""
 		return
 	}
+	sealFailLogged.Delete(p.ID)
 	p.APIKey = plain
 }
 

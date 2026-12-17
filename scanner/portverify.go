@@ -59,7 +59,9 @@ func probeFor(service string) (portProbe, bool) {
 		return portProbe{send: []byte("GET / HTTP/1.0\r\nHost: verify\r\nUser-Agent: jingwei-verify\r\n\r\n"), expect: []string{"HTTP/"}}, true
 	case "mysql", "oracle":
 		// 服务端先发握手包：被动读不到就说明对端不是它。
-		return portProbe{expect: []string{}}, true
+		// expect 里放一个空串，匹配循环才会走「只要求有服务端首包」分支；
+		// 空切片会让循环一次都不进，直接落到「应答与协议不符」。
+		return portProbe{expect: []string{""}}, true
 	default:
 		return portProbe{}, false
 	}
@@ -111,24 +113,37 @@ func VerifyPortService(ctx context.Context, ip string, port int, service string,
 		timeout = 3 * time.Second
 	}
 	d := net.Dialer{Timeout: timeout}
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, fmt.Sprintf("%d", port)))
-	if err != nil {
-		return false, "连接失败：" + err.Error()
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-
-	if len(probe.send) > 0 {
-		if _, err := conn.Write(probe.send); err != nil {
-			return false, "探测包发送失败：" + err.Error()
+	// tryOnce 建连、（按需）发探测包、读一个首包。
+	tryOnce := func() (int, []byte, string) {
+		conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, fmt.Sprintf("%d", port)))
+		if err != nil {
+			return 0, nil, "连接失败：" + err.Error()
 		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(timeout))
+
+		if len(probe.send) > 0 {
+			if _, err := conn.Write(probe.send); err != nil {
+				return 0, nil, "探测包发送失败：" + err.Error()
+			}
+		}
+		buf := make([]byte, 512)
+		n, _ := conn.Read(buf)
+		return n, buf[:n], ""
 	}
-	buf := make([]byte, 512)
-	n, _ := conn.Read(buf)
+	n, got, dialErr := tryOnce()
+	if n == 0 && dialErr == "" && len(probe.send) == 0 {
+		// 服务端先说话的协议（mysql/oracle）在端口扫描风暴后偶发首包静默
+		// （实测 MariaDB：TCP 可连但 3s 内 0 字节，重连即恢复）。新开一条
+		// 连接再读一次，避免把真实服务误判成「仅 TCP 可连」而丢掉暴露发现。
+		n, got, dialErr = tryOnce()
+	}
+	if dialErr != "" {
+		return false, dialErr
+	}
 	if n == 0 {
 		return false, "无任何协议应答（仅 TCP 可连）"
 	}
-	got := buf[:n]
 	if probe.hex {
 		for _, want := range probe.expect {
 			half := len(want) / 2

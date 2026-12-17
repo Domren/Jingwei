@@ -15,7 +15,15 @@
 
 ---
 
-## Jingwei 2.1.0
+## Jingwei 2.1.1
+
+> 2.1.1 是**「安全加固 + 依赖升级」版本**：工具链升到 Go 1.26.12、`golang.org/x/net` 升到
+> v0.64.0、`klauspost/compress` 升到 v1.20.2，`govulncheck` 可调用漏洞由 33 个降为 **0**；
+> 工作区 `os.Root` 增加符号链接逃逸的防御纵深；工作区/流量/归档/技能目录权限由
+> `0755/0644` 收紧为 `0750/0600`；报告模板上传与 POC 模板解压补大小上限；
+> 并修掉 mysql/oracle 端口协议核验恒失败的既有 bug。功能面与 2.1.0 完全兼容。
+>
+> 承接 2.1.0 的测绘可靠性与子域名深度：
 
 > 2.1.0 是**「测绘可靠性 + 子域名深度」版本**：修复 LLM 单发超时不换链导致的批量空跑
 > （DSH 网关 `dial tcp i/o timeout` 期间 63 个任务被误判空跑收尾），新增空跑判定的 LLM
@@ -69,6 +77,16 @@
 > 对话、任务执行与 Agent 自动规划需要先在「系统 → LLM」配置模型。
 
 ## 版本历史
+
+### 2.1.1 — 2026-12-17
+
+- **安全加固 + 依赖升级**：Go 1.26.12、`golang.org/x/net` v0.64.0、`klauspost/compress`
+  v1.20.2，`govulncheck` 可调用漏洞 33 → **0**；工作区 `os.Root` 符号链接逃逸防御纵深；
+  目录/文件权限收紧到 `0750/0600`；模板上传与 POC 解压补大小上限。
+- **mysql/oracle 端口协议核验恒失败**：`probeFor` 的 `expect` 空切片改为 `[]string{""}`，
+  首连静默重试用例转绿。
+- **日志与前端**：LLM 密钥解封失败日志按 profile 去重；recon 模式强制 `create_findings: true`。
+- 新增 `tools/gosec-baseline.sh` 基线扫描脚本。
 
 ### 2.1.0 — 2026-12-17
 
@@ -543,7 +561,7 @@
 ### 方式一：使用仓库内 Compose（推荐）
 
 ```bash
-git clone --depth 1 --branch v2.1.0 https://github.com/Domren/Jingwei.git
+git clone --depth 1 --branch v2.1.1 https://github.com/Domren/Jingwei.git
 cd Jingwei/deploy
 cp .env.example .env
 # 编辑 .env：至少修改 POSTGRES_PASSWORD
@@ -555,8 +573,8 @@ docker compose up -d
 
 ```bash
 mkdir jingwei && cd jingwei
-curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v2.1.0/docker-compose.yml
-curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v2.1.0/deploy/.env.example
+curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v2.1.1/docker-compose.yml
+curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v2.1.1/deploy/.env.example
 # 编辑 .env 后启动
 docker compose pull
 docker compose up -d
@@ -570,7 +588,7 @@ docker compose up -d
 镜像发布在 GitHub Container Registry：
 
 ```bash
-docker pull ghcr.io/domren/jingwei:2.1.0
+docker pull ghcr.io/domren/jingwei:2.1.1
 ```
 
 仓库维护者将 Package 设为公开后可直接拉取。若镜像仍为私有，请使用具备
@@ -588,7 +606,7 @@ echo "$GHCR_TOKEN" | docker login ghcr.io -u Domren --password-stdin
 | --- | :---: | --- |
 | `POSTGRES_PASSWORD` | 是 | 数据库密码，建议使用字母数字强随机值 |
 | `POSTGRES_USER` / `POSTGRES_DB` | 否 | 默认均为 `jingwei` |
-| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:2.1.0` |
+| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:2.1.1` |
 | `JINGWEI_WEB_PORT` | 否 | Web/API 宿主端口，默认 `9790` |
 | `JINGWEI_PROXY_PORT` | 否 | 流量代理宿主端口，默认 `9791`，仅绑定 `127.0.0.1` |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 否 | 也可启动后在 UI 配置 |
@@ -663,11 +681,11 @@ cd web && npm ci && npm run build:static && cd ..
 # 2. 嵌入前端并编译 Linux 二进制
 rm -rf server/webui/dist && cp -r web/out server/webui/dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags embedui -trimpath \
-  -ldflags "-s -w -X main.version=2.1.0" -o dist/amd64/jingwei ./cmd/jingwei
+  -ldflags "-s -w -X main.version=2.1.1" -o dist/amd64/jingwei ./cmd/jingwei
 
 # 3. 构建运行镜像
 docker build --network=host --build-arg TARGETARCH=amd64 \
-  -t jingwei:2.1.0 .
+  -t jingwei:2.1.1 .
 ```
 
 本地开发运行后端与前端的方法见 [DEPLOY.md](DEPLOY.md#从源码开发)。

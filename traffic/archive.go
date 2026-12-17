@@ -163,10 +163,10 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 		}
 		destination := filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin")
 		if _, err := os.Stat(destination); os.IsNotExist(err) {
-			if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(destination), 0o750); err != nil {
 				return 0, err
 			}
-			if err := os.WriteFile(destination, data, 0o644); err != nil {
+			if err := os.WriteFile(destination, data, 0o600); err != nil {
 				return 0, err
 			}
 		}

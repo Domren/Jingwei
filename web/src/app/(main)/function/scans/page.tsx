@@ -418,7 +418,9 @@ export default function ScansPage() {
         ports,
         min_severity: minSeverity === "none" ? "" : minSeverity,
         fingerprint,
-        create_findings: createFindings,
+        // recon 模式下「结果写入发现」开关被隐藏：若用户此前在漏扫模式关掉过它，
+        // 隐藏态的状态残留会让测绘静默不写暴露发现。测绘的暴露发现是核心产出，强制写入。
+        create_findings: mode === "recon" ? true : createFindings,
         webshell_inject: webshellInject,
         webshell_params: webshellInject
           ? {

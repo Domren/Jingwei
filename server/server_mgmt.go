@@ -1126,7 +1126,7 @@ type skillFileNode struct {
 }
 
 func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
-	_ = os.MkdirAll(s.skillDir, 0o755)
+	_ = os.MkdirAll(s.skillDir, 0o750)
 	allReg, _ := skill.LoadDir(s.skillDir)
 	metaByDir := map[string]skill.Skill{}
 	if allReg != nil {
@@ -1251,7 +1251,7 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "skill already exists")
 		return
 	}
-	if err := os.MkdirAll(skillPath, 0o755); err != nil {
+	if err := os.MkdirAll(skillPath, 0o750); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -1282,7 +1282,7 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 		sb.WriteString("<!-- Describe step-by-step instructions in Markdown. -->\n\n")
 		sb.WriteString("1. \n2. \n3. \n")
 	}
-	if err := os.WriteFile(filepath.Join(skillPath, "SKILL.md"), []byte(sb.String()), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(skillPath, "SKILL.md"), []byte(sb.String()), 0o600); err != nil {
 		_ = os.RemoveAll(skillPath)
 		writeErr(w, 500, err.Error())
 		return
@@ -1322,7 +1322,7 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := os.WriteFile(skillMD, updated, 0o644); err != nil {
+	if err := os.WriteFile(skillMD, updated, 0o600); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -1517,7 +1517,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 
 	// extract into a temp dir first, then atomically swap in — a bad entry aborts
 	// the whole upload without leaving a half-written skill.
-	_ = os.MkdirAll(s.skillDir, 0o755)
+	_ = os.MkdirAll(s.skillDir, 0o750)
 	tmp, err := os.MkdirTemp(s.skillDir, ".upload-*")
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -1551,7 +1551,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		dst := filepath.Join(tmp, clean)
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -1823,11 +1823,11 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 	}
 	fullPath := filepath.Join(skillPath, file)
 	// create parent subdirectory if needed (e.g. scripts/, references/, assets/)
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o750); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if err := os.WriteFile(fullPath, []byte(body.Content), 0o644); err != nil {
+	if err := os.WriteFile(fullPath, []byte(body.Content), 0o600); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -1857,7 +1857,7 @@ func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "skill not found")
 		return
 	}
-	if err := os.MkdirAll(filepath.Join(skillPath, dir), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(skillPath, dir), 0o750); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}

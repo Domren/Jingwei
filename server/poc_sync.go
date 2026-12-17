@@ -325,41 +325,62 @@ func downloadToFile(url, dst string) error {
 	return nil
 }
 
+// 解压上限：模板包来自远端，条目数与体积都要设界，防止解压炸弹。
+const (
+	maxPocSyncEntries   = 20000
+	maxPocSyncEntrySize = 64 << 20  // 单条目 64 MiB
+	maxPocSyncTotalSize = 512 << 20 // 整包 512 MiB
+)
+
 func unzipTo(src, dst string) error {
 	r, err := zip.OpenReader(src)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
+	if len(r.File) > maxPocSyncEntries {
+		return fmt.Errorf("压缩包条目过多（%d > %d），拒绝解压", len(r.File), maxPocSyncEntries)
+	}
 	cleanDst := filepath.Clean(dst) + string(os.PathSeparator)
+	var total int64
 	for _, f := range r.File {
 		target := filepath.Join(dst, f.Name)
 		if !strings.HasPrefix(filepath.Clean(target)+string(os.PathSeparator), cleanDst) {
 			continue // zip-slip 防护
 		}
 		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o755); err != nil {
+			if err := os.MkdirAll(target, 0o750); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if f.UncompressedSize64 > maxPocSyncEntrySize {
+			return fmt.Errorf("条目 %s 声明体积过大（%d 字节），拒绝解压", f.Name, f.UncompressedSize64)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 			return err
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return err
 		}
-		out, err := os.Create(target)
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 		if err != nil {
 			rc.Close()
 			return err
 		}
-		_, err = io.Copy(out, rc)
+		n, err := io.Copy(out, io.LimitReader(rc, maxPocSyncEntrySize+1))
 		out.Close()
 		rc.Close()
 		if err != nil {
 			return err
+		}
+		if n > maxPocSyncEntrySize {
+			return fmt.Errorf("条目 %s 实际体积超过上限 %d 字节，拒绝解压", f.Name, int64(maxPocSyncEntrySize))
+		}
+		total += n
+		if total > maxPocSyncTotalSize {
+			return fmt.Errorf("解压总量超过上限 %d 字节，拒绝解压", int64(maxPocSyncTotalSize))
 		}
 	}
 	return nil

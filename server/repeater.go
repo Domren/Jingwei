@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"github.com/Domren/jingwei/internal/httpc"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -355,6 +356,8 @@ func (s *Server) repeaterTransport(useRecordingProxy, insecure bool) http.RoundT
 		}).DialContext
 	}
 	if insecure {
+		// 用户显式开启：仅用于授权渗透目标，跳过证书校验。留痕便于审计。
+		log.Printf("[repeater] insecure TLS 已按用户显式选项开启：本次重发跳过证书校验（仅限授权渗透目标）")
 		cfg := &tls.Config{InsecureSkipVerify: true} //nolint:gosec // explicit user option for pentest targets
 		if transport.TLSClientConfig != nil {
 			cfg = transport.TLSClientConfig.Clone()

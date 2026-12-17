@@ -27,6 +27,9 @@ import (
 // templateMime 是报告模板的字节类型（DOCX）。
 const templateMime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
+// maxReportTemplateUpload 限制模板上传请求体，防止未设界的 multipart 解析耗尽内存。
+const maxReportTemplateUpload = 64 << 20 // 64 MiB
+
 // builtinTemplateName 是内置默认模板的展示名。
 const builtinTemplateName = "Jingwei 标准漏洞报告模板"
 
@@ -99,8 +102,9 @@ func (s *Server) listReportTemplates(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) uploadReportTemplate(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxReportTemplateUpload)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		writeErr(w, 400, "解析上传失败: "+err.Error())
+		writeErr(w, 400, "解析上传失败或超出大小限制: "+err.Error())
 		return
 	}
 	name := strings.TrimSpace(r.FormValue("name"))
