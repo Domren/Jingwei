@@ -355,6 +355,13 @@ func (r *scanRun) execute() (status, stage, errMsg string, summary map[string]an
 	if line := r.budget.logLine(); line != "" {
 		r.logf("budget", "%s", line)
 	}
+	// P2 2026-12-17：资产测绘旁路含子域名测绘——先把发现的子域名并入目标，
+	// 后续端口/服务/HTTP(S)/应用发现与资产登记关联会统一覆盖到它们。
+	if r.task.Mode == "recon" {
+		if extra := r.reconSubdomains(targets, summary, func(format string, args ...any) { r.logf("subdomain", format, args...) }); len(extra) > 0 {
+			targets = append(targets, extra...)
+		}
+	}
 	probeConcurrency := r.budget.clampProbes(200)
 	r.logf("discover", "开始资产发现：%d 个目标，端口策略 %s（探测并发 %d）", len(targets), r.task.Ports, probeConcurrency)
 	res, err := scanner.Discover(r.ctx, targets, scanner.DiscoverOptions{
