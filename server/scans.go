@@ -2818,6 +2818,32 @@ func (s *Server) createScanTask(w http.ResponseWriter, r *http.Request) {
 	}
 	parentID := group.ID
 
+	// P2 2026-12-17：资产测绘旁路（mode=recon）——每个目标只建一个独立的
+	// 测绘任务（phase=discover），不派生 POC 子任务。discover 的 execute() 在
+	// 资产入库后提前返回（recon_only），因此不会目录枚举/弱口令/POC/深挖。
+	if req.Mode == "recon" {
+		for i, target := range req.Targets {
+			one := req
+			one.Targets = []string{target}
+			one.Phase = "discover"
+			one.DependsOn = 0
+			one.ParentID = parentID
+			one.Name = fmt.Sprintf("%s [%d/%d] %s", req.Name, i+1, len(req.Targets), target)
+			if _, err := pg.CreateScanTask(one); err != nil {
+				writeErr(w, 500, fmt.Sprintf("创建测绘任务失败（第 %d 个）: %s", i+1, err.Error()))
+				return
+			}
+		}
+		if s.scanMgr != nil {
+			s.scanMgr.wakeup()
+		}
+		if group.Summary == nil {
+			group.Summary = map[string]any{}
+		}
+		group.Summary["note"] = fmt.Sprintf("已建 1 个父任务，派生 %d 个资产测绘子任务（仅测绘、不跑 POC）", len(req.Targets))
+		writeJSON(w, 201, group)
+		return
+	}
 	if req.Phase == "poc_direct" {
 		for i, target := range req.Targets {
 			one := req
