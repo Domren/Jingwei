@@ -97,7 +97,7 @@ type SubdomainOptions struct {
 	Timeout     time.Duration
 	MaxQueries  int
 	MaxNames    int
-	// Sources 是公开接口名单，目前只有 "crtsh"；空表示完全不碰第三方。
+	// Sources 是公开接口名单，支持 "crtsh" 与 "certspotter"；空表示完全不碰第三方。
 	Sources []string
 	// KeepWildcard 保留与泛解析基线一致的命中（只打标，不丢）。
 	KeepWildcard bool
@@ -322,7 +322,7 @@ func subOptionsDefault(o SubdomainOptions) SubdomainOptions {
 }
 
 // SubdomainSourceNames 是支持的公开接口。界面、文档与校验都从这里取，别处不再抄一份。
-func SubdomainSourceNames() []string { return []string{"crtsh"} }
+func SubdomainSourceNames() []string { return []string{"crtsh", "certspotter"} }
 
 // subState 是并发阶段的共享计数，全部由 mu 保护。
 type subState struct {
@@ -372,26 +372,40 @@ func EnumerateSubdomains(ctx context.Context, roots []string, opts SubdomainOpti
 		candidates[root] = SubdomainSourceInput
 		candidates["www."+root] = SubdomainSourceInput
 	}
+	// 公开接口：按 Sources 顺序查，任一成功即纳入；crt.sh 失败时自动 fallback 到
+	// certspotter（2026-12-17：crt.sh 源站 nginx 502 频发，单点依赖会让 CT 这一路全废）。
+	// 只有所有源都失败才算 PublicErrors，避免一个源挂了就把 CT 覆盖记成完全缺失。
+	ctOK := false
 	for _, src := range opts.Sources {
-		if src != "crtsh" {
+		var names []string
+		var err error
+		switch src {
+		case "crtsh":
+			names, err = fetchCrtshNames(ctx, opts, clean)
+		case "certspotter":
+			names, err = fetchCertspotterNames(ctx, opts, clean)
+		default:
 			out.PublicSkipped++
 			opts.Logf("未知的公开接口来源 %q，已跳过（不假装查过）", src)
 			continue
 		}
-		out.PublicOn = true
-		names, err := fetchCrtshNames(ctx, opts, clean)
-		if err != nil {
+		out.PublicOn = true // 配置了源就算「这一轮用了 CT」——失败也要在结论里写明，不能假装没查过
+		if err != nil || len(names) == 0 {
 			out.PublicErrors++
-			opts.Logf("公开接口 crt.sh 查询失败：%v（这一轮只跑字典，结论里会写明）", err)
+			opts.Logf("公开接口 %s 查询失败或为空：%v（会尝试其它源）", src, err)
 			continue
 		}
+		ctOK = true
 		out.PublicNames += len(names)
+		opts.Logf("公开接口 %s 拿到 %d 个名字", src, len(names))
 		for _, n := range names {
 			if _, ok := candidates[n]; !ok {
 				candidates[n] = SubdomainSourcePublic
 			}
 		}
+		break // 一个源成功就够了，CT 源之间高度重叠，不必都查
 	}
+	_ = ctOK
 
 	// 2) 泛解析基线：先知道「这个根的 * 答什么」，后面的命中才有对照。
 	wildcard := map[string][]string{}

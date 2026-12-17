@@ -49,7 +49,7 @@ func (r *scanRun) reconSubdomains(targets []scanner.Target, summary map[string]a
 		Timeout:     3 * time.Second,
 		MaxQueries:  20000,
 		MaxNames:    5000,
-		Sources:     []string{"crtsh"}, // 默认开 CT（用户拍板 2026-12-17）
+		Sources:     []string{"crtsh", "certspotter"}, // 默认开 CT，crt.sh 挂了自动 fallback certspotter（2026-12-17）
 		Resolver:    scanner.NewSystemSubdomainResolver(3 * time.Second),
 		Logf:        logf,
 	}

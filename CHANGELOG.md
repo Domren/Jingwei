@@ -36,6 +36,8 @@
 - **进程守护脚本（P1）**：`jw_watchdog.sh` 每 60s 检查 watcher 与 ICP 查询进程并自动拉起、写告警日志。
 - **并发口径**：`tasksPerLiveLLM` 从 2 改为 1（每 LLM 一个任务，12-16 用户口径，正式落库）。
 
+- **CT 备用源 certspotter**：crt.sh 源站 502 时自动 fallback，recon 默认双源；真实验证拿到 github.com 子域。
+
 ## [2.0.0] - 2026-12-12
 
 ### 新增
