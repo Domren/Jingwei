@@ -187,12 +187,22 @@ func probeExtraPorts(ctx context.Context, res *Resolved, open []PortFinding, fps
 		if covered[fingerprintKey(pf.IP, pf.Port)] {
 			continue
 		}
+		// P2 2026-12-17: 覆盖非标准端口上的 HTTP(S) 系统（如 https://1.2.3.4:1234）。
+		// 旧口径要求指纹存在且未被判 definitelyNotHTTP 才探测；指纹失败（TLS 握手
+		// 超时、banner 静默、端口只在 HTTPS 上说话）时该端口就被漏掉，只登记成
+		// unknown 服务资产。新口径：只要指纹没有【明确】判成非 HTTP 协议，就一律
+		// 试 HTTP+HTTPS 双协议；同时对无指纹端口按 TLS 证据决定顺序。
 		fp, ok := fps[fingerprintKey(pf.IP, pf.Port)]
-		if !ok || definitelyNotHTTP(fp.Service) {
-			continue
+		svcLabel, tlsHint := "", false
+		if ok {
+			svcLabel, tlsHint = fp.Service, fp.TLS
+			if definitelyNotHTTP(svcLabel) {
+				continue
+			}
 		}
 		schemes := schemeOrder(pf.Port)
-		if fp.TLS {
+		if tlsHint || !ok {
+			// 有 TLS 证据或完全没指纹 → 先 HTTPS 后 HTTP，二者都试。
 			schemes = []string{"https", "http"}
 		}
 		hosts := res.DomainsByIP[pf.IP]

@@ -165,6 +165,36 @@ func TestProbeExtraPortsFindsHTTPOnOddPort(t *testing.T) {
 	}
 }
 
+// P2 2026-12-17: a non-standard HTTPS port with NO passive fingerprint at all
+// (TLS handshake timed out during the fingerprint pass, banner silent) must
+// still be HTTP(S)-probed. Old code required a fingerprint entry and silently
+// registered https://IP:1234 as an "unknown" service asset — missing the web
+// system entirely.
+func TestProbeExtraPortsHTTPSOnOddPortWithoutFingerprint(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "nginx")
+		_, _ = w.Write([]byte("<html><title>tls odd app</title></html>"))
+	}))
+	defer srv.Close()
+	host, portStr, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
+	port, _ := strconv.Atoi(portStr)
+
+	res := &Resolved{IPs: []string{host}, DomainsByIP: map[string][]string{}}
+	open := []PortFinding{{IP: host, Port: port}}
+	// Deliberately empty fingerprint map — simulates fingerprint failure.
+	fps := map[string]ServiceFingerprint{}
+	got := probeExtraPorts(context.Background(), res, open, fps, nil, 10, "", func(string, ...any) {})
+	if len(got) != 1 {
+		t.Fatalf("want 1 HTTPS service on odd port without fingerprint, got %d: %+v", len(got), got)
+	}
+	if !strings.HasPrefix(got[0].URL, "https://") {
+		t.Fatalf("expected https scheme, got %s", got[0].URL)
+	}
+	if !strings.Contains(got[0].URL, ":"+portStr+"/") {
+		t.Fatalf("unexpected service URL: %s", got[0].URL)
+	}
+}
+
 func TestCoveredServicePortsMapsDomainToIP(t *testing.T) {
 	services := []WebService{{URL: "http://app.example.test:8080/", IP: "10.0.0.5", Port: 8080}}
 	covered := CoveredServicePorts(services, map[string][]string{"10.0.0.5": {"app.example.test"}})

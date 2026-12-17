@@ -2,6 +2,35 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [2.0.1] - 2026-12-17
+
+### 修复
+
+- **LLM 单发超时不换链导致批量空跑（P0）**：`llmpool.shouldFailover` 原先把
+  `context.DeadlineExceeded` 明确排除（"单发 HTTP 超时保持原口径"），R25 只覆盖了
+  `context.Canceled`（stalled）。2026-12-16 晚 DSH 网关 335 次 `dial tcp i/o timeout`
+  既没换链也没熔断，池状态始终显示 ok，补建的 63 个任务被判"空跑收尾"成 done+0 发现。
+  现改为：父 ctx 未结束的单发超时一律换链并计入熔断（与 transport reset 同性质）。
+- **空跑收尾误伤 LLM 故障任务（P0）**：`idleHit` 判空跑前新增「LLM 连续失败轮数」闸门
+  （`idleLLMFailureFloor=3`），最近连续 3 轮以上倒在 LLM 上的任务不判空跑 done，
+  留待换链/恢复，避免把端点故障误报成"目标测完了、没漏洞"。
+- **暂停/排队任务被重启误判空跑**：idle 判定只对 running 任务生效（此前 p2 二进制热修正式落库）。
+
+### 新增
+
+- **资产/端口独立测绘模式（旁路）**：扫描模式新增 `recon`（前端"资产测绘"）。
+  只做端口扫描、服务指纹、HTTP(S) 探测、应用系统发现与资产入库/关联，不跑目录枚举、
+  弱口令、POC 漏扫与深度利用。测绘不再强制依赖 POC 启动，可单独执行。
+- **非标准端口 HTTP(S) 全覆盖**：`probeExtraPorts` 原要求被动指纹成功才探测，
+  指纹失败（TLS 握手超时/banner 静默）时 `https://IP:1234` 被漏掉、只登记成 unknown 服务。
+  现改为：只要指纹未明确判成非 HTTP 协议，就对开放端口做 HTTP+HTTPS 双探测。
+- **任务重开 API（P1）**：`POST /api/tasks/{id}/reopen` 与 `/api/tasks/reopen/batch`，
+  显式复活 done/failed/paused 任务，不再依赖 goal 编辑的副作用。
+- **任务插队 API（P1）**：`POST /api/tasks/{id}/promote`，把未开跑任务挪到 FIFO 队首，
+  取代 pause/resume 一大批任务的让路方式。
+- **进程守护脚本（P1）**：`jw_watchdog.sh` 每 60s 检查 watcher 与 ICP 查询进程并自动拉起、写告警日志。
+- **并发口径**：`tasksPerLiveLLM` 从 2 改为 1（每 LLM 一个任务，12-16 用户口径，正式落库）。
+
 ## [2.0.0] - 2026-12-12
 
 ### 新增

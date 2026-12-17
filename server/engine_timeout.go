@@ -94,6 +94,12 @@ var (
 // 只有「既没新流量、也没有新漏洞/资产/已完成目标」才判空跑。
 const idleRounds = 12
 
+// idleLLMFailureFloor 是「LLM 连续失败轮数」闸门：任务若最近连续这么多轮都
+// 失败在 LLM 上，就不判空跑。2026-12-16 DSH 网关 dial timeout 期间，任务被
+// 判「连续多轮无推进」空跑收尾成 done+0 发现，真实原因是端点故障而非目标
+// 没问题。P0（2026-12-17）：有 LLM 故障时宁可让它排队等恢复/换链，也不误判完成。
+const idleLLMFailureFloor = 3
+
 // idleWallClock 是兜底：轮次不动（例如一直卡在同一轮）时，按墙钟判空跑。
 const idleWallClock = 25 * time.Minute
 
@@ -331,7 +337,9 @@ func (e *Engine) budgetCoordinator(ctx context.Context, t *Task) {
 				e.settleTask(ctx, t, cause)
 				return
 			}
-			if e.idleHit(t, pg) {
+			// 只有 running 任务才参与空跑判定：paused/queued/created 的任务没有在执行，
+			// 不能因为重启或排队等待超过墙钟阈值就被误判为空跑并收尾。
+			if e.m.TaskStatus(t.ID) == "running" && e.idleHit(t, pg) {
 				log.Printf("[idle] task %s 连续多轮无推进，判定空跑收尾", t.ID)
 				e.settleTask(ctx, t, settleIdle)
 				return
@@ -403,6 +411,13 @@ func (e *Engine) idleHit(t *Task, pg *db.DB) bool {
 		taskProgress[t.ID] = &taskProgressState{
 			findings: f, assets: a, doneIntent: d, traffic: traffic, atRound: rounds, at: at,
 		}
+		return false
+	}
+	// P0 2026-12-17：无推进若伴随 LLM 连续失败，先不算空跑——端点故障
+	// 应当换链/等待恢复，而不是把任务判成「测完了、没漏洞」。
+	// 用 ignore-cancel 的短上下文，避免任务 ctx 恰好结束读不到故障账。
+	if consec, cerr := pg.ConsecutiveFailedRounds(context.Background(), t.ID); cerr == nil && consec >= idleLLMFailureFloor {
+		log.Printf("[idle] task %s 最近连续 %d 轮 LLM 失败，暂不判空跑（等换链/恢复）", t.ID, consec)
 		return false
 	}
 	if rounds > 0 && rounds-st.atRound >= int64(idleRounds) {

@@ -390,6 +390,17 @@ func (r *scanRun) execute() (status, stage, errMsg string, summary map[string]an
 	if len(appSystems) > 0 {
 		summary["app_systems_linked"] = appLinked
 	}
+	// P2 2026-12-17：资产/端口独立测绘模式（旁路）。recon 模式只做端口扫描、
+	// 服务指纹、HTTP(S) 探测、应用系统发现与资产入库/关联，不跑目录枚举、
+	// 弱口令、POC 漏扫与深度利用。用户口径：测绘不强制依赖 POC 启动，能单独做。
+	// 资产已由 persistDiscovery + runAppDiscovery 全部登记并关联到本任务。
+	if r.task.Mode == "recon" {
+		r.logf("discover", "资产测绘模式完成：IP %d / 端口 %d / Web 服务 %d / 应用系统 %d / 关联资产 %d",
+			len(res.Resolved.IPs), len(res.Ports), len(res.Services), len(appSystems), assetCount)
+		summary["findings"] = exposureFindings
+		summary["recon_only"] = true
+		return "done", "done", "", summary
+	}
 	// 两阶段流水线：discover 任务不跑目录枚举/弱口令，留给 POC 阶段。
 	// 旧单任务（phase=single）保持原有行为。
 	if r.task.Phase != "discover" {
@@ -2138,6 +2149,9 @@ func (r *scanRun) selectTemplates(services []scanner.WebService) ([]scanner.Nucl
 		pocs, err = r.pg.POCTemplatesByIDs(ids)
 	case "selected":
 		pocs, err = r.pg.POCTemplatesByIDs(task.POCIDs)
+	case "recon":
+		// asset-only 不会走到这里（execute 已提前返回）；防御性占位，避免未知模式。
+		return nil, nil, nil
 	case "full":
 		var enabledTotal int
 		pocs, enabledTotal, err = r.pg.ListEnabledPOCContents(maxFullTemplates)
@@ -2657,9 +2671,9 @@ func (s *Server) createScanTask(w http.ResponseWriter, r *http.Request) {
 		mode = "auto"
 	}
 	switch mode {
-	case "auto", "selected", "full":
+	case "auto", "selected", "full", "recon":
 	default:
-		writeErr(w, 400, "扫描模式必须是 auto、selected 或 full")
+		writeErr(w, 400, "扫描模式必须是 auto、selected、full 或 recon")
 		return
 	}
 	req.Ports = strings.TrimSpace(req.Ports)

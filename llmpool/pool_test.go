@@ -250,6 +250,25 @@ func TestShouldFailoverByStatus(t *testing.T) {
 	}
 }
 
+// P0 2026-12-17: a single-call deadline (provider hang / dial i/o timeout)
+// must fail over, while a caller-cancelled parent context must not. The
+// parent-ctx branch above already returns early, so the bare deadline here is
+// always the provider's own timeout.
+func TestFailoverOnDeadlineExceeded(t *testing.T) {
+	if !shouldFailover(context.Background(), context.DeadlineExceeded) {
+		t.Error("single-call DeadlineExceeded should fail over")
+	}
+	if !shouldFailover(context.Background(), fmt.Errorf("Post dial tcp 1.2.3.4:443: i/o timeout: %w", context.DeadlineExceeded)) {
+		t.Error("dial i/o timeout wrapped as DeadlineExceeded should fail over")
+	}
+	// Caller cancellation (parent ctx done) must still short-circuit to false.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if shouldFailover(ctx, context.DeadlineExceeded) {
+		t.Error("cancelled parent context must never fail over")
+	}
+}
+
 func TestHardVsSoftClassification(t *testing.T) {
 	for _, s := range []int{401, 402, 403, 404} {
 		if !isHardFailure(fmt.Errorf("status %d: x", s)) {

@@ -5,10 +5,10 @@ import (
 	"time"
 )
 
-// tasksPerLiveLLM 是并发口径：一个「存活」的 LLM 配置供 2 个任务同时跑。
-// 用户口径（2026-12-09）：LLM 失效 → 它的 2 个槽消失，任务排队；LLM 恢复 →
-// 该配置重新贡献 2 个槽，排队的任务按 FIFO 自动补位。
-const tasksPerLiveLLM = 2
+// tasksPerLiveLLM 是并发口径：一个「存活」的 LLM 配置供 1 个任务同时跑。
+// 用户口径（2026-12-16）：每个 LLM 配 1 个任务；LLM 失效 → 它的 1 个槽消失，任务排队；
+// LLM 恢复 → 该配置重新贡献 1 个槽，排队的任务按 FIFO 自动补位。
+const tasksPerLiveLLM = 1
 
 // liveCapCacheTTL 是存活 LLM 计数的缓存时间。调度器每 5 秒对账一次，这里取 2 秒：
 // 既避免每次准入都查库 + 遍历 provider 缓存，又能让「LLM 挂掉/恢复」在半步 tick 内生效。

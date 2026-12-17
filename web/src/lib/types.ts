@@ -1630,7 +1630,7 @@ export interface POCRunResponse {
 }
 
 // ---- LLM-free automated scanning ----
-export type ScanMode = "auto" | "selected" | "full";
+export type ScanMode = "auto" | "selected" | "full" | "recon";
 export type ScanStatus = "queued" | "blocked" | "running" | "done" | "failed" | "canceled";
 export type ScanStage =
   | "queued"

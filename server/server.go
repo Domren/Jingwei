@@ -849,6 +849,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/tasks/{id}/intercept-rules/{rid}", s.taskInterceptDeleteRule)
 	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules/{rid}/toggle", s.taskInterceptToggleRule)
 	mux.HandleFunc("POST /api/tasks/control/batch", s.controlTasksBatch)
+	// P1 2026-12-17: 显式重开（替代 goal 编辑的副作用复活）
+	mux.HandleFunc("POST /api/tasks/{id}/reopen", s.reopenTask)
+	mux.HandleFunc("POST /api/tasks/reopen/batch", s.reopenTasksBatch)
+	// P1 2026-12-17: 显式插队到 FIFO 队首
+	mux.HandleFunc("POST /api/tasks/{id}/promote", s.promoteTaskHTTP)
 	mux.HandleFunc("POST /api/tasks/delete/batch", s.deleteTasksBatch)
 	mux.HandleFunc("GET /api/task-archives", s.listTaskArchives)
 	mux.HandleFunc("GET /api/task-archives/{id}", s.getTaskArchive)

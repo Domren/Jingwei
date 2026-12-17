@@ -52,6 +52,7 @@ const MODES: { value: ScanMode; label: string; desc: string }[] = [
   { value: "auto", label: "指纹自动匹配", desc: "识别 Web 指纹，自动选择相关 POC" },
   { value: "selected", label: "专项扫描", desc: "手动选择 POC 模板执行" },
   { value: "full", label: "全量扫描", desc: "执行全部已启用的 POC（耗时较长）" },
+  { value: "recon", label: "资产测绘", desc: "只做端口/服务/HTTP(S)探测与资产登记关联，不跑 POC 漏扫" },
 ];
 
 const SEVERITIES = ["low", "medium", "high", "critical"];

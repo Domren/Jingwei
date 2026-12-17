@@ -248,7 +248,13 @@ func shouldFailover(ctx context.Context, err error) bool {
 		return true
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return false // 单发 HTTP 超时保持原口径
+		// P0（2026-12-17）：单发调用硬超时必须换链并计入熔断。
+		// 上面 ctx.Err()!=nil 已经把「用户停任务/任务级 deadline」挡掉了，
+		// 走到这里的 DeadlineExceeded 只可能是 provider 自己挂起（dial tcp
+		// i/o timeout / 30s 硬墙钟）。2026-12-16 晚 DSH 网关 335 次 dial timeout
+		// 走的就是这条：旧口径 return false 让配置始终显示 ok、链不切、任务空跑
+		// 收尾成 done+0 发现。单发超时属于端点故障，和 transport reset 同性质。
+		return true
 	}
 	if isContentPolicyFailure(err) {
 		return false
