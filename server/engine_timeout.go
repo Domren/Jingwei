@@ -72,12 +72,13 @@ func (e *Engine) inflightCount(taskID string) int64 {
 // taskProgressState 记录一个任务上次「有推进」的时刻与所在轮次。
 // 空跑判据 = 轮次推进了 idleRounds 轮，三个产出计数一个都没涨。
 type taskProgressState struct {
-	findings   int
-	assets     int
-	doneIntent int
-	traffic    int // 出站请求数（http_send / 自动扫描…）——判空跑的主信号
-	atRound    int64
-	at         time.Time
+	findings      int
+	assets        int
+	doneIntent    int
+	traffic       int // 出站请求数（http_send / 自动扫描…）——判空跑的主信号
+	atRound       int64
+	at            time.Time
+	llmSkipRounds int // 连续因 LLM 故障跳过空跑判定的次数（P3 2026-12-17：防永不收尾）
 }
 
 var (
@@ -99,6 +100,11 @@ const idleRounds = 12
 // 判「连续多轮无推进」空跑收尾成 done+0 发现，真实原因是端点故障而非目标
 // 没问题。P0（2026-12-17）：有 LLM 故障时宁可让它排队等恢复/换链，也不误判完成。
 const idleLLMFailureFloor = 3
+
+// idleSkipCeiling 是「因 LLM 故障跳过空跑判定」的最大连续轮询次数。
+// P3 2026-12-17：防止 content_policy/400 这类不换链也不熔断的永久错误让
+// 无超时任务永久占着 running 槽——跳过这么多次后强制走正常收尾判定。
+const idleSkipCeiling = 12
 
 // idleWallClock 是兜底：轮次不动（例如一直卡在同一轮）时，按墙钟判空跑。
 const idleWallClock = 25 * time.Minute
@@ -191,17 +197,22 @@ func (e *Engine) taskDeadline(t *Task) int64 {
 	return 0
 }
 
-// resetTimeoutRevival clears only the per-run timeout state after PostgreSQL has
-// atomically committed timeout -> running and reset first_run_at/deadline_at. The
-// configured TimeoutSeconds remains on Task, so the next real Planner/Worker run
-// stamps a fresh full budget. coordStarted is reset because the coordinator that
-// produced the timeout has already completed (or is in its final return path).
-func (e *Engine) resetTimeoutRevival(taskID string) {
+// resetRevivalGates clears ALL per-run Engine gates after a terminal/paused task
+// is revived. 2026-12-17 fix: 1.9.1 起 settleIdle 落 done、settleTimeout 落 failed，
+// 旧 resetTimeoutRevival 只在 status="timeout" 时调用，导致空跑/超时复活后
+// settling/coordStarted/budgetCoordStarted 残留——planner/worker 永久跳过。
+// 这里把门禁清理做成通用入口，终态复活一律调用。
+func (e *Engine) resetRevivalGates(taskID string) {
 	e.settling.Delete(taskID)
 	e.deadline.Delete(taskID)
 	e.stamped.Delete(taskID)
 	e.coordStarted.Delete(taskID)
+	e.budgetCoordStarted.Delete(taskID) // 补清：预算协调器去重键，旧函数漏清
+	forgetTaskProgress(taskID)          // 补清：任务级进度快照，避免复活后读到旧基准
 }
+
+// resetTimeoutRevival 保留为别名（兼容旧调用点）。
+func (e *Engine) resetTimeoutRevival(taskID string) { e.resetRevivalGates(taskID) }
 
 // stampFirstRun records first_run_at + deadline_at on the FIRST real run (LLM ready)
 // of a timeout task, once per process. No-op when the task has no timeout.
@@ -417,8 +428,26 @@ func (e *Engine) idleHit(t *Task, pg *db.DB) bool {
 	// 应当换链/等待恢复，而不是把任务判成「测完了、没漏洞」。
 	// 用 ignore-cancel 的短上下文，避免任务 ctx 恰好结束读不到故障账。
 	if consec, cerr := pg.ConsecutiveFailedRounds(context.Background(), t.ID); cerr == nil && consec >= idleLLMFailureFloor {
-		log.Printf("[idle] task %s 最近连续 %d 轮 LLM 失败，暂不判空跑（等换链/恢复）", t.ID, consec)
-		return false
+		// P3 修复①（永不收尾）：content_policy/400 这类「不换链也不熔断」的永久错误
+		// 会让 consec 长期 >= floor，若无限跳过，无超时的任务会永久占着 running 槽。
+		// 设跳过上限（idleSkipCeiling 次轮询），到顶后不再保护，走正常收尾判定。
+		st.llmSkipRounds++
+		if st.llmSkipRounds > idleSkipCeiling {
+			log.Printf("[idle] task %s 连续 %d 轮因 LLM 故障跳过空跑判定，已达上限 %d，按正常口径收尾（防永久占槽）",
+				t.ID, st.llmSkipRounds, idleSkipCeiling)
+		} else {
+			// P3 修复②（恢复瞬间误杀）：跳过期间刷新观察基准。否则网关故障超过
+			// idleWallClock 后，一旦恢复出现第一轮 ok（consec 归 0、尚无新流量/发现），
+			// 下一次轮询会立刻用旧 st.at 触发墙钟空跑，把刚恢复的任务误收尾成 done。
+			st.at = now
+			st.atRound = rounds
+			log.Printf("[idle] task %s 最近连续 %d 轮 LLM 失败，暂不判空跑（等换链/恢复；跳过 %d/%d）",
+				t.ID, consec, st.llmSkipRounds, idleSkipCeiling)
+			return false
+		}
+	} else {
+		// 故障解除（consec 归 0）：重置跳过计数，恢复观察基准从现在算起。
+		st.llmSkipRounds = 0
 	}
 	if rounds > 0 && rounds-st.atRound >= int64(idleRounds) {
 		return true

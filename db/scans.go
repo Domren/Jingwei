@@ -1200,7 +1200,11 @@ func (d *DB) aggregateGroupProgress(t *ScanTask) {
 	if t.Progress == nil {
 		t.Progress = map[string]any{}
 	}
+	// 2026-12-17：recon（资产测绘）模式不建 POC 子任务，写死 POC 0/0 会误导。
 	stage := fmt.Sprintf("指纹 %d/%d · POC %d/%d", discDone, discTotal, pocDone, pocTotal)
+	if t.Mode == "recon" {
+		stage = fmt.Sprintf("测绘 %d/%d", discDone, discTotal)
+	}
 	t.Progress["group_total"] = total
 	t.Progress["group_done"] = done
 	t.Progress["group_failed"] = failed

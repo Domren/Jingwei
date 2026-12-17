@@ -1494,8 +1494,12 @@ func (m *Manager) applyTaskAdmission(id, expectedStatus, status string, queued b
 	        ELSE first_run_at
 	    END,
 	    deadline_at=CASE
-	        WHEN $6='timeout' AND $2 NOT IN ('done','failed','timeout') THEN NULL
+	        WHEN $6 IN ('timeout','done','failed') AND $2 NOT IN ('done','failed','timeout') THEN NULL
 	        ELSE deadline_at
+	    END,
+	    stop_reason=CASE
+	        WHEN $6 IN ('timeout','done','failed') AND $2 NOT IN ('done','failed','timeout') THEN ''
+	        ELSE stop_reason
 	    END
 	WHERE id=$1 AND deleted_at IS NULL AND status=$6
 	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus, manualUntil).

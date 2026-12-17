@@ -6,15 +6,33 @@
 
 ### 修复
 
-- **LLM 单发超时不换链导致批量空跑（P0）**：`llmpool.shouldFailover` 原先把
-  `context.DeadlineExceeded` 明确排除（"单发 HTTP 超时保持原口径"），R25 只覆盖了
+- **子域名测绘绕过资产拦截规则（安全）**：recon 发现的子域名在 merge 进目标清单时
+  位于 guard 检查之后，被 block 规则禁止的主机仍会被扫描。新增 `filterBlockedTargets`，
+  发现型目标并入前逐一过拦截规则，命中的只跳过该目标本身、不拖垮整单。
+- **重开任务永久跳过（功能死锁）**：1.9.1 起空跑落 done、墙钟超时落 failed，而
+  `admitTaskWhen` 只在 status=timeout 时清引擎门禁——终态复活后 settling/coordStarted
+  残留，planner/worker 永久跳过。改为终态/暂停复活一律清全部门禁（含 budgetCoordStarted、
+  进度快照），并清库里的 deadline_at / stop_reason；`reviveTask` 改为返回 error 让
+  reopen API 如实反馈准入失败。
+- **空跑判定 LLM 故障闸门的边界**：永久不换链错误（content_policy/400）会让任务
+  因 consec>=3 永远跳过空跑判定、永久占 running 槽——加跳过上限（12 次轮询）到顶后
+  强制走正常收尾；跳过期间刷新观察基准，避免网关恢复后第一轮 ok 就触发墙钟误收尾。
+- **任务插队精度与边界**：`-1ns` 被 PostgreSQL 微秒精度吞掉导致连续插队退化，
+  改 `-1ms`；只接受真正在排队（queued）的任务，paused/created 插队无效的问题修掉；
+  不存在任务返回 404 中文提示，修正内存任务用未规范化 id 查找。
+- **recon 展示对齐**：资产测绘父任务聚合文案按 mode 区分（recon 显示"测绘 x/y"而非
+  "指纹/POC 0/0"）；前端模式网格改 2 列，recon 模式隐藏仅漏扫生效的最低危险等级、
+  结果写入发现、Webshell 注入表单项。
+
+- **LLM 单发超时不换链导致批量空跑**：`llmpool.shouldFailover` 原先把
+  `context.DeadlineExceeded` 明确排除（"单发 HTTP 超时保持原口径"），此前只覆盖了
   `context.Canceled`（stalled）。2026-12-16 晚 DSH 网关 335 次 `dial tcp i/o timeout`
   既没换链也没熔断，池状态始终显示 ok，补建的 63 个任务被判"空跑收尾"成 done+0 发现。
   现改为：父 ctx 未结束的单发超时一律换链并计入熔断（与 transport reset 同性质）。
-- **空跑收尾误伤 LLM 故障任务（P0）**：`idleHit` 判空跑前新增「LLM 连续失败轮数」闸门
+- **空跑收尾误伤 LLM 故障任务**：`idleHit` 判空跑前新增「LLM 连续失败轮数」闸门
   （`idleLLMFailureFloor=3`），最近连续 3 轮以上倒在 LLM 上的任务不判空跑 done，
   留待换链/恢复，避免把端点故障误报成"目标测完了、没漏洞"。
-- **暂停/排队任务被重启误判空跑**：idle 判定只对 running 任务生效（此前 p2 二进制热修正式落库）。
+- **暂停/排队任务被重启误判空跑**：idle 判定只对 running 任务生效（此前已随二进制热修复落库）。
 
 ### 新增
 
@@ -29,11 +47,11 @@
 - **非标准端口 HTTP(S) 全覆盖**：`probeExtraPorts` 原要求被动指纹成功才探测，
   指纹失败（TLS 握手超时/banner 静默）时 `https://IP:1234` 被漏掉、只登记成 unknown 服务。
   现改为：只要指纹未明确判成非 HTTP 协议，就对开放端口做 HTTP+HTTPS 双探测。
-- **任务重开 API（P1）**：`POST /api/tasks/{id}/reopen` 与 `/api/tasks/reopen/batch`，
+- **任务重开 API**：`POST /api/tasks/{id}/reopen` 与 `/api/tasks/reopen/batch`，
   显式复活 done/failed/paused 任务，不再依赖 goal 编辑的副作用。
-- **任务插队 API（P1）**：`POST /api/tasks/{id}/promote`，把未开跑任务挪到 FIFO 队首，
+- **任务插队 API**：`POST /api/tasks/{id}/promote`，把未开跑任务挪到 FIFO 队首，
   取代 pause/resume 一大批任务的让路方式。
-- **进程守护脚本（P1）**：`jw_watchdog.sh` 每 60s 检查 watcher 与 ICP 查询进程并自动拉起、写告警日志。
+- **进程守护脚本**：`jw_watchdog.sh` 每 60s 检查 watcher 与 ICP 查询进程并自动拉起、写告警日志。
 - **并发口径**：`tasksPerLiveLLM` 从 2 改为 1（每 LLM 一个任务，12-16 用户口径，正式落库）。
 
 - **CT 三源容错（2026-12-17）**：crt.sh 源站 nginx 502/429 频发（连首页都挂），单点依赖导致 CT 这一路全废。新增两个备用源并按顺序 fallback，任一成功即纳入：

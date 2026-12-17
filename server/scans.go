@@ -357,9 +357,17 @@ func (r *scanRun) execute() (status, stage, errMsg string, summary map[string]an
 	}
 	// P2 2026-12-17：资产测绘旁路含子域名测绘——先把发现的子域名并入目标，
 	// 后续端口/服务/HTTP(S)/应用发现与资产登记关联会统一覆盖到它们。
+	// 安全修复 2026-12-17：子域名是「发现」出来的、不是用户显式指定的目标，
+	// merge 前必须再过一次资产拦截规则（block）——命中禁令的子域名只跳过它自己、
+	// 不拖垮整个测绘任务（区别于开头对用户显式目标的「整单拒绝」）。
 	if r.task.Mode == "recon" {
 		if extra := r.reconSubdomains(targets, summary, func(format string, args ...any) { r.logf("subdomain", format, args...) }); len(extra) > 0 {
-			targets = append(targets, extra...)
+			kept, blocked := filterBlockedTargets(rules, extra)
+			if len(blocked) > 0 {
+				summary["subdomains_blocked"] = len(blocked)
+				r.logf("guard", "子域名测绘发现 %d 个目标命中资产拦截规则，已跳过：%s", len(blocked), strings.Join(blocked, "; "))
+			}
+			targets = append(targets, kept...)
 		}
 	}
 	probeConcurrency := r.budget.clampProbes(200)
@@ -1242,6 +1250,22 @@ func nucleiErrorMessage(run scanner.NucleiRun) string {
 		return "nuclei 执行失败: " + detail
 	}
 	return "nuclei 执行失败: " + run.Err.Error()
+}
+
+// filterBlockedTargets 逐个过滤掉命中资产拦截规则的目标（含 CIDR 展开），
+// 返回保留的目标与被拦下的原因列表。用于「发现型」目标（如子域名测绘）并入前的
+// 二次拦截：这类目标不是用户显式指定的，命中禁令时跳过它本身而非拒绝整单。
+func filterBlockedTargets(rules []db.AssetInterceptRule, targets []scanner.Target) (kept []scanner.Target, blocked []string) {
+	kept = make([]scanner.Target, 0, len(targets))
+	blocked = make([]string, 0)
+	for _, t := range targets {
+		if reason, hit := scanTargetBlockReason(rules, []scanner.Target{t}); hit {
+			blocked = append(blocked, reason)
+			continue
+		}
+		kept = append(kept, t)
+	}
+	return kept, blocked
 }
 
 // scanTargetBlockReason enforces the global asset blocklist before any packet is

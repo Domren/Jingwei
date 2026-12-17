@@ -171,7 +171,7 @@ func (r *scanRun) resolveCandidateNames(names []string, timeout time.Duration) [
 		select {
 		case sem <- struct{}{}:
 		case <-r.ctx.Done():
-			break
+			continue // 修复：break 只跳出 select，会启动没拿到令牌却释放令牌的 goroutine
 		}
 		wg.Add(1)
 		go func(n string) {

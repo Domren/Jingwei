@@ -271,12 +271,12 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		}
 		return false, err
 	}
-	if lifecycle.Status == "timeout" && (status == "running" || status == "queued") {
-		// ApplyTaskAdmission reset this timed-out run's persisted clock. Clear the
-		// matching Engine gates before either parking it in FIFO or starting work;
-		// otherwise the old settling flag would make every worker skip forever.
-		// 排队态（status=queued）同样要清：否则 FIFO 等到名额时旧 settling 闸门还在。
-		s.engine.resetTimeoutRevival(t.ID)
+	// 2026-12-17 fix: 终态复活（done/failed/timeout）一律清 Engine 门禁。
+	// 1.9.1 起空跑落 done、墙钟超时落 failed——旧代码只在 status=="timeout" 时清，
+	// 导致 reopen 复活这类任务后 settling/coordStarted 残留、planner/worker 永久跳过。
+	// paused 复活同样要清（暂停期间可能有未收尾的 in-flight 门禁）。
+	if (wasTerminal || wasPaused) && (status == "running" || status == "queued") {
+		s.engine.resetRevivalGates(t.ID)
 	}
 	if shouldQueue {
 		if !wasQueued {
@@ -434,13 +434,17 @@ func (s *Server) reconcileConcurrency() {
 //
 // 为什么必须显式复活:planner/worker 循环的终态门(engine.go)会吞掉普通 notify——光改
 // 图 + Notify 唤不醒已判完成的任务;重启后终态任务的 goroutine 也可能已不在,故还要 Run。
-func (s *Server) reviveTask(t *Task) {
+// reviveTask 复活一个终态/暂停任务；2026-12-17 改为返回 error，
+// 让 reopen API 能如实反馈底层准入失败（此前只打日志、接口仍回 200 ok:true）。
+func (s *Server) reviveTask(t *Task) error {
 	if t == nil {
-		return
+		return fmt.Errorf("任务不存在")
 	}
 	if _, err := s.admitTask(t, "resume"); err != nil {
 		log.Printf("[revive] task %s 恢复失败: %v", t.ID, err)
+		return err
 	}
+	return nil
 }
 
 // createGoals materializes the goal node(s) under the task root (rel objective).

@@ -1006,7 +1006,7 @@ export default function ScansPage() {
 
             <div className="space-y-1.5">
               <Label>扫描模式</Label>
-              <div className="grid gap-2 sm:grid-cols-3">
+              <div className="grid gap-2 sm:grid-cols-2">
                 {MODES.map((m) => (
                   <button
                     key={m.value}
@@ -1123,7 +1123,7 @@ export default function ScansPage() {
             )}
 
             <div className="grid gap-3 sm:grid-cols-3">
-              <div className="space-y-1.5">
+              {mode !== "recon" && (<div className="space-y-1.5">
                 <Label>最低危险等级</Label>
                 <Select value={minSeverity} onValueChange={setMinSeverity}>
                   <SelectTrigger>
@@ -1138,7 +1138,7 @@ export default function ScansPage() {
                     ))}
                   </SelectContent>
                 </Select>
-              </div>
+              </div>)}
               <div className="space-y-1.5">
                 <Label>限速（请求/秒）</Label>
                 <Input
@@ -1167,16 +1167,16 @@ export default function ScansPage() {
                 />
                 <p className="text-[11px] text-muted-foreground">30–7200 秒</p>
               </div>
-              <div className="flex items-center justify-between rounded-md border p-3">
+              {mode !== "recon" && (<div className="flex items-center justify-between rounded-md border p-3">
                 <div>
                   <div className="text-sm">结果写入「发现」</div>
                   <div className="text-[11px] text-muted-foreground">low 及以上等级自动生成漏洞发现</div>
                 </div>
                 <Switch checked={createFindings} onCheckedChange={setCreateFindings} />
-              </div>
+              </div>)}
             </div>
 
-            <div className="rounded-md border">
+            {mode !== "recon" && (<div className="rounded-md border">
               <div className="flex items-center justify-between gap-3 p-3">
                 <div>
                   <div className="text-sm">尝试 Webshell 注入</div>
@@ -1257,7 +1257,7 @@ export default function ScansPage() {
                   </div>
                 </div>
               )}
-            </div>
+            </div>)}
           </div>
           <DialogFooter className="pt-2">
             <Button variant="outline" onClick={() => setCreateOpen(false)}>

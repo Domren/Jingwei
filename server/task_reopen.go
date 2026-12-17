@@ -2,8 +2,6 @@ package server
 
 import (
 	"net/http"
-	"strconv"
-	"strings"
 )
 
 // P1 2026-12-17: 正式的「重开任务」接口。
@@ -28,7 +26,10 @@ func (s *Server) reopenTask(w http.ResponseWriter, r *http.Request) {
 	defer s.engine.decInflight(t.ID)
 
 	before := eTaskStatus(s, t.ID)
-	s.reviveTask(t)
+	if err := s.reviveTask(t); err != nil {
+		writeErr(w, 500, "任务复活失败: "+err.Error())
+		return
+	}
 	after := eTaskStatus(s, t.ID)
 	writeJSON(w, 200, map[string]any{
 		"id": t.ID, "ok": true,
@@ -72,7 +73,12 @@ func (s *Server) reopenTasksBatch(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		before := eTaskStatus(s, t.ID)
-		s.reviveTask(t)
+		if rerr := s.reviveTask(t); rerr != nil {
+			item["ok"], item["error"] = false, "复活失败: "+rerr.Error()
+			s.engine.decInflight(t.ID)
+			items = append(items, item)
+			continue
+		}
 		s.engine.decInflight(t.ID)
 		item["ok"] = true
 		item["status_before"] = before
@@ -93,31 +99,4 @@ func eTaskStatus(s *Server, id string) string {
 		return ""
 	}
 	return s.m.TaskStatus(id)
-}
-
-// reopenByID 供内部调用：按数字 id 重开，返回是否成功。
-func (s *Server) reopenByID(id int64) bool {
-	if s == nil || s.m == nil {
-		return false
-	}
-	t, ok := s.m.Task(strconv.FormatInt(id, 10))
-	if !ok {
-		return false
-	}
-	s.reviveTask(t)
-	return true
-}
-
-// normalizeReopenIDs 把逗号/空格分隔的 id 串解析为字符串数组，供运维脚本使用。
-func normalizeReopenIDs(raw string) []string {
-	fields := strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == ' ' || r == '\n' || r == '\t' || r == ';'
-	})
-	out := make([]string, 0, len(fields))
-	for _, f := range fields {
-		if v := strings.TrimSpace(f); v != "" {
-			out = append(out, v)
-		}
-	}
-	return out
 }
