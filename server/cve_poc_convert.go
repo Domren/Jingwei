@@ -262,9 +262,9 @@ func orDefault(v, def string) string {
 	return v
 }
 
-// cvePocFromMarkdown 从 Markdown 里提取原始 HTTP 请求，转成 nuclei 模板。
-// 没有可靠判别关键字（只有状态码）的模板直接丢弃，避免误报。
-func cvePocFromMarkdown(content []byte, cveID string) [][]byte {
+// cvePocFromMarkdown 从 Markdown 里提取 PoC 请求，转成 nuclei 模板。
+// 支持代码块里的原始 HTTP 请求与 curl 命令；只有状态码判据时标记 Weak（入库但默认停用）。
+func cvePocFromMarkdown(content []byte, cveID string) []cvePocCandidate {
 	text := string(content)
 	title := cveID
 	if i := strings.Index(text, "\n"); i > 0 {
@@ -277,10 +277,43 @@ func cvePocFromMarkdown(content []byte, cveID string) [][]byte {
 	if m := reCvePocFOV.FindStringSubmatch(text); len(m) == 2 {
 		fov = m[1]
 	}
-	var out [][]byte
+	// 判据关键字优先级：响应示例 > fofa 指纹 > 文本里的 "xxx" in response.text
+	words := []string{}
+	if rm := reCvePocResp.FindStringSubmatch(text); len(rm) == 3 {
+		for _, w := range reCvePocWord.FindAllString(rm[2], -1) {
+			if !cvePocGenericWords[strings.ToLower(w)] && len(words) < 3 {
+				words = append(words, w)
+			}
+		}
+	}
+	if len(words) == 0 && fov != "" {
+		for _, fv := range reCvePocFOVLit.FindAllStringSubmatch(fov, -1) {
+			if len(fv[1]) >= 4 && len(fv[1]) <= 60 && len(words) < 2 {
+				words = append(words, fv[1])
+			}
+		}
+	}
+	if len(words) == 0 {
+		words = cvePocScriptWords(text)
+	}
+
+	var out []cvePocCandidate
 	for _, f := range reCvePocFence.FindAllStringSubmatch(text, -1) {
 		block := strings.TrimSpace(f[2])
 		if block == "" || len(block) > 16000 {
+			continue
+		}
+		if strings.Contains(strings.ToLower(block), "curl ") {
+			for _, cm := range reCvePocCurl.FindAllStringSubmatch(block, -1) {
+				if req, ok := cvePocParseCurl(cm[1]); ok {
+					if c, ok := cvePocBuildReqTemplate(req, cveID, title, "markdown-curl", words); ok {
+						out = append(out, c)
+					}
+				}
+			}
+			if len(out) >= 2 {
+				break
+			}
 			continue
 		}
 		lines := strings.Split(block, "\n")
@@ -313,45 +346,16 @@ func cvePocFromMarkdown(content []byte, cveID string) [][]byte {
 			raw = append(raw, "")
 			raw = append(raw, body...)
 		}
-		matchers := []nucMatcher{{Type: "status", Status: []int{200}}}
-		words := []string{}
-		if rm := reCvePocResp.FindStringSubmatch(text); len(rm) == 3 {
-			for _, w := range reCvePocWord.FindAllString(rm[2], -1) {
-				if !cvePocGenericWords[strings.ToLower(w)] && len(words) < 3 {
-					words = append(words, w)
-				}
-			}
+		if c, ok := cvePocBuildReqTemplate(cvePocReq{Method: method, Path: path, Raw: raw}, cveID, title, "markdown", words); ok {
+			out = append(out, c)
 		}
-		if len(words) == 0 && fov != "" {
-			for _, fv := range reCvePocFOVLit.FindAllStringSubmatch(fov, -1) {
-				if len(fv[1]) >= 4 && len(fv[1]) <= 60 && len(words) < 2 {
-					words = append(words, fv[1])
-				}
-			}
-		}
-		if len(words) == 0 {
-			continue // 只有状态码判据，误报风险高，丢弃
-		}
-		for _, w := range words {
-			matchers = append(matchers, nucMatcher{Type: "word", Words: []string{w}})
-		}
-		tpl := nucTpl{
-			ID: cvePocID(cveID, "md:"+title+path+block[:min(len(block), 120)]),
-			Info: nucInfo{
-				Name: title, Author: "cve-poc-import", Severity: "high",
-				Description: "由 Markdown POC 的原始 HTTP 请求转换",
-				Tags:        []string{"cve-poc", strings.ToLower(cveID)},
-			},
-			HTTP: []nucReq{{Raw: raw, MatchersCondition: "and", Matchers: matchers}},
-		}
-		b, err := cvePocMarshal(tpl)
-		if err != nil {
-			continue
-		}
-		out = append(out, b)
 		if len(out) >= 2 {
 			break
 		}
+	}
+	if len(out) == 0 {
+		// 代码块之外直接贴着 curl / 原始请求 / python 调用的情况
+		out = append(out, cvePocFromScript(content, cveID, title)...)
 	}
 	return out
 }

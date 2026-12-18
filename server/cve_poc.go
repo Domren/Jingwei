@@ -542,6 +542,91 @@ func (s *Server) cvePocHarvestRepo(ctx context.Context, repo string, meta cvePoc
 	return 0, lastErr
 }
 
+// cvePocCounters 是一次仓库采集的计数，用来把「为什么没导入」讲清楚。
+type cvePocCounters struct {
+	entries, considered, candidates, parseFail, imported, disabled int
+	skippedNoise, skippedIrrelevant, skippedNotNuclei              int
+}
+
+// cvePocCandidatesFor 按文件类型挑转换器。第二个返回值表示「是 YAML 但既不是 nuclei
+// 也不是 xray/afrog」——原来这种文件会被当模板丢给解析器，实测 120 个候选 100% 解析失败。
+func cvePocCandidatesFor(name string, content []byte, cveID string) ([]cvePocCandidate, bool) {
+	switch {
+	case strings.HasSuffix(name, ".md"):
+		return cvePocFromMarkdown(content, cveID), false
+	case strings.HasSuffix(name, ".yaml"), strings.HasSuffix(name, ".yml"):
+		if cvePocLooksLikeNuclei(content) {
+			return []cvePocCandidate{{Content: content, Format: "nuclei"}}, false
+		}
+		var cands []cvePocCandidate
+		if b, ok := cvePocFromXray(content, cveID); ok {
+			cands = append(cands, cvePocCandidate{Content: b, Format: "xray"})
+		}
+		if b, ok := cvePocFromAfrog(content, cveID); ok {
+			cands = append(cands, cvePocCandidate{Content: b, Format: "afrog"})
+		}
+		return cands, len(cands) == 0
+	default:
+		return cvePocFromScript(content, cveID, cvePocTitleFromName(name, cveID)), false
+	}
+}
+
+// cvePocImportCandidate 解析并入库一个候选模板；返回 true 表示已达单 CVE 模板上限。
+func (s *Server) cvePocImportCandidate(cts *cvePocCounters, cand cvePocCandidate, repo, name, sourceURL string, meta cvePocMeta) bool {
+	if cts.imported >= cvePocMaxTemplatesCVE {
+		log.Printf("[cve-poc] %s 仓库 %s 已达单 CVE 模板上限 %d", meta.CVEID, repo, cvePocMaxTemplatesCVE)
+		return true
+	}
+	cts.candidates++
+	tpl, err := pocparse.Parse(cand.Content, cvePocID(meta.CVEID, repo+name))
+	if err != nil || tpl.Protocol == "" {
+		cts.parseFail++
+		return false
+	}
+	row, err := s.m.pg.CreatePOCTemplate(tpl, cvePocTemplateSource, sourceURL)
+	if err != nil {
+		return false // 重复模板
+	}
+	enabled := true
+	note := "CVE PoC 自动采集"
+	if cand.Weak {
+		// 只有状态码判据：入库但默认停用，避免误报；人工复核后可启用。
+		enabled = false
+		note = "仅状态码判据，默认停用，需人工复核后启用"
+		if row != nil {
+			off := false
+			if _, err := s.m.pg.UpdatePOCTemplate(row.ID, nil, nil, nil, &off); err != nil {
+				log.Printf("[cve-poc] %s 停用弱模板失败：%v", meta.CVEID, err)
+			}
+		}
+		cts.disabled++
+	}
+	// 归类 + 指纹：模板进了库还不够，厂商/产品/漏洞类型/指纹词要一起落，
+	// 否则指纹匹配选模板时这批 PoC 永远选不上。
+	vendor, product, category, fingerprint, confidence := cvePocClassify(meta, tpl)
+	if err := s.m.pg.UpsertPOCCatalog(db.POCCatalogEntry{
+		TemplateID:     tpl.TemplateID,
+		Name:           tpl.Name,
+		Vendor:         vendor,
+		Product:        product,
+		Category:       category,
+		Fingerprint:    fingerprint,
+		Tags:           tpl.Tags,
+		CVEID:          meta.CVEID,
+		Severity:       tpl.Severity,
+		SourceRepo:     repo,
+		SourceURL:      sourceURL,
+		OriginalFormat: cand.Format,
+		Confidence:     confidence,
+		Enabled:        enabled,
+		Note:           note,
+	}); err != nil {
+		log.Printf("[cve-poc] %s 目录元数据写入失败（模板已入库）：%v", meta.CVEID, err)
+	}
+	cts.imported++
+	return false
+}
+
 func (s *Server) cvePocExtractTemplates(ctx context.Context, body io.Reader, repo string, meta cvePocMeta) (int, error) {
 	gz, err := gzip.NewReader(io.LimitReader(body, cvePocMaxRepoBytes))
 	if err != nil {
@@ -549,104 +634,60 @@ func (s *Server) cvePocExtractTemplates(ctx context.Context, body io.Reader, rep
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
-	imported := 0
-	entries := 0
-	considered, candidatesN, parseFail := 0, 0, 0
+	var cts cvePocCounters
+	// 仓库名里带 CVE 编号 = 专库，整仓收；否则只收路径或内容里提到该 CVE 的文件，
+	// 免得大杂烩仓库里几百个无关模板被挂到当前 CVE 名下。
+	strict := !cvePocRelevantPath(repo, meta.CVEID)
 	for {
 		if err := ctx.Err(); err != nil {
-			return imported, err
+			return cts.imported, err
 		}
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return imported, err
+			return cts.imported, err
 		}
-		entries++
-		if entries > cvePocMaxRepoEntries {
+		cts.entries++
+		if cts.entries > cvePocMaxRepoEntries {
 			break
 		}
 		if hdr.Typeflag != tar.TypeReg || hdr.Size <= 0 || hdr.Size > cvePocMaxFileBytes {
 			continue
 		}
 		name := strings.ToLower(path.Base(hdr.Name)) // 只用文件名，杜绝路径穿越
-		if !strings.HasSuffix(name, ".yaml") && !strings.HasSuffix(name, ".yml") && !strings.HasSuffix(name, ".md") {
+		if cvePocSkipEntry(hdr.Name, name) {
+			cts.skippedNoise++
+			continue
+		}
+		if !cvePocExtOK(name) {
 			continue
 		}
 		content, err := io.ReadAll(io.LimitReader(tr, cvePocMaxFileBytes))
 		if err != nil || len(content) == 0 {
 			continue
 		}
-		considered++
-		sourceURL := "https://github.com/" + repo + "/blob/HEAD/" + path.Base(hdr.Name)
-		var candidates [][]byte
-		var formats []string
-		switch {
-		case strings.HasSuffix(name, ".md"):
-			for _, b := range cvePocFromMarkdown(content, meta.CVEID) {
-				candidates = append(candidates, b)
-				formats = append(formats, "markdown")
-			}
-		default:
-			head := string(content[:min(len(content), 6000)])
-			switch {
-			case strings.Contains(head, "rules:") && !strings.Contains(head, "http:"):
-				if b, ok := cvePocFromXray(content, meta.CVEID); ok {
-					candidates = append(candidates, b)
-					formats = append(formats, "xray")
-				}
-				if b, ok := cvePocFromAfrog(content, meta.CVEID); ok {
-					candidates = append(candidates, b)
-					formats = append(formats, "afrog")
-				}
-			default:
-				candidates = append(candidates, content) // 原生 nuclei 模板
-				formats = append(formats, "nuclei")
-			}
+		if strict && !cvePocRelevantPath(hdr.Name, meta.CVEID) && !cvePocContentMentions(content, meta.CVEID) {
+			cts.skippedIrrelevant++
+			continue
 		}
-		for i, cand := range candidates {
-			if imported >= cvePocMaxTemplatesCVE {
-				log.Printf("[cve-poc] %s 仓库 %s 已达单 CVE 模板上限 %d", meta.CVEID, repo, cvePocMaxTemplatesCVE)
-				return imported, nil
+		cts.considered++
+		sourceURL := "https://github.com/" + repo + "/blob/HEAD/" + path.Base(hdr.Name)
+		cands, notNuclei := cvePocCandidatesFor(name, content, meta.CVEID)
+		if notNuclei {
+			cts.skippedNotNuclei++
+		}
+		for _, cand := range cands {
+			if s.cvePocImportCandidate(&cts, cand, repo, name, sourceURL, meta) {
+				return cts.imported, nil
 			}
-			candidatesN++
-			tpl, err := pocparse.Parse(cand, cvePocID(meta.CVEID, repo+name))
-			if err != nil || tpl.Protocol == "" {
-				parseFail++
-				continue
-			}
-			if _, err := s.m.pg.CreatePOCTemplate(tpl, cvePocTemplateSource, sourceURL); err != nil {
-				continue
-			}
-			// 归类 + 指纹：模板进了库还不够，厂商/产品/漏洞类型/指纹词要一起落，
-			// 否则指纹匹配选模板时这批 PoC 永远选不上。
-			vendor, product, category, fingerprint, confidence := cvePocClassify(meta, tpl)
-			if err := s.m.pg.UpsertPOCCatalog(db.POCCatalogEntry{
-				TemplateID:     tpl.TemplateID,
-				Name:           tpl.Name,
-				Vendor:         vendor,
-				Product:        product,
-				Category:       category,
-				Fingerprint:    fingerprint,
-				Tags:           tpl.Tags,
-				CVEID:          meta.CVEID,
-				Severity:       tpl.Severity,
-				SourceRepo:     repo,
-				SourceURL:      sourceURL,
-				OriginalFormat: formats[i],
-				Confidence:     confidence,
-				Enabled:        true,
-				Note:           "CVE PoC 自动采集",
-			}); err != nil {
-				log.Printf("[cve-poc] %s 目录元数据写入失败（模板已入库）：%v", meta.CVEID, err)
-			}
-			imported++
 		}
 	}
-	log.Printf("[cve-poc] %s 仓库 %s：条目 %d，候选文件 %d，候选模板 %d，解析失败 %d，导入 %d",
-		meta.CVEID, repo, entries, considered, candidatesN, parseFail, imported)
-	return imported, nil
+	log.Printf("[cve-poc] %s 仓库 %s：条目 %d，候选文件 %d，候选模板 %d，解析失败 %d，导入 %d（其中默认停用 %d）｜跳过：噪声 %d、无关 %d、非 nuclei %d",
+		meta.CVEID, repo, cts.entries, cts.considered, cts.candidates, cts.parseFail, cts.imported, cts.disabled,
+		cts.skippedNoise, cts.skippedIrrelevant, cts.skippedNotNuclei)
+	return cts.imported, nil
 }
 
 // cvePocHarvestOne 针对单个 CVE 采集（手动触发/链路验证用）。

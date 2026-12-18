@@ -2,6 +2,20 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [未发布]
+
+### 修复
+
+- **CVE PoC 采集器转换规则**（云端实测 83 个仓库、120 个候选模板，解析失败 120、导入 0）：
+  - YAML 先做 nuclei 形状校验（要有 `info.name` 和协议根键），docker-compose / workflow / 配置类
+    YAML 不再被当成模板丢给解析器；xray、afrog 走各自转换器。
+  - 新增脚本类来源：`.py/.sh/.txt/.rb/.js/.php/.pl` 里的 **curl 命令、原始 HTTP 请求、
+    python requests 调用**（含变量回查、`in r.text` / `assert` / `grep` 判据提取）。
+  - 只有状态码判据的模板不再丢弃，改为**入库但默认停用**，人工复核后可启用。
+  - 仓库名不含 CVE 编号时，只收**路径或内容**提到该 CVE 的文件，避免大杂烩仓库把无关模板
+    挂到当前 CVE 名下；同时跳过 `.github/`、`node_modules/`、`requirements.txt` 等噪声。
+  - 采集日志补充「跳过：噪声 / 无关 / 非 nuclei」与「默认停用」计数，便于定位零产出原因。
+
 ## [2.2.0] - 2026-12-18
 
 ### 新增

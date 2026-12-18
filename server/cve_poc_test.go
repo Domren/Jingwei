@@ -136,21 +136,31 @@ func TestCvePocFromMarkdown(t *testing.T) {
 	if len(out) != 1 {
 		t.Fatalf("应当产出 1 个模板，实际 %d", len(out))
 	}
-	if _, err := pocparse.Parse(out[0], "fallback"); err != nil {
+	if out[0].Weak {
+		t.Fatal("带 fofa 关键字的模板不应标记为弱判据")
+	}
+	if _, err := pocparse.Parse(out[0].Content, "fallback"); err != nil {
 		t.Fatalf("模板非法: %v", err)
 	}
-	if !strings.Contains(string(out[0]), "yonyou-oa") {
-		t.Fatalf("应当带上 fofa 关键字判据: %s", string(out[0]))
+	if !strings.Contains(string(out[0].Content), "yonyou-oa") {
+		t.Fatalf("应当带上 fofa 关键字判据: %s", string(out[0].Content))
 	}
-	if !strings.Contains(string(out[0]), "Host: {{Hostname}}") {
+	if !strings.Contains(string(out[0].Content), "Host: {{Hostname}}") {
 		t.Fatal("Host 必须替换为 {{Hostname}}")
 	}
 }
 
 func TestCvePocFromMarkdownWithoutHints(t *testing.T) {
 	md := "# 无判据\n\n## poc\n```\nGET /a HTTP/1.1\nHost: target\n```\n"
-	if out := cvePocFromMarkdown([]byte(md), "CVE-2026-1"); len(out) != 0 {
-		t.Fatalf("只有状态码判据的模板应丢弃，实际 %d", len(out))
+	out := cvePocFromMarkdown([]byte(md), "CVE-2026-1")
+	if len(out) != 1 {
+		t.Fatalf("只有状态码判据的模板应保留为「弱判据」，实际 %d 个", len(out))
+	}
+	if !out[0].Weak {
+		t.Fatal("没有关键字判据时必须标记 Weak（入库但默认停用）")
+	}
+	if _, err := pocparse.Parse(out[0].Content, "fallback"); err != nil {
+		t.Fatalf("模板非法: %v", err)
 	}
 }
 
