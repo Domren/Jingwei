@@ -40,7 +40,7 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { POCRunResponse, POCStats, POCTemplate } from "@/lib/types";
+import type { POCRunResponse, POCStats, POCTemplate, ScanTask } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const PAGE_SIZES = [25, 50, 100, 200];
@@ -140,6 +140,13 @@ export default function POCsPage() {
   const [runTimeout, setRunTimeout] = React.useState("180");
   const [running, setRunning] = React.useState(false);
   const [runResp, setRunResp] = React.useState<POCRunResponse | null>(null);
+  // 任务模式（默认）：目标不设上限，父任务 + 每目标子任务排队跑，默认 4 并发。
+  const [runMode, setRunMode] = React.useState<"task" | "sync">("task");
+  const [runName, setRunName] = React.useState("");
+  const [scanTask, setScanTask] = React.useState<ScanTask | null>(null);
+  const [scanInfo, setScanInfo] = React.useState<{ targets: number; templates: number; concurrency: number } | null>(
+    null,
+  );
 
   const fileRef = React.useRef<HTMLInputElement>(null);
 
@@ -361,7 +368,25 @@ export default function POCsPage() {
     }
     setRunning(true);
     setRunResp(null);
+    setScanTask(null);
+    setScanInfo(null);
     try {
+      if (runMode === "task") {
+        const resp = await api.scanPocs({
+          ids: Array.from(selectedIds),
+          targets,
+          name: runName.trim() || undefined,
+          timeout_seconds: Number(runTimeout) || 180,
+        });
+        setScanTask(resp.task);
+        setScanInfo({
+          targets: resp.target_count,
+          templates: resp.template_count,
+          concurrency: resp.concurrency,
+        });
+        toast.success(`已创建漏扫任务 #${resp.task.id}：${resp.target_count} 个目标排队执行`);
+        return;
+      }
       const resp = await api.runPocs({
         ids: Array.from(selectedIds),
         targets,
@@ -377,8 +402,25 @@ export default function POCsPage() {
     }
   }
 
+  // 任务模式下轮询父任务进度（父任务自己不入队，进度由子任务聚合）。
+  React.useEffect(() => {
+    if (!runOpen || !scanTask) return;
+    if (scanTask.status === "done" || scanTask.status === "failed" || scanTask.status === "canceled") return;
+    const timer = window.setInterval(() => {
+      api
+        .scan(scanTask.id)
+        .then((t) => setScanTask(t))
+        .catch(() => {
+          // 轮询失败不打断界面
+        });
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [runOpen, scanTask]);
+
   function openRun() {
     setRunResp(null);
+    setScanTask(null);
+    setScanInfo(null);
     setRunOpen(true);
   }
 
@@ -751,9 +793,9 @@ export default function POCsPage() {
               已选 {selectedIds.size} 个模板。将在应用容器内调用 nuclei 直接请求目标，请确认已获得授权。
             </DialogDescription>
           </DialogHeader>
-          <div className="grid gap-3 sm:grid-cols-[1fr_120px]">
+          <div className="grid gap-3 sm:grid-cols-[1fr_160px]">
             <div className="space-y-1.5">
-              <Label htmlFor="poc-targets">目标（每行一个，或用空格/逗号分隔）</Label>
+              <Label htmlFor="poc-targets">目标（每行一个，或用空格/逗号分隔，数量不限）</Label>
               <Textarea
                 id="poc-targets"
                 value={runTargets}
@@ -763,21 +805,70 @@ export default function POCsPage() {
               />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="poc-timeout">超时（秒）</Label>
+              <Label htmlFor="poc-timeout">单目标超时（秒）</Label>
               <Input
                 id="poc-timeout"
                 value={runTimeout}
                 onChange={(e) => setRunTimeout(e.target.value.replace(/\D/g, ""))}
                 className="font-mono"
               />
-              <p className="text-xs text-muted-foreground">10–600</p>
+              <p className="text-xs text-muted-foreground">{runMode === "task" ? "30–7200" : "10–600"}</p>
             </div>
           </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label>执行方式</Label>
+              <Select value={runMode} onValueChange={(v) => setRunMode(v as "task" | "sync")}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="task">任务模式（推荐 · 目标不限 · 队列并发 4）</SelectItem>
+                  <SelectItem value="sync">立即同步执行（少量目标看结果）</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            {runMode === "task" && (
+              <div className="space-y-1.5">
+                <Label htmlFor="poc-run-name">任务名称（可选）</Label>
+                <Input
+                  id="poc-run-name"
+                  value={runName}
+                  onChange={(e) => setRunName(e.target.value)}
+                  placeholder="默认按目标数与 POC 数生成"
+                />
+              </div>
+            )}
+          </div>
+          {runMode === "task" && (
+            <p className="text-xs text-muted-foreground">
+              目标不设上限：一个父任务汇总，每个目标一个子任务排队执行（默认 4 个并发，跑完一个再放下一个）。
+              命中结果自动写入发现并关联资产，可在「自动化漏扫」页查看进度与结果。
+            </p>
+          )}
           {runNames.length > 0 && (
             <p className="max-h-16 overflow-y-auto text-xs text-muted-foreground">
               模板：{runNames.slice(0, 8).join("、")}
               {runNames.length > 8 ? ` 等 ${runNames.length} 个` : ""}
             </p>
+          )}
+          {scanTask && (
+            <div className="space-y-2 rounded-md border p-3">
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <span className="font-medium">任务 #{scanTask.id}</span>
+                <span className="uppercase">{scanTask.status}</span>
+                <span>
+                  目标 {String(scanTask.progress?.group_done ?? 0)}/
+                  {String(scanTask.progress?.group_total ?? scanInfo?.targets ?? 0)}
+                </span>
+                <span>命中 {String(scanTask.summary?.results ?? 0)}</span>
+                <span>发现 {String(scanTask.summary?.findings ?? 0)}</span>
+                {scanInfo && <span>队列并发 {scanInfo.concurrency}</span>}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {String(scanTask.progress?.group_stage ?? "")} · 目标排队执行中，完成后可在「自动化漏扫」页查看明细。
+              </p>
+            </div>
           )}
           {runResp && (
             <div className="space-y-2 rounded-md border p-3">
@@ -830,7 +921,7 @@ export default function POCsPage() {
             </Button>
             <Button onClick={submitRun} disabled={running}>
               {running ? <Loader2Icon className="size-4 animate-spin" /> : <PlayIcon className="size-4" />}
-              开始执行
+              {runMode === "task" ? "创建漏扫任务" : "开始执行"}
             </Button>
           </DialogFooter>
         </DialogContent>

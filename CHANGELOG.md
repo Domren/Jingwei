@@ -6,6 +6,28 @@
 
 ### 新增
 
+- **POC 漏扫不再限制目标数**：POC 库「执行 POC」与资产页「POC 漏扫」改为任务模式
+  （`POST /api/pocs/scan`）——一个父任务汇总、每个目标一个子任务，目标数不设上限；
+  子任务进独立的 `poc_run` 队列，默认 **4** 并发（设置项 `poc_run_concurrency`，1–32），
+  一个跑完再放下一个。同步接口 `POST /api/pocs/run` 同步取消 50 目标上限。
+- **纯 POC 漏扫结果入库并关联资产**：轻量探测到的 Web 服务登记为资产并关联到任务，
+  命中 findings 挂到具体资产；纯 POC 漏扫任务跑到「完成入库」为止，不再自动派生
+  深度利用/专项验证（需要时从发现页发起）。
+- **资产页新增「POC 漏扫」入口**：多选资产 → 选 POC → 创建任务（Web 资产用 URL，
+  仅 IP+端口的服务资产补 `http://ip:port`）。
+- 队列分类（迁移 `0008_scan_queue_class.sql`）：`scan`（自动化漏扫/测绘/指纹，默认 8 并发）
+  与 `poc_run`（纯 POC 漏扫，默认 4 并发）各自占用名额，互不挤占；`/api/scans`
+  不接受请求体指定队列分类。
+- **每个 LLM 的任务数可配**：原先写死「每个存活 LLM 供 1 个任务」，改为设置项
+  `tasks_per_llm`（全局默认，1–16）与 `llm_task_capacity`（按配置覆盖，如 `{"12":4,"14":4}`），
+  总容量 = 各存活配置容量之和。
+- **CVE PoC 自动归类与指纹**：PoC 入库时同步写 `poc_catalog`（厂商 / 产品 / 漏洞类型 /
+  指纹词 / 置信度），厂商库覆盖 Apache、Microsoft、VMware、Oracle、Cisco、Fortinet 及
+  泛微、致远、用友、金蝶、微擎、海康威视等本土软件；无线索时不臆测（置信度 low）。
+- **独立采集进程 `cmd/cvepoc`**：只连数据库、不监听端口、不重启主服务，可长期驻留跑
+  「NVD 年度 feed → GitHub PoC 采集」；NVD 年度按年记账（`cve_poc_year_done_<year>`），
+  失败年份下次自动重试。
+
 - **CVE 情报与 PoC 采集**（`/function/cve-poc`）：NVD 年度 feed 流式导入 + 增量 API；按
   「高危 + 低利用难度 + 免认证 + 网络可达」筛目标；按优先级去 GitHub 搜公开 PoC，自动转换
   nuclei / xray / afrog / Markdown 四种格式并入库（`source='cve_poc'`）；每日定时（默认关闭）。
@@ -31,6 +53,16 @@
 ### 修复
 
 - `scanner/scanner_test.go`：CIDR 上限移除后同步更新用例口径。
+- **NVD 时间解析只认带时区格式**：`published_at` 全部解析失败，年度分布与优先级加权形同失效；
+  已兼容带时区与不带时区两种写法。
+- **PoC 采集撞 GitHub 限流即整轮中止**：改为等待后重试，且被限流时**不**把该 CVE 标记为
+  「没有 PoC」（否则会被永久跳过）；无 token 时自动降为单关键词 + 更长间隔。
+- **年度 feed 用单个总开关记账**：失败年份也被记成已完成，导致早年数据缺失；改为按年记账。
+- **无效目标仍会建成子任务**：`ParseTargets` 只跳过无效输入，原实现仍按原清单建任务，
+  那些子任务各自失败并白占队列名额；改为只用解析通过的目标建任务，并在响应里返回
+  `skipped_targets`。
+- `TestScanCreateAllowsTargetOutsideAuthorization` 的期望值更新为「1 父 + 2 子」，
+  与父子任务实现一致（此前一直红）。
 
 ## [2.1.1] - 2026-12-17
 

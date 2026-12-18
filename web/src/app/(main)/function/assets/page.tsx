@@ -63,7 +63,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
-import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
+import type { Asset, Company, CompanyScopeRule, POCTemplate } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const METHOD_COLOR: Record<string, string> = {
@@ -162,6 +162,8 @@ function AssetsContent() {
   const [deleteIds, setDeleteIds] = React.useState<number[]>([]);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
+  // 已选资产 → POC 漏扫任务
+  const [pocScanOpen, setPocScanOpen] = React.useState(false);
 
   // company selection & delete
   const [companySelected, setCompanySelected] = React.useState<Set<number>>(new Set());
@@ -414,6 +416,7 @@ function AssetsContent() {
           ) : null}
         </DialogContent>
       </Dialog>
+      <PocScanDialog open={pocScanOpen} onOpenChange={setPocScanOpen} assetIds={Array.from(selected)} />
       <div className="flex items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">资产</h1>
@@ -433,6 +436,11 @@ function AssetsContent() {
               关联情报
             </Button>
           ) : null}
+          {tab !== "company" && selected.size > 0 && (
+            <Button variant="outline" size="sm" onClick={() => setPocScanOpen(true)}>
+              POC 漏扫 ({selected.size})
+            </Button>
+          )}
           {selected.size > 0 && (
             <Button variant="destructive" size="sm" onClick={() => openDelete(Array.from(selected) as number[])}>
               <Trash2Icon className="size-3.5" /> 删除已选 ({selected.size})
@@ -1359,6 +1367,126 @@ function AppendScopeDialog({ company, onSaved }: { company: Company; onSaved: ()
           </Button>
           <Button onClick={submit} disabled={busy || parsedScope.rules.length === 0 || parsedScope.errors.length > 0}>
             {busy ? "保存中…" : "追加"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+// 选择资产 → POC 漏扫：目标不设上限，父任务 + 每目标子任务，队列默认 4 并发，
+// 命中结果落发现并关联资产。
+function PocScanDialog({
+  open,
+  onOpenChange,
+  assetIds,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  assetIds: number[];
+}) {
+  const [pocs, setPocs] = React.useState<POCTemplate[]>([]);
+  const [total, setTotal] = React.useState(0);
+  const [query, setQuery] = React.useState("");
+  const [queryQ, setQueryQ] = React.useState("");
+  const [loading, setLoading] = React.useState(false);
+  const [selectedIds, setSelectedIds] = React.useState<Set<number>>(new Set());
+  const [busy, setBusy] = React.useState(false);
+
+  React.useEffect(() => {
+    const t = setTimeout(() => setQueryQ(query.trim()), 300);
+    return () => clearTimeout(t);
+  }, [query]);
+
+  React.useEffect(() => {
+    if (!open) return;
+    setLoading(true);
+    api
+      .pocs({ q: queryQ || undefined, enabled: "true", page: 0, size: 50 })
+      .then((r) => {
+        setPocs(r.pocs ?? []);
+        setTotal(r.total ?? 0);
+      })
+      .catch((e) => toast.error((e as Error).message))
+      .finally(() => setLoading(false));
+  }, [open, queryQ]);
+
+  const toggle = (id: number) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const submit = async () => {
+    if (selectedIds.size === 0) {
+      toast.error("请至少选择一个 POC");
+      return;
+    }
+    setBusy(true);
+    try {
+      const resp = await api.scanPocs({ ids: Array.from(selectedIds), asset_ids: assetIds });
+      toast.success(`已创建漏扫任务 #${resp.task.id}：${resp.target_count} 个目标排队（并发 ${resp.concurrency}）`);
+      setSelectedIds(new Set());
+      onOpenChange(false);
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>对已选资产执行 POC 漏扫</DialogTitle>
+          <DialogDescription>
+            已选 {assetIds.length} 个资产。任务目标不设上限，按队列并发慢慢排队；命中结果自动写入发现并关联资产。
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3">
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索 POC 名称 / ID / CVE / 标签…"
+          />
+          <div className="max-h-72 overflow-auto rounded border">
+            {loading ? (
+              <p className="p-3 text-xs text-muted-foreground">加载中…</p>
+            ) : pocs.length === 0 ? (
+              <p className="p-3 text-xs text-muted-foreground">没有匹配的已启用 POC</p>
+            ) : (
+              <Table>
+                <TableBody>
+                  {pocs.map((p) => (
+                    <TableRow key={p.id}>
+                      <TableCell className="w-8">
+                        <Checkbox checked={selectedIds.has(p.id)} onCheckedChange={() => toggle(p.id)} />
+                      </TableCell>
+                      <TableCell className="max-w-72 truncate text-xs">{p.name || p.template_id}</TableCell>
+                      <TableCell className="w-20 text-xs uppercase">{p.severity}</TableCell>
+                      <TableCell className="max-w-40 truncate font-mono text-xs text-muted-foreground">
+                        {p.template_id}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </div>
+          <p className="text-xs text-muted-foreground">
+            共 {total} 个已启用 POC，当前显示前 {pocs.length} 个；已选 {selectedIds.size} 个。
+          </p>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
+            取消
+          </Button>
+          <Button onClick={submit} disabled={busy || selectedIds.size === 0}>
+            {busy ? "创建中…" : "创建漏扫任务"}
           </Button>
         </DialogFooter>
       </DialogContent>

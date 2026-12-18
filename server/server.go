@@ -995,6 +995,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/pocs/stats", s.pgPOCStats)
 	mux.HandleFunc("POST /api/pocs", s.pgCreatePOC)
 	mux.HandleFunc("POST /api/pocs/run", s.pgRunPOCs)
+	mux.HandleFunc("POST /api/pocs/scan", s.pgScanPOCs)
 	mux.HandleFunc("POST /api/pocs/sync-nuclei", s.pgSyncNucleiPOCs)
 	mux.HandleFunc("GET /api/pocs/sync-nuclei", s.pgNucleiSyncStatus)
 	mux.HandleFunc("GET /api/pocs/{id}", s.pgGetPOC)
@@ -4267,6 +4268,9 @@ func (s *Server) settingsPayload() map[string]any {
 		"task_concurrency_limit":   concLimit,                        // 当前生效上限：存活 LLM × 1
 		"task_concurrency_live":    concLive,                         // 存活 LLM 明细(数量/容量/冷却中)
 		"scan_concurrency_limit":   s.scanMgr.scanConcurrencyLimit(), // 扫描专用并发上限(默认 8，不占 LLM 任务槽)
+		"poc_run_concurrency":      s.pocRunConcurrency(),            // 纯 POC 漏扫队列并发(默认 4，目标不设上限)
+		"tasks_per_llm":            s.tasksPerLLMDefault(),           // 每个存活 LLM 供几个任务(默认 1)
+		"llm_task_capacity":        s.profileTaskCapacities(),        // 按配置覆盖的容量表 {"<profile_id>": n}
 		// 隧道/代理并发预算(F6)：同一条隧道上同时允许几个重任务，以及隧道内单次运行的
 		// 并发上限。默认开——一条 chisel/ssh 通道被 200 个并发拨号塞爆之后，报出来的
 		// 「端口不开 / POC 不命中」已经不是目标的结论，而是通道的结论。
@@ -4372,6 +4376,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		ConcurrencyEnabled *bool `json:"task_concurrency_enabled"`
 		ConcurrencyLimit   *int  `json:"task_concurrency_limit"`
 		ScanConcurrency    *int  `json:"scan_concurrency_limit"`
+		PocRunConcurrency  *int  `json:"poc_run_concurrency"` // 纯 POC 漏扫队列并发（默认 4）
+		TasksPerLLM        *int  `json:"tasks_per_llm"`       // 每个存活 LLM 供几个任务（默认 1，1–16）
+		// 按配置覆盖的容量表：{"12":4,"14":4}；缺省或非法项回落 tasks_per_llm。
+		LLMTaskCapacity map[string]int `json:"llm_task_capacity"`
 		// 隧道/代理并发预算(F6)：同一条隧道上同时允许几个重任务、隧道内单次运行的并发上限。
 		// 超限的任务留在队列里等待并写明原因，不失败。
 		TunnelConcurrencyEnabled *bool `json:"tunnel_concurrency_enabled"`
@@ -4493,6 +4501,52 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.scanMgr != nil {
 			s.scanMgr.wakeup()
+		}
+	}
+
+	if req.PocRunConcurrency != nil {
+		n := *req.PocRunConcurrency
+		if n < 1 || n > 32 {
+			writeErr(w, 400, "poc_run_concurrency 需在 1–32 之间")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingPocRunConcurrency, strconv.Itoa(n)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if s.scanMgr != nil {
+			s.scanMgr.wakeup()
+		}
+	}
+
+	if req.TasksPerLLM != nil {
+		n := *req.TasksPerLLM
+		if n < 1 || n > maxTasksPerLiveLLM {
+			writeErr(w, 400, "tasks_per_llm 需在 1–16 之间")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingTasksPerLLM, strconv.Itoa(n)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+
+	if req.LLMTaskCapacity != nil {
+		// 只接受正整数；非法项直接拒绝而不是静默丢弃——容量口径被悄悄改小，
+		// 表现是「任务莫名排队」，比一次 400 难查得多。
+		clean := map[string]int{}
+		for k, v := range req.LLMTaskCapacity {
+			id, err := strconv.ParseInt(strings.TrimSpace(k), 10, 64)
+			if err != nil || id <= 0 || v < 1 || v > maxTasksPerLiveLLM {
+				writeErr(w, 400, "llm_task_capacity 需为 {\"<配置ID>\": 1..16}")
+				return
+			}
+			clean[strconv.FormatInt(id, 10)] = v
+		}
+		raw, _ := json.Marshal(clean)
+		if err := s.m.pg.SetSetting(settingLLMTaskCapacity, string(raw)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
 		}
 	}
 

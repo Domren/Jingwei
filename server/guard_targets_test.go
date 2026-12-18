@@ -134,13 +134,15 @@ func TestScanCreateAllowsTargetOutsideAuthorization(t *testing.T) {
 	if rec.Code != 201 {
 		t.Fatalf("任务即授权：不在授权清单内的目标也应创建成功（201 Created），实际 %d %s", rec.Code, rec.Body.String())
 	}
-	// 两阶段流水线：1 个目标落 2 条（指纹 discover + POC 等待），两条都应在。
+	// 两阶段流水线：1 个目标落 1 个父任务（汇总，不进队列）+ 2 条子任务
+	// （指纹 discover + POC 等待），子任务两条都应在。
 	var n int
-	if err := pg.QueryRow(`SELECT count(*) FROM scan_tasks WHERE id > $1`, beforeID).Scan(&n); err != nil || n != 2 {
-		t.Fatalf("两阶段任务应落库（err=%v，n=%d，期望 2 条 discover+poc）", err, n)
+	if err := pg.QueryRow(`SELECT count(*) FROM scan_tasks WHERE id > $1`, beforeID).Scan(&n); err != nil || n != 3 {
+		t.Fatalf("父子任务应落库（err=%v，n=%d，期望 1 父 + 2 子）", err, n)
 	}
 	var phases string
-	if err := pg.QueryRow(`SELECT string_agg(phase, ',' ORDER BY phase) FROM scan_tasks WHERE id > $1`, beforeID).Scan(&phases); err != nil {
+	if err := pg.QueryRow(`SELECT string_agg(phase, ',' ORDER BY phase) FROM scan_tasks
+		WHERE id > $1 AND NOT is_group`, beforeID).Scan(&phases); err != nil {
 		t.Fatalf("读 phase 失败: %v", err)
 	}
 	if phases != "discover,poc" {

@@ -1,14 +1,27 @@
 package server
 
 import (
+	"encoding/json"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
-// tasksPerLiveLLM 是并发口径：一个「存活」的 LLM 配置供 1 个任务同时跑。
-// 用户口径（2026-12-16）：每个 LLM 配 1 个任务；LLM 失效 → 它的 1 个槽消失，任务排队；
-// LLM 恢复 → 该配置重新贡献 1 个槽，排队的任务按 FIFO 自动补位。
-const tasksPerLiveLLM = 1
+// 并发口径：每个「存活」的 LLM 配置供 N 个任务同时跑。
+//
+// 默认 N=1（2026-12-16 口径）；2026-12-18 起改为可配置：
+//   - tasks_per_llm      全局默认（1..16）
+//   - llm_task_capacity  按配置覆盖，JSON 形如 {"12":4,"14":4}（1..16）
+//
+// 容量 = Σ(每个存活配置的容量)。DSH 这类高配额通道可以单独给 4，
+// 其余中转站仍按 1 算，总上限随之抬高。
+const (
+	defaultTasksPerLiveLLM = 1
+	maxTasksPerLiveLLM     = 16
+	settingTasksPerLLM     = "tasks_per_llm"
+	settingLLMTaskCapacity = "llm_task_capacity"
+)
 
 // liveCapCacheTTL 是存活 LLM 计数的缓存时间。调度器每 5 秒对账一次，这里取 2 秒：
 // 既避免每次准入都查库 + 遍历 provider 缓存，又能让「LLM 挂掉/恢复」在半步 tick 内生效。
@@ -22,7 +35,59 @@ type liveCapCache struct {
 	hits int
 }
 
-// liveLLMCapacity 返回当前应允许同时运行的任务数 = 存活 LLM 数 × tasksPerLiveLLM。
+// tasksPerLLMDefault 读全局默认「每 LLM 任务数」，越界值一律收敛到 1..16。
+func (s *Server) tasksPerLLMDefault() int {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return defaultTasksPerLiveLLM
+	}
+	if v, ok, _ := s.m.pg.GetSetting(settingTasksPerLLM); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 1 {
+			if n > maxTasksPerLiveLLM {
+				n = maxTasksPerLiveLLM
+			}
+			return n
+		}
+	}
+	return defaultTasksPerLiveLLM
+}
+
+// profileTaskCapacities 读按配置覆盖的容量表。解析失败按空表处理：
+// 容量口径坏掉时退回默认，而不是让整个调度停摆。
+func (s *Server) profileTaskCapacities() map[int64]int {
+	out := map[int64]int{}
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return out
+	}
+	raw, ok, _ := s.m.pg.GetSetting(settingLLMTaskCapacity)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return out
+	}
+	var parsed map[string]int
+	if json.Unmarshal([]byte(raw), &parsed) != nil {
+		return out
+	}
+	for k, v := range parsed {
+		id, err := strconv.ParseInt(strings.TrimSpace(k), 10, 64)
+		if err != nil || id <= 0 || v < 1 {
+			continue
+		}
+		if v > maxTasksPerLiveLLM {
+			v = maxTasksPerLiveLLM
+		}
+		out[id] = v
+	}
+	return out
+}
+
+// profileCapacity 给出某个配置此刻供几个任务：覆盖表优先，否则用全局默认。
+func profileCapacity(id int64, overrides map[int64]int, def int) int {
+	if n, ok := overrides[id]; ok && n >= 1 {
+		return n
+	}
+	return def
+}
+
+// liveLLMCapacity 返回当前应允许同时运行的任务数 = Σ(每个存活配置的容量)。
 //
 // 「存活」的定义（三者同时满足）：
 //  1. 在轮询池内：有 api_key，且是激活配置或未被 pool_exclude 排除；
@@ -48,7 +113,9 @@ func (s *Server) liveLLMCapacity() (int, bool) {
 		s.liveCap.ok = false
 		return 0, false
 	}
-	live := 0
+	def := s.tasksPerLLMDefault()
+	overrides := s.profileTaskCapacities()
+	total := 0
 	for _, p := range profs {
 		if s.llmHealth != nil && s.llmHealth.IsOpen(p.ID) {
 			continue // 熔断冷却中：这段时间不作为容量
@@ -56,26 +123,33 @@ func (s *Server) liveLLMCapacity() (int, bool) {
 		if _, _, ok := s.providerForProfile(p.ID); !ok {
 			continue // profile 配置本身不可用
 		}
-		live++
+		total += profileCapacity(p.ID, overrides, def)
 	}
-	s.liveCap.val = live * tasksPerLiveLLM
+	s.liveCap.val = total
 	s.liveCap.ok = true
 	return s.liveCap.val, true
 }
 
-// liveLLMStats 给设置页/诊断用：存活数、总容量、以及当前上限的来源。
+// liveLLMStats 给设置页/诊断用：存活数、总容量、各配置容量、以及当前上限的来源。
 func (s *Server) liveLLMStats() map[string]any {
 	capN, ok := s.liveLLMCapacity()
+	def := s.tasksPerLLMDefault()
 	out := map[string]any{
-		"tasks_per_llm": tasksPerLiveLLM,
+		"tasks_per_llm": def,
 		"capacity":      capN,
 		"dynamic":       ok,
 	}
 	if s.m != nil && s.m.pg != nil {
+		overrides := s.profileTaskCapacities()
 		if profs, err := s.m.pg.PoolProfiles(); err == nil {
 			live := 0
 			down := make([]string, 0, len(profs))
+			byProfile := make(map[string]any, len(profs))
 			for _, p := range profs {
+				byProfile[strconv.FormatInt(p.ID, 10)] = map[string]any{
+					"name":     p.Name,
+					"capacity": profileCapacity(p.ID, overrides, def),
+				}
 				if s.llmHealth != nil && s.llmHealth.IsOpen(p.ID) {
 					down = append(down, p.Name)
 					continue
@@ -85,6 +159,7 @@ func (s *Server) liveLLMStats() map[string]any {
 			out["live_llms"] = live
 			out["pool_size"] = len(profs)
 			out["cooling"] = down
+			out["capacity_by_profile"] = byProfile
 		}
 	}
 	return out

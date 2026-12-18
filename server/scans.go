@@ -70,23 +70,44 @@ type scanManager struct {
 
 	mu     sync.Mutex
 	cancel map[int64]context.CancelFunc
-	active int // 当前在跑的扫描任务数（与 LLM 任务槽无关）
+	// active 按队列分类计数：自动化漏扫/测绘/指纹（scan）与纯 POC 漏扫（poc_run）
+	// 各用各的名额，前者默认 8、后者默认 4，互不挤占。
+	active map[string]int
 }
 
 func newScanManager(s *Server) *scanManager {
 	return &scanManager{
-		parallelSem: make(chan struct{}, 32), s: s, wake: make(chan struct{}, 1), cancel: map[int64]context.CancelFunc{}}
+		parallelSem: make(chan struct{}, 32), s: s, wake: make(chan struct{}, 1),
+		cancel: map[int64]context.CancelFunc{}, active: map[string]int{}}
 }
 
-const settingScanConcurrency = "scan_concurrency_limit"
+const (
+	settingScanConcurrency   = "scan_concurrency_limit"
+	settingPocRunConcurrency = "poc_run_concurrency"
+	// defaultPocRunConcurrency 是纯 POC 漏扫队列的默认并发：一个任务里目标不设上限，
+	// 由队列按 4 个名额慢慢排队，一个跑完再放下一个。
+	defaultPocRunConcurrency = 4
+)
+
+// scanQueueClasses 是调度器轮询的队列分类，顺序即优先级（同轮内先放自动化漏扫）。
+var scanQueueClasses = []string{"scan", db.ScanQueueClassPocRun}
 
 // scanConcurrencyLimit 返回扫描专用并发上限（与 task_concurrency_limit 完全独立）。
 func (m *scanManager) scanConcurrencyLimit() int {
-	limit := maxParallelScans
+	return m.concurrencyLimit(settingScanConcurrency, maxParallelScans)
+}
+
+// pocRunConcurrencyLimit 返回纯 POC 漏扫队列的并发上限（默认 4，可在设置里调）。
+func (m *scanManager) pocRunConcurrencyLimit() int {
+	return m.concurrencyLimit(settingPocRunConcurrency, defaultPocRunConcurrency)
+}
+
+func (m *scanManager) concurrencyLimit(setting string, fallback int) int {
+	limit := fallback
 	if m == nil || m.s == nil || m.s.m == nil || m.s.m.pg == nil {
 		return limit
 	}
-	if v, ok, _ := m.s.m.pg.GetSetting(settingScanConcurrency); ok {
+	if v, ok, _ := m.s.m.pg.GetSetting(setting); ok {
 		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 1 && n <= 32 {
 			limit = n
 		}
@@ -94,20 +115,34 @@ func (m *scanManager) scanConcurrencyLimit() int {
 	return limit
 }
 
-func (m *scanManager) acquireSlot(limit int) bool {
+// classLimit 给出某一类队列此刻允许的在跑任务数。
+func (m *scanManager) classLimit(class string) int {
+	if class == db.ScanQueueClassPocRun {
+		return m.pocRunConcurrencyLimit()
+	}
+	return m.scanConcurrencyLimit()
+}
+
+func (m *scanManager) acquireSlot(class string, limit int) bool {
+	if class == "" {
+		class = "scan"
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.active >= limit {
+	if m.active[class] >= limit {
 		return false
 	}
-	m.active++
+	m.active[class]++
 	return true
 }
 
-func (m *scanManager) releaseSlot() {
+func (m *scanManager) releaseSlot(class string) {
+	if class == "" {
+		class = "scan"
+	}
 	m.mu.Lock()
-	if m.active > 0 {
-		m.active--
+	if m.active[class] > 0 {
+		m.active[class]--
 	}
 	m.mu.Unlock()
 }
@@ -141,29 +176,39 @@ func (m *scanManager) loop(ctx context.Context) {
 		// 批量漏扫一次会建上百个扫描任务，串行跑不完（126 批 × 每批十几分钟）。
 		// 改为并行：把队列里现在能认领的任务全部发出，同时最多 maxParallelScans
 		// 个在跑，其余等名额。直连任务不走隧道名额，这里就是唯一的并发闸。
-		limit := m.scanConcurrencyLimit()
+		// 2026-12-18：按队列分类各自限流——自动化漏扫与纯 POC 漏扫互不挤占。
 		for {
-			// S4：扫描用自己独立的名额计数，不再经历 LLM 任务槽；
-			// 上限可通过设置 scan_concurrency_limit 调整（1..32，默认 8）。
-			if !m.acquireSlot(limit) {
+			claimed := 0
+			for _, class := range scanQueueClasses {
+				limit := m.classLimit(class)
+				for {
+					// S4：扫描用自己独立的名额计数，不再经历 LLM 任务槽；
+					// 上限可通过设置调整（scan_concurrency_limit / poc_run_concurrency，1..32）。
+					if !m.acquireSlot(class, limit) {
+						break
+					}
+					task, budget, err := m.claimNext(class)
+					if err != nil {
+						m.releaseSlot(class)
+						log.Printf("[scan] claim queued task: %v", err)
+						break
+					}
+					if task == nil {
+						m.releaseSlot(class)
+						break
+					}
+					claimed++
+					m.parallelSem <- struct{}{}
+					go func(t *db.ScanTask, b proxyBudget, cls string) {
+						defer func() { <-m.parallelSem }()
+						defer m.releaseSlot(cls)
+						m.run(ctx, t, b)
+					}(task, budget, class)
+				}
+			}
+			if claimed == 0 {
 				break
 			}
-			task, budget, err := m.claimNext()
-			if err != nil {
-				m.releaseSlot()
-				log.Printf("[scan] claim queued task: %v", err)
-				break
-			}
-			if task == nil {
-				m.releaseSlot()
-				break
-			}
-			m.parallelSem <- struct{}{}
-			go func(t *db.ScanTask, b proxyBudget) {
-				defer func() { <-m.parallelSem }()
-				defer m.releaseSlot()
-				m.run(ctx, t, b)
-			}(task, budget)
 		}
 		select {
 		case <-ctx.Done():
@@ -176,9 +221,17 @@ func (m *scanManager) loop(ctx context.Context) {
 
 // claimNext 按 FIFO 取下一个「现在能跑」的扫描。走隧道/代理的还要看那条通道有没有
 // 剩余名额：满了就把它留在队列里并写明原因，而不是失败的、也不是把整条队列堵住
-// ——后面排着的直连任务照样开工。
-func (m *scanManager) claimNext() (*db.ScanTask, proxyBudget, error) {
-	queued, err := m.s.m.pg.QueuedScanProxies(0)
+// ——后面排着的直连任务照样开工。class 为空表示不限分类（测试与兜底用）。
+func (m *scanManager) claimNext(class string) (*db.ScanTask, proxyBudget, error) {
+	var (
+		queued []db.QueuedProxyTask
+		err    error
+	)
+	if strings.TrimSpace(class) == "" {
+		queued, err = m.s.m.pg.QueuedScanProxies(0)
+	} else {
+		queued, err = m.s.m.pg.QueuedScanProxiesByClass(class, 0)
+	}
 	if err != nil {
 		return nil, proxyBudget{}, err
 	}
@@ -936,6 +989,16 @@ func (r *scanRun) postProcess(p scanPlan, summary map[string]any) error {
 	if r.ctx.Err() != nil {
 		return fmt.Errorf("扫描已中断，POC 已全部跑完但深挖与专项基线未执行；请用「重跑」重新开始")
 	}
+	// 纯 POC 漏扫（poc_run 队列）的口径到「完成入库」为止：不自动排队深度利用与
+	// SQL/XSS 专项验证。一次可以排进上千个目标，再自动派生深挖任务会把资源打满，
+	// 而用户此刻要的只是「这批 POC 在这些目标上命中了什么」。需要深挖时从发现页发起。
+	if !r.autoPostProcessEnabled() {
+		r.logf("finalize", "纯 POC 漏扫任务：命中已入库，不自动排队深度利用/专项验证")
+		if err := r.pg.SetScanPlanPhase(r.task.ID, scanPhaseDone); err != nil {
+			return fmt.Errorf("收尾阶段写回扫描计划失败: %w", err)
+		}
+		return nil
+	}
 	hits, findingIDs, err := r.restorePOCHits(p)
 	if err != nil {
 		return fmt.Errorf("恢复 POC 命中失败（无法安排深挖）: %w", err)
@@ -947,6 +1010,15 @@ func (r *scanRun) postProcess(p scanPlan, summary map[string]any) error {
 		return fmt.Errorf("收尾阶段写回扫描计划失败: %w", err)
 	}
 	return nil
+}
+
+// autoPostProcessEnabled 决定这条任务跑完 POC 后要不要自动派生深度利用/专项验证。
+// 自动化漏扫与两阶段流水线保持原行为；纯 POC 漏扫队列不做。
+func (r *scanRun) autoPostProcessEnabled() bool {
+	if r == nil || r.task == nil {
+		return true
+	}
+	return r.task.QueueClass != db.ScanQueueClassPocRun
 }
 
 // restorePOCHits 把本轮 POC 阶段写进库的命中还原成执行器要用的类型化结果，并按同样的
@@ -1080,9 +1152,52 @@ func (r *scanRun) executeDirectPOC(targets []scanner.Target, summary map[string]
 	r.logf("scan", "开始 nuclei 扫描：%d 个 POC × %d 个目标（并发 %d，限速 %d/s）",
 		len(templates), len(parsed), nucConc, nucRate)
 	r.setProgress("scan", map[string]any{"templates": len(templates), "targets": len(parsed), "shards": shardCounters(shards)})
-	assets := newScanAssetIndex()
+	// 2026-12-18：纯 POC 模式也登记并关联资产——否则命中只落成没有资产的发现，
+	// 报告与资产台账对不上，「目标 → 测绘 → 指纹 → POC → 漏扫 → 入库」这条链就断在这里。
+	assets, linked := r.registerDirectPOCAssets(services)
+	summary["assets"] = linked
 	st := r.runNucleiStaged(runs, shards, assets)
 	return r.finishStaged(plan, st, summary, 0)
+}
+
+// registerDirectPOCAssets 把轻量探测到的 Web 服务登记为资产并关联到本任务，
+// 同时建立命中归属索引：命中 findings 因此能挂到具体资产上。
+func (r *scanRun) registerDirectPOCAssets(services []scanner.WebService) (*scanAssetIndex, int) {
+	idx := newScanAssetIndex()
+	linked := 0
+	for _, svc := range services {
+		status := svc.StatusCode
+		length := svc.ContentLength
+		id, err := r.pg.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
+			URL:           svc.URL,
+			Technologies:  svc.Technologies,
+			StatusCode:    &status,
+			ContentLength: &length,
+			PageTitle:     svc.Title,
+			IP:            svc.IP,
+		})
+		if err != nil {
+			r.logf("discover", "写入 Web 资产失败 %s: %v", svc.URL, err)
+			continue
+		}
+		idx.addService(svc.URL, id)
+		note := ""
+		if svc.Server != "" {
+			note = "Server: " + svc.Server
+		}
+		if err := r.pg.AddScanTaskAsset(r.task.ID, db.ScanTaskAsset{
+			AssetID: id, AssetType: "service", Host: svc.Host, URL: svc.URL, Note: note,
+			StatusCode: &status, PageTitle: svc.Title, Technologies: svc.Technologies,
+		}); err != nil {
+			r.logf("discover", "关联 Web 资产失败 %s: %v", svc.URL, err)
+			continue
+		}
+		linked++
+	}
+	if linked > 0 {
+		r.logf("discover", "纯 POC 模式登记并关联 %d 个 Web 资产", linked)
+	}
+	return idx, linked
 }
 
 func (r *scanRun) executeResume(summary map[string]any) (status, stage, errMsg string, out map[string]any) {
@@ -2763,6 +2878,9 @@ func (s *Server) createScanTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
+	// 队列分类由入口决定，不接受请求体覆盖：否则任何调用方都能把任务塞进
+	// 并发更宽的队列（或挤掉别人的名额）。纯 POC 漏扫走 POST /api/pocs/scan。
+	req.QueueClass = "scan"
 	targets, err := scanner.ParseTargets(cleanTargets(req.Targets))
 	if err != nil {
 		writeErr(w, 400, err.Error())

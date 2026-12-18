@@ -45,6 +45,7 @@ type ScanTask struct {
 	// 父子任务：父任务(is_group=true)代表一次专项扫描，子任务(parent_id>0)是执行明细。
 	ParentID   int64      `json:"parent_id,omitempty"`
 	IsGroup    bool       `json:"is_group,omitempty"`
+	QueueClass string     `json:"queue_class,omitempty"`
 	Log        string     `json:"log,omitempty"`
 	Error      string     `json:"error,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`
@@ -68,10 +69,24 @@ type ScanTaskInput struct {
 	RateLimit      int            `json:"rate_limit"`
 	Concurrency    int            `json:"concurrency"`
 	TimeoutSeconds int            `json:"timeout_seconds"`
-	Phase          string         `json:"phase,omitempty"`      // discover | poc | ""（single）
-	DependsOn      int64          `json:"depends_on,omitempty"` // POC 任务等待的指纹任务 ID
-	ParentID       int64          `json:"parent_id,omitempty"`  // 子任务归属的父任务 ID
-	IsGroup        bool           `json:"is_group,omitempty"`   // 父任务标记：汇总组，不进扫描队列
+	Phase          string         `json:"phase,omitempty"`       // discover | poc | ""（single）
+	DependsOn      int64          `json:"depends_on,omitempty"`  // POC 任务等待的指纹任务 ID
+	ParentID       int64          `json:"parent_id,omitempty"`   // 子任务归属的父任务 ID
+	IsGroup        bool           `json:"is_group,omitempty"`    // 父任务标记：汇总组，不进扫描队列
+	QueueClass     string         `json:"queue_class,omitempty"` // 队列分类：scan（默认）| poc_run
+}
+
+// ScanQueueClassPocRun 是 POC 库 / 资产页发起的纯 POC 漏扫队列：独立并发名额，
+// 默认 4（见 server.pocRunConcurrencyLimit），不与自动化漏扫互相挤占。
+const ScanQueueClassPocRun = "poc_run"
+
+// NormalizeScanQueueClass 只接受已知分类，未知值一律回落 scan：队列分类决定并发名额，
+// 让接口能写任意字符串等于给了自己一条「挤进别的队列」的路。
+func NormalizeScanQueueClass(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), ScanQueueClassPocRun) {
+		return ScanQueueClassPocRun
+	}
+	return "scan"
 }
 
 // ScanTaskAsset links one discovered asset to a scan task and keeps the
@@ -110,7 +125,8 @@ const scanTaskCols = `id, name, targets::text, mode, poc_ids::text, ports, min_s
        rate_limit, concurrency, timeout_seconds,
        status, stage, progress::text, summary::text, log, error,
        plan::text, resume_requested, created_at, started_at, finished_at,
-       phase, COALESCE(depends_on,0), COALESCE(poc_task_id,0), COALESCE(parent_id,0), is_group`
+       phase, COALESCE(depends_on,0), COALESCE(poc_task_id,0), COALESCE(parent_id,0), is_group,
+       COALESCE(queue_class,'scan')`
 
 func scanOneScanTask(row interface{ Scan(...any) error }) (*ScanTask, error) {
 	var t ScanTask
@@ -120,7 +136,7 @@ func scanOneScanTask(row interface{ Scan(...any) error }) (*ScanTask, error) {
 		&t.RateLimit, &t.Concurrency, &t.TimeoutSeconds,
 		&t.Status, &t.Stage, &progressRaw, &summaryRaw, &t.Log, &t.Error,
 		&planRaw, &t.ResumeRequested, &t.CreatedAt, &t.StartedAt, &t.FinishedAt,
-		&t.Phase, &t.DependsOn, &t.PocTaskID, &t.ParentID, &t.IsGroup); err != nil {
+		&t.Phase, &t.DependsOn, &t.PocTaskID, &t.ParentID, &t.IsGroup, &t.QueueClass); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(targetsRaw), &t.Targets)
@@ -153,6 +169,9 @@ func scanOneScanTask(row interface{ Scan(...any) error }) (*ScanTask, error) {
 	}
 	if t.Summary == nil {
 		t.Summary = map[string]any{}
+	}
+	if strings.TrimSpace(t.QueueClass) == "" {
+		t.QueueClass = "scan"
 	}
 	return &t, nil
 }
@@ -196,15 +215,16 @@ func (d *DB) CreateScanTask(in ScanTaskInput) (*ScanTask, error) {
 	row := d.QueryRow(`
 INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
                        create_findings, webshell_inject, webshell_params, proxy,
-                       rate_limit, concurrency, timeout_seconds, phase, depends_on, parent_id, is_group)
-VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18)
+                       rate_limit, concurrency, timeout_seconds, phase, depends_on, parent_id, is_group, queue_class)
+VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19)
 RETURNING `+scanTaskCols,
 		strings.TrimSpace(in.Name), jsonStringArray(in.Targets), in.Mode, jsonInt64Array(in.POCIDs),
 		in.Ports, in.MinSeverity, in.Fingerprint, in.CreateFindings,
 		in.WebshellInject, jsonObject(in.WebshellParams), strings.TrimSpace(in.Proxy),
 		in.RateLimit, in.Concurrency, in.TimeoutSeconds, in.Phase,
 		sql.NullInt64{Int64: in.DependsOn, Valid: in.DependsOn > 0},
-		sql.NullInt64{Int64: in.ParentID, Valid: in.ParentID > 0}, in.IsGroup)
+		sql.NullInt64{Int64: in.ParentID, Valid: in.ParentID > 0}, in.IsGroup,
+		NormalizeScanQueueClass(in.QueueClass))
 	return scanOneScanTask(row)
 }
 
@@ -324,6 +344,8 @@ func (d *DB) GetScanTask(id int64) (*ScanTask, error) {
 type QueuedProxyTask struct {
 	ID    int64
 	Proxy string
+	// QueueClass 决定这条任务占用哪一组并发名额（scan / poc_run）。老数据为空即 scan。
+	QueueClass string
 }
 
 func (d *DB) QueuedScanProxies(limit int) ([]QueuedProxyTask, error) {
@@ -331,7 +353,8 @@ func (d *DB) QueuedScanProxies(limit int) ([]QueuedProxyTask, error) {
 		limit = 200
 	}
 	// 父任务(is_group)只是汇总节点，不进扫描队列；只有真实子任务/普通任务才被执行。
-	rows, err := d.Query(`SELECT id, proxy FROM scan_tasks WHERE status='queued' AND NOT is_group ORDER BY id LIMIT $1`, limit)
+	rows, err := d.Query(`SELECT id, proxy, COALESCE(queue_class,'scan') FROM scan_tasks
+WHERE status='queued' AND NOT is_group ORDER BY id LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -339,7 +362,32 @@ func (d *DB) QueuedScanProxies(limit int) ([]QueuedProxyTask, error) {
 	out := []QueuedProxyTask{}
 	for rows.Next() {
 		var q QueuedProxyTask
-		if err := rows.Scan(&q.ID, &q.Proxy); err != nil {
+		if err := rows.Scan(&q.ID, &q.Proxy, &q.QueueClass); err != nil {
+			return nil, err
+		}
+		out = append(out, q)
+	}
+	return out, rows.Err()
+}
+
+// QueuedScanProxiesByClass 只列某一类队列的排队任务（FIFO）。分类查询是必须的：
+// POC 漏扫可以一次性排进上千个目标，若沿用「取前 200 条再逐条判断」的口径，
+// 排在后面的另一类任务会被前面那批占满名额的任务挡住，永远轮不到。
+func (d *DB) QueuedScanProxiesByClass(class string, limit int) ([]QueuedProxyTask, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 200
+	}
+	rows, err := d.Query(`SELECT id, proxy, COALESCE(queue_class,'scan') FROM scan_tasks
+WHERE status='queued' AND NOT is_group AND COALESCE(queue_class,'scan')=$1
+ORDER BY id LIMIT $2`, NormalizeScanQueueClass(class), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []QueuedProxyTask{}
+	for rows.Next() {
+		var q QueuedProxyTask
+		if err := rows.Scan(&q.ID, &q.Proxy, &q.QueueClass); err != nil {
 			return nil, err
 		}
 		out = append(out, q)
@@ -378,16 +426,16 @@ func (d *DB) CreateScanTaskPOC(in ScanTaskInput, planJSON string, summary map[st
 INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
                        create_findings, webshell_inject, webshell_params, proxy,
                        rate_limit, concurrency, timeout_seconds, phase, depends_on,
-                       plan, resume_requested, summary, status, stage)
+                       plan, resume_requested, summary, status, stage, queue_class)
 VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14,
-        'poc', $15, $16::jsonb, true, $17::jsonb, 'queued', 'queued')
+        'poc', $15, $16::jsonb, true, $17::jsonb, 'queued', 'queued', $18)
 RETURNING `+scanTaskCols,
 		strings.TrimSpace(in.Name), jsonStringArray(in.Targets), in.Mode, jsonInt64Array(in.POCIDs),
 		in.Ports, in.MinSeverity, in.Fingerprint, in.CreateFindings,
 		in.WebshellInject, jsonObject(in.WebshellParams), strings.TrimSpace(in.Proxy),
 		in.RateLimit, in.Concurrency, in.TimeoutSeconds,
 		sql.NullInt64{Int64: in.DependsOn, Valid: in.DependsOn > 0},
-		planJSON, jsonObject(summary))
+		planJSON, jsonObject(summary), NormalizeScanQueueClass(in.QueueClass))
 	return scanOneScanTask(row)
 }
 
@@ -406,15 +454,16 @@ func (d *DB) CreateScanTaskDirectPOC(in ScanTaskInput) (*ScanTask, error) {
 	row := d.QueryRow(`
 INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
                        create_findings, webshell_inject, webshell_params, proxy,
-                       rate_limit, concurrency, timeout_seconds, phase, status, stage, parent_id, is_group)
+                       rate_limit, concurrency, timeout_seconds, phase, status, stage, parent_id, is_group, queue_class)
 VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14,
-        'poc', 'queued', 'queued', $15, $16)
+        'poc', 'queued', 'queued', $15, $16, $17)
 RETURNING `+scanTaskCols,
 		strings.TrimSpace(in.Name), jsonStringArray(in.Targets), in.Mode, jsonInt64Array(in.POCIDs),
 		in.Ports, in.MinSeverity, in.Fingerprint, in.CreateFindings,
 		in.WebshellInject, jsonObject(in.WebshellParams), strings.TrimSpace(in.Proxy),
 		in.RateLimit, in.Concurrency, in.TimeoutSeconds,
-		sql.NullInt64{Int64: in.ParentID, Valid: in.ParentID > 0}, in.IsGroup)
+		sql.NullInt64{Int64: in.ParentID, Valid: in.ParentID > 0}, in.IsGroup,
+		NormalizeScanQueueClass(in.QueueClass))
 	return scanOneScanTask(row)
 }
 
@@ -433,15 +482,16 @@ func (d *DB) CreateScanTaskBlocked(in ScanTaskInput) (*ScanTask, error) {
 	row := d.QueryRow(`
 INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
                        create_findings, webshell_inject, webshell_params, proxy,
-                       rate_limit, concurrency, timeout_seconds, phase, depends_on, status, stage, parent_id, is_group)
-VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, 'blocked', 'blocked', $17, $18)
+                       rate_limit, concurrency, timeout_seconds, phase, depends_on, status, stage, parent_id, is_group, queue_class)
+VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, 'blocked', 'blocked', $17, $18, $19)
 RETURNING `+scanTaskCols,
 		strings.TrimSpace(in.Name), jsonStringArray(in.Targets), in.Mode, jsonInt64Array(in.POCIDs),
 		in.Ports, in.MinSeverity, in.Fingerprint, in.CreateFindings,
 		in.WebshellInject, jsonObject(in.WebshellParams), strings.TrimSpace(in.Proxy),
 		in.RateLimit, in.Concurrency, in.TimeoutSeconds, in.Phase,
 		sql.NullInt64{Int64: in.DependsOn, Valid: in.DependsOn > 0},
-		sql.NullInt64{Int64: in.ParentID, Valid: in.ParentID > 0}, in.IsGroup)
+		sql.NullInt64{Int64: in.ParentID, Valid: in.ParentID > 0}, in.IsGroup,
+		NormalizeScanQueueClass(in.QueueClass))
 	return scanOneScanTask(row)
 }
 
@@ -485,9 +535,9 @@ func (d *DB) CreatePocTaskForDiscover(discover *ScanTask) (*ScanTask, error) {
 	row := d.QueryRow(`
 INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
                        create_findings, webshell_inject, webshell_params, proxy,
-                       rate_limit, concurrency, timeout_seconds, phase, plan, resume_requested, parent_id)
+                       rate_limit, concurrency, timeout_seconds, phase, plan, resume_requested, parent_id, queue_class)
 VALUES ($1, $2::jsonb, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14,
-        'poc', $15::jsonb, true, $16)
+        'poc', $15::jsonb, true, $16, $17)
 RETURNING `+scanTaskCols,
 		discover.Name+" · POC", jsonStringArray(discover.Targets), discover.Mode,
 		jsonInt64Array(discover.POCIDs), discover.Ports, discover.MinSeverity,
@@ -495,7 +545,8 @@ RETURNING `+scanTaskCols,
 		jsonObject(discover.WebshellParams), discover.Proxy,
 		discover.RateLimit, discover.Concurrency, discover.TimeoutSeconds,
 		jsonObject(map[string]any{"plan": discover.Plan, "summary": discover.Summary}),
-		sql.NullInt64{Int64: discover.ParentID, Valid: discover.ParentID > 0})
+		sql.NullInt64{Int64: discover.ParentID, Valid: discover.ParentID > 0},
+		NormalizeScanQueueClass(discover.QueueClass))
 	return scanOneScanTask(row)
 }
 

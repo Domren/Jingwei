@@ -205,6 +205,28 @@ var (
 	reCvePocVectorAu = regexp.MustCompile(`Au:([NSM])`)
 )
 
+// parseNVDTime 兼容 NVD 的两种时间写法：带时区偏移（增量 API 的部分版本）
+// 与不带时区的本地时间（年度 feed / 增量 API 常见，如 2026-12-01T10:15:00.000）。
+// 之前只按 RFC3339 解析，导致 published_at 全量为空、年度分布与优先级加权失效。
+func parseNVDTime(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	layouts := []string{
+		time.RFC3339,
+		"2006-01-02T15:04:05.000Z07:00",
+		"2006-01-02T15:04:05.000",
+		"2006-01-02T15:04:05",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
 func (s *Server) cvePocItemToIntel(it nvdItem, cfg cvePocSettings) *db.CVEIntel {
 	c := it.CVE
 	if c.ID == "" {
@@ -257,7 +279,7 @@ func (s *Server) cvePocItemToIntel(it nvdItem, cfg cvePocSettings) *db.CVEIntel 
 			out.Refs = append(out.Refs, r.URL)
 		}
 	}
-	if t, err := time.Parse(time.RFC3339, c.Published); err == nil {
+	if t, ok := parseNVDTime(c.Published); ok {
 		out.PublishedAt = &t
 	}
 	lowAC := out.AttackComplexity == "L"
@@ -412,13 +434,22 @@ type ghRepo struct {
 var reGhRepoName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$`)
 
 // cvePocSearchRepos 用多个关键词搜候选仓库（按 star 降序、去重），最多返回 max 个。
+//
+// 未带 token 时搜索 API 只有 10 次/分钟：三个关键词连发必然撞限流，
+// 所以无 token 只用「 poc」一个关键词并拉长间隔；有 token 才三词全用。
 func (s *Server) cvePocSearchRepos(ctx context.Context, cveID string, max int) ([]string, error) {
 	if max <= 0 {
 		max = 3
 	}
+	keywords := []string{" nuclei", " poc", " exploit"}
+	gap := 2 * time.Second
+	if s.cvePocGitHubToken() == "" {
+		keywords = []string{" poc"}
+		gap = 7 * time.Second // 10 次/分钟，留出余量
+	}
 	seen := map[string]bool{}
 	var repos []string
-	for _, kw := range []string{" nuclei", " poc", " exploit"} {
+	for _, kw := range keywords {
 		q := cveID + kw
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 			cvePocGitHubSearch+"?q="+urlQueryEscape(q)+"&sort=stars&order=desc&per_page=5", nil)
@@ -460,7 +491,7 @@ func (s *Server) cvePocSearchRepos(ctx context.Context, cveID string, max int) (
 				return repos, nil
 			}
 		}
-		time.Sleep(2 * time.Second) // 搜索 API 限速
+		time.Sleep(gap) // 搜索 API 限速
 	}
 	return repos, nil
 }
@@ -483,7 +514,7 @@ func urlQueryEscape(s string) string {
 }
 
 // cvePocHarvestRepo 下载仓库压缩包并把里面的 POC 转成 nuclei 模板。
-func (s *Server) cvePocHarvestRepo(ctx context.Context, repo, cveID string) (int, error) {
+func (s *Server) cvePocHarvestRepo(ctx context.Context, repo string, meta cvePocMeta) (int, error) {
 	var lastErr error
 	for _, branch := range []string{"main", "master"} {
 		url := cvePocCodeload + repo + "/tar.gz/refs/heads/" + branch
@@ -501,7 +532,7 @@ func (s *Server) cvePocHarvestRepo(ctx context.Context, repo, cveID string) (int
 			lastErr = fmt.Errorf("下载仓库 HTTP %d", resp.StatusCode)
 			continue
 		}
-		n, err := s.cvePocExtractTemplates(ctx, resp.Body, repo, cveID)
+		n, err := s.cvePocExtractTemplates(ctx, resp.Body, repo, meta)
 		_ = resp.Body.Close()
 		return n, err
 	}
@@ -511,7 +542,7 @@ func (s *Server) cvePocHarvestRepo(ctx context.Context, repo, cveID string) (int
 	return 0, lastErr
 }
 
-func (s *Server) cvePocExtractTemplates(ctx context.Context, body io.Reader, repo, cveID string) (int, error) {
+func (s *Server) cvePocExtractTemplates(ctx context.Context, body io.Reader, repo string, meta cvePocMeta) (int, error) {
 	gz, err := gzip.NewReader(io.LimitReader(body, cvePocMaxRepoBytes))
 	if err != nil {
 		return 0, err
@@ -550,30 +581,37 @@ func (s *Server) cvePocExtractTemplates(ctx context.Context, body io.Reader, rep
 		considered++
 		sourceURL := "https://github.com/" + repo + "/blob/HEAD/" + path.Base(hdr.Name)
 		var candidates [][]byte
+		var formats []string
 		switch {
 		case strings.HasSuffix(name, ".md"):
-			candidates = cvePocFromMarkdown(content, cveID)
+			for _, b := range cvePocFromMarkdown(content, meta.CVEID) {
+				candidates = append(candidates, b)
+				formats = append(formats, "markdown")
+			}
 		default:
 			head := string(content[:min(len(content), 6000)])
 			switch {
 			case strings.Contains(head, "rules:") && !strings.Contains(head, "http:"):
-				if b, ok := cvePocFromXray(content, cveID); ok {
+				if b, ok := cvePocFromXray(content, meta.CVEID); ok {
 					candidates = append(candidates, b)
+					formats = append(formats, "xray")
 				}
-				if b, ok := cvePocFromAfrog(content, cveID); ok {
+				if b, ok := cvePocFromAfrog(content, meta.CVEID); ok {
 					candidates = append(candidates, b)
+					formats = append(formats, "afrog")
 				}
 			default:
 				candidates = append(candidates, content) // 原生 nuclei 模板
+				formats = append(formats, "nuclei")
 			}
 		}
-		for _, cand := range candidates {
+		for i, cand := range candidates {
 			if imported >= cvePocMaxTemplatesCVE {
-				log.Printf("[cve-poc] %s 仓库 %s 已达单 CVE 模板上限 %d", cveID, repo, cvePocMaxTemplatesCVE)
+				log.Printf("[cve-poc] %s 仓库 %s 已达单 CVE 模板上限 %d", meta.CVEID, repo, cvePocMaxTemplatesCVE)
 				return imported, nil
 			}
 			candidatesN++
-			tpl, err := pocparse.Parse(cand, cvePocID(cveID, repo+name))
+			tpl, err := pocparse.Parse(cand, cvePocID(meta.CVEID, repo+name))
 			if err != nil || tpl.Protocol == "" {
 				parseFail++
 				continue
@@ -581,11 +619,33 @@ func (s *Server) cvePocExtractTemplates(ctx context.Context, body io.Reader, rep
 			if _, err := s.m.pg.CreatePOCTemplate(tpl, cvePocTemplateSource, sourceURL); err != nil {
 				continue
 			}
+			// 归类 + 指纹：模板进了库还不够，厂商/产品/漏洞类型/指纹词要一起落，
+			// 否则指纹匹配选模板时这批 PoC 永远选不上。
+			vendor, product, category, fingerprint, confidence := cvePocClassify(meta, tpl)
+			if err := s.m.pg.UpsertPOCCatalog(db.POCCatalogEntry{
+				TemplateID:     tpl.TemplateID,
+				Name:           tpl.Name,
+				Vendor:         vendor,
+				Product:        product,
+				Category:       category,
+				Fingerprint:    fingerprint,
+				Tags:           tpl.Tags,
+				CVEID:          meta.CVEID,
+				Severity:       tpl.Severity,
+				SourceRepo:     repo,
+				SourceURL:      sourceURL,
+				OriginalFormat: formats[i],
+				Confidence:     confidence,
+				Enabled:        true,
+				Note:           "CVE PoC 自动采集",
+			}); err != nil {
+				log.Printf("[cve-poc] %s 目录元数据写入失败（模板已入库）：%v", meta.CVEID, err)
+			}
 			imported++
 		}
 	}
 	log.Printf("[cve-poc] %s 仓库 %s：条目 %d，候选文件 %d，候选模板 %d，解析失败 %d，导入 %d",
-		cveID, repo, entries, considered, candidatesN, parseFail, imported)
+		meta.CVEID, repo, entries, considered, candidatesN, parseFail, imported)
 	return imported, nil
 }
 
@@ -595,6 +655,7 @@ func (s *Server) cvePocHarvestOne(ctx context.Context, cveID string) (int, error
 	if !reCvePocIDShape.MatchString(cveID) {
 		return 0, fmt.Errorf("CVE 编号格式不对")
 	}
+	meta := s.cvePocMetaOf(cveID)
 	repos, err := s.cvePocSearchRepos(ctx, cveID, 3)
 	if err != nil && len(repos) == 0 {
 		return 0, err
@@ -607,7 +668,7 @@ func (s *Server) cvePocHarvestOne(ctx context.Context, cveID string) (int, error
 	total := 0
 	for _, repo := range repos {
 		log.Printf("[cve-poc] %s 尝试仓库 %s", cveID, repo)
-		n, err := s.cvePocHarvestRepo(ctx, repo, cveID)
+		n, err := s.cvePocHarvestRepo(ctx, repo, meta)
 		if err != nil {
 			log.Printf("[cve-poc] %s 仓库 %s 处理失败：%v", cveID, repo, err)
 		}
@@ -624,9 +685,29 @@ func (s *Server) cvePocHarvestOne(ctx context.Context, cveID string) (int, error
 	return total, nil
 }
 
+// cvePocMetaOf 取该 CVE 的描述/等级，供归类与指纹推导使用（查不到就留空）。
+func (s *Server) cvePocMetaOf(cveID string) cvePocMeta {
+	meta := cvePocMeta{CVEID: cveID}
+	items, _, err := s.m.pg.ListCVEIntel(db.CVEIntelFilter{Query: cveID, Page: 0, Size: 5})
+	if err != nil {
+		return meta
+	}
+	for _, it := range items {
+		if strings.EqualFold(it.CVEID, cveID) {
+			meta.Description = it.Description
+			meta.Severity = it.Severity
+			break
+		}
+	}
+	return meta
+}
+
 var reCvePocIDShape = regexp.MustCompile(`^CVE-\d{4}-\d{4,}$`)
 
 // cvePocHarvest 按优先级给缺 PoC 的目标 CVE 找公开 PoC 并入库。
+//
+// 限流处理：GitHub 搜索 API 未带 token 只有 10 次/分钟，撞限流不再整轮中止，
+// 而是原地等待后重试同一个 CVE——否则一千多个目标永远只能跑前几个。
 func (s *Server) cvePocHarvest(ctx context.Context, limit int) (fetched, created, skipped int, err error) {
 	cfg := s.cvePocSettings()
 	if limit <= 0 {
@@ -645,14 +726,31 @@ func (s *Server) cvePocHarvest(ctx context.Context, limit int) (fetched, created
 			return fetched, created, skipped, err
 		}
 		fetched++
-		repos, err := s.cvePocSearchRepos(ctx, it.CVEID, 3)
-		if err != nil {
-			log.Printf("[cve-poc] %s 搜索失败：%v", it.CVEID, err)
-			if strings.Contains(err.Error(), "限流") {
-				return fetched, created, skipped, err
+		meta := cvePocMeta{CVEID: it.CVEID, Description: it.Description, Severity: it.Severity}
+		var repos []string
+		for attempt := 0; attempt < 3; attempt++ {
+			repos, err = s.cvePocSearchRepos(ctx, it.CVEID, 3)
+			if err == nil {
+				break
+			}
+			log.Printf("[cve-poc] %s 搜索失败（第 %d 次）：%v", it.CVEID, attempt+1, err)
+			if !strings.Contains(err.Error(), "限流") {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return fetched, created, skipped, ctx.Err()
+			case <-time.After(70 * time.Second): // 等限流窗口过去再试
 			}
 		}
 		if len(repos) == 0 {
+			// 搜索失败时不能标记成「没有 PoC」：那会把还没查过的 CVE 永久跳过。
+			if err != nil && strings.Contains(err.Error(), "限流") {
+				log.Printf("[cve-poc] %s 仍被限流，本轮跳过（不标记）", it.CVEID)
+				skipped++
+				time.Sleep(gap)
+				continue
+			}
 			_ = s.m.pg.MarkCVEPoC(it.CVEID, "none", 0)
 			skipped++
 			time.Sleep(gap)
@@ -660,7 +758,7 @@ func (s *Server) cvePocHarvest(ctx context.Context, limit int) (fetched, created
 		}
 		n := 0
 		for _, repo := range repos {
-			got, err := s.cvePocHarvestRepo(ctx, repo, it.CVEID)
+			got, err := s.cvePocHarvestRepo(ctx, repo, meta)
 			if err != nil {
 				log.Printf("[cve-poc] %s 仓库 %s 处理失败：%v", it.CVEID, repo, err)
 			}

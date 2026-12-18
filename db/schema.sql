@@ -1752,6 +1752,11 @@ ALTER TABLE scan_tasks ADD COLUMN IF NOT EXISTS parent_id BIGINT REFERENCES scan
 ALTER TABLE scan_tasks ADD COLUMN IF NOT EXISTS is_group BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_scan_tasks_parent ON scan_tasks(parent_id, id);
 
+-- 队列分类：scan=自动化漏扫/测绘/指纹流水线，poc_run=POC 库与资产页发起的纯 POC 漏扫。
+-- 两类各自占用独立并发名额（scan_concurrency_limit / poc_run_concurrency），互不挤占。
+ALTER TABLE scan_tasks ADD COLUMN IF NOT EXISTS queue_class TEXT NOT NULL DEFAULT 'scan';
+CREATE INDEX IF NOT EXISTS idx_scan_tasks_queue_class ON scan_tasks(status, queue_class, id);
+
 CREATE TABLE IF NOT EXISTS scan_task_assets (
     scan_task_id BIGINT NOT NULL REFERENCES scan_tasks(id) ON DELETE CASCADE,
     asset_id     BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,

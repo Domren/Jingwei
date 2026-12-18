@@ -45,3 +45,63 @@ func TestDynamicConcurrencyOverride(t *testing.T) {
 		t.Fatalf("nil callback must restore static 6, got on=%v lim=%d", on, lim)
 	}
 }
+
+// 容量口径：覆盖表优先，缺省回落全局默认；非法项被丢弃而不是把整个调度带崩。
+func TestProfileCapacityOverride(t *testing.T) {
+	overrides := map[int64]int{12: 4, 14: 4}
+	if got := profileCapacity(12, overrides, 1); got != 4 {
+		t.Fatalf("DSH-1 应按覆盖值 4，得到 %d", got)
+	}
+	if got := profileCapacity(3, overrides, 1); got != 1 {
+		t.Fatalf("未覆盖的配置应回落默认 1，得到 %d", got)
+	}
+	if got := profileCapacity(12, nil, 2); got != 2 {
+		t.Fatalf("空覆盖表应回落默认 2，得到 %d", got)
+	}
+}
+
+func TestTasksPerLLMSettings(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	// 关闭必须排在清理之后：t.Cleanup 是后进先出，先注册关闭、再注册删除，
+	// 删除才会先跑（用 defer m.Close() 会把连接先关掉，清理静默失败、设置残留）。
+	t.Cleanup(func() { m.Close() })
+	s := &Server{m: m}
+	// 开跑前先清干净：这些设置是全局的，上一次跑挂掉留下的值会让「未配置」断言失真。
+	_, _ = m.pg.Exec(`DELETE FROM settings WHERE key IN ($1,$2)`, settingTasksPerLLM, settingLLMTaskCapacity)
+	t.Cleanup(func() {
+		_, _ = m.pg.Exec(`DELETE FROM settings WHERE key IN ($1,$2)`, settingTasksPerLLM, settingLLMTaskCapacity)
+	})
+
+	if got := s.tasksPerLLMDefault(); got != defaultTasksPerLiveLLM {
+		t.Fatalf("未配置时应为默认 %d，得到 %d", defaultTasksPerLiveLLM, got)
+	}
+	if err := m.pg.SetSetting(settingTasksPerLLM, "4"); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.tasksPerLLMDefault(); got != 4 {
+		t.Fatalf("应读到 4，得到 %d", got)
+	}
+	if err := m.pg.SetSetting(settingTasksPerLLM, "99"); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.tasksPerLLMDefault(); got != maxTasksPerLiveLLM {
+		t.Fatalf("越界值应收敛到 %d，得到 %d", maxTasksPerLiveLLM, got)
+	}
+
+	if err := m.pg.SetSetting(settingLLMTaskCapacity, `{"12":4,"14":4,"bad":0,"x":99}`); err != nil {
+		t.Fatal(err)
+	}
+	got := s.profileTaskCapacities()
+	if len(got) != 2 || got[12] != 4 || got[14] != 4 {
+		t.Fatalf("覆盖表解析不对：%+v", got)
+	}
+	if err := m.pg.SetSetting(settingLLMTaskCapacity, `不是 JSON`); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(s.profileTaskCapacities()); n != 0 {
+		t.Fatalf("坏配置应按空表处理，得到 %d 项", n)
+	}
+}

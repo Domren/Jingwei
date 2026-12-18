@@ -133,7 +133,7 @@ func TestScanClaimSkipsSaturatedTunnel(t *testing.T) {
 	}
 
 	// 队首是隧道任务：不能认领它，也不能因此停手——直连任务必须能开工。
-	task, claimedBudget, err := mgr.claimNext()
+	task, claimedBudget, err := mgr.claimNext("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestScanClaimSkipsSaturatedTunnel(t *testing.T) {
 	}
 
 	// 剩下的两条隧道任务：名额已满，留在队列里并写明原因。
-	if got, _, err := mgr.claimNext(); got != nil || err != nil {
+	if got, _, err := mgr.claimNext(""); got != nil || err != nil {
 		t.Fatalf("隧道满了就不该认领到任务：%+v %v", got, err)
 	}
 	for _, id := range []int64{tunnelA, tunnelB} {
@@ -170,7 +170,7 @@ func TestScanClaimSkipsSaturatedTunnel(t *testing.T) {
 	if err := s.SetTunnelConcurrency(nil, intPtr(2), nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	next, nextBudget, err := mgr.claimNext()
+	next, nextBudget, err := mgr.claimNext("")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -37,12 +37,12 @@ type POCCatalogFilter struct {
 }
 
 type POCCatalogSummary struct {
-	Total      int               `json:"total"`
-	Enabled    int               `json:"enabled"`
-	ByVendor   map[string]int    `json:"by_vendor"`
-	ByCategory map[string]int    `json:"by_category"`
-	ByFinger   map[string]int    `json:"by_fingerprint"`
-	ByConf     map[string]int    `json:"by_confidence"`
+	Total      int            `json:"total"`
+	Enabled    int            `json:"enabled"`
+	ByVendor   map[string]int `json:"by_vendor"`
+	ByCategory map[string]int `json:"by_category"`
+	ByFinger   map[string]int `json:"by_fingerprint"`
+	ByConf     map[string]int `json:"by_confidence"`
 }
 
 const pocCatalogCols = `id, template_id, name, vendor, product, category, fingerprint,
@@ -175,4 +175,34 @@ func (d *DB) UpdatePOCCatalogEnabled(templateID string, enabled bool) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// UpsertPOCCatalog 写入/更新一条目录元数据（按 template_id 唯一）。
+// CVE PoC 采集入库时同步调用：模板本身进 poc_templates，厂商/产品/归类/指纹进这里，
+// 指纹匹配选模板时才有依据。
+func (d *DB) UpsertPOCCatalog(e POCCatalogEntry) error {
+	enabled := e.Enabled
+	_, err := d.Exec(`
+INSERT INTO poc_catalog(template_id, name, vendor, product, category, fingerprint, tags,
+                        cve_id, cnvd_id, severity, source_repo, source_url, original_format,
+                        confidence, enabled, note)
+VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+ON CONFLICT (template_id) DO UPDATE SET
+    name             = EXCLUDED.name,
+    vendor           = EXCLUDED.vendor,
+    product          = EXCLUDED.product,
+    category         = EXCLUDED.category,
+    fingerprint      = EXCLUDED.fingerprint,
+    tags             = EXCLUDED.tags,
+    cve_id           = EXCLUDED.cve_id,
+    severity         = EXCLUDED.severity,
+    source_repo      = EXCLUDED.source_repo,
+    source_url       = EXCLUDED.source_url,
+    original_format  = EXCLUDED.original_format,
+    confidence       = EXCLUDED.confidence,
+    updated_at       = now()`,
+		e.TemplateID, e.Name, e.Vendor, e.Product, e.Category, e.Fingerprint,
+		encodeStringList(e.Tags), e.CVEID, e.CNVDID, e.Severity, e.SourceRepo, e.SourceURL,
+		e.OriginalFormat, e.Confidence, enabled, e.Note)
+	return err
 }

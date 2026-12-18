@@ -1553,6 +1553,24 @@ export const api = {
   deletePoc: (id: number) => del<{ deleted: number }>(`/pocs/${id}`),
   runPocs: (input: { ids: number[]; targets: string[]; timeout_seconds?: number }) =>
     post<POCRunResponse>("/pocs/run", input),
+  // 任务模式：目标不设上限，父任务 + 每目标子任务，队列默认 4 并发，结果自动入库。
+  scanPocs: (input: {
+    ids: number[];
+    targets?: string[];
+    asset_ids?: number[];
+    name?: string;
+    timeout_seconds?: number;
+    concurrency?: number;
+    rate_limit?: number;
+    proxy?: string;
+  }) =>
+    post<{
+      task: ScanTask;
+      target_count: number;
+      template_count: number;
+      concurrency: number;
+      queue_class: string;
+    }>("/pocs/scan", input),
   syncNucleiPocs: () => post<{ started: boolean }>("/pocs/sync-nuclei", {}),
   nucleiSyncStatus: () =>
     get<{
