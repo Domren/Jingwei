@@ -53,12 +53,15 @@ type DiscoverOptions struct {
 	Ports       string
 	Concurrency int
 	Timeout     time.Duration
-	// MaxProbes caps HTTP probe candidates (default 3000) so a CIDR with many
-	// vhosts and web ports cannot explode the probe phase.
+	// MaxProbes caps HTTP probe candidates；<=0 表示不设上限。
 	MaxProbes int
-	// MaxPortChecks caps the IP x port cross product (default 200000) so one
-	// task cannot launch millions of TCP connects.
+	// MaxPortChecks caps the IP x port cross product；<=0 表示不设上限。
 	MaxPortChecks int
+	// MaxHosts caps resolved IPs；<=0 表示不设上限。
+	MaxHosts int
+	// HoneypotPortThreshold：单 IP 开放端口数超过该值（或等于全部被扫端口）即判蜜罐；
+	// <=0 表示只按「全端口开放」判定。
+	HoneypotPortThreshold int
 	// Proxy routes port connects and HTTP probes through a proxy (http/https or
 	// socks5), so a scan can reach hosts that only the pivot can see.
 	Proxy string
@@ -72,6 +75,8 @@ type DiscoverResult struct {
 	Ports    []PortFinding `json:"ports"`
 	Services []WebService  `json:"services"`
 	PortList []int         `json:"-"`
+	// Honeypots 记录被判为蜜罐的 IP 及其开放端口数（后续扫描跳过）。
+	Honeypots map[string]int `json:"honeypots,omitempty"`
 }
 
 // Discover resolves targets, scans TCP ports and probes HTTP services.
@@ -84,19 +89,15 @@ func Discover(ctx context.Context, targets []Target, opts DiscoverOptions) (*Dis
 	if err != nil {
 		return nil, err
 	}
-	resolved, err := Resolve(ctx, targets, 256)
+	resolved, err := Resolve(ctx, targets, opts.MaxHosts)
 	if err != nil {
 		return nil, err
 	}
 	logf("解析目标：%d 个 IP、%d 个域名、%d 个固定 URL", len(resolved.IPs), len(resolved.Domains), len(resolved.FixedURLs))
 
-	maxChecks := opts.MaxPortChecks
-	if maxChecks <= 0 {
-		maxChecks = 200000
-	}
-	if len(resolved.IPs)*len(ports) > maxChecks {
+	if opts.MaxPortChecks > 0 && len(resolved.IPs)*len(ports) > opts.MaxPortChecks {
 		return nil, fmt.Errorf("端口扫描量过大：%d 个 IP × %d 个端口 = %d 次探测，上限 %d；请缩小目标范围或减少端口",
-			len(resolved.IPs), len(ports), len(resolved.IPs)*len(ports), maxChecks)
+			len(resolved.IPs), len(ports), len(resolved.IPs)*len(ports), opts.MaxPortChecks)
 	}
 
 	concurrency := opts.Concurrency
@@ -128,8 +129,33 @@ func Discover(ctx context.Context, targets []Target, opts DiscoverOptions) (*Dis
 	}
 	logf("端口扫描完成：开放 %d 个端口", len(open))
 
+	// 蜜罐识别：单 IP 开放端口数超过阈值，或等于本次扫描的全部端口（全端口开放）。
+	honeypots := map[string]int{}
+	openByIP := map[string]int{}
+	for _, pf := range open {
+		openByIP[pf.IP]++
+	}
+	for ip, n := range openByIP {
+		allOpen := len(ports) > 0 && n >= len(ports)
+		tooMany := opts.HoneypotPortThreshold > 0 && n > opts.HoneypotPortThreshold
+		if allOpen || tooMany {
+			honeypots[ip] = n
+			logf("疑似蜜罐：%s 开放 %d 个端口（本次扫描端口数 %d），标记并跳过深度探测", ip, n, len(ports))
+		}
+	}
+	probeOpen := open
+	if len(honeypots) > 0 {
+		filtered := make([]PortFinding, 0, len(open))
+		for _, pf := range open {
+			if _, bad := honeypots[pf.IP]; !bad {
+				filtered = append(filtered, pf)
+			}
+			}
+		probeOpen = filtered
+	}
+
 	prober := NewProberWithProxy(10*time.Second, proxy)
-	services := probeAll(ctx, resolved, open, prober, opts.MaxProbes, logf)
+	services := probeAll(ctx, resolved, probeOpen, prober, opts.MaxProbes, logf)
 	logf("HTTP 探测完成：发现 %d 个 Web 服务", len(services))
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -138,20 +164,20 @@ func Discover(ctx context.Context, targets []Target, opts DiscoverOptions) (*Dis
 	// Classify the remaining non-HTTP ports passively (banner + TLS), then give
 	// HTTP/TLS-ish ports a second HTTP probe. This finds web apps on odd ports
 	// without blindly sending GET requests to every open service.
-	fingerprints := FingerprintPorts(ctx, open, CoveredServicePorts(services, resolved.DomainsByIP), logf)
-	applyFingerprints(open, fingerprints)
+	fingerprints := FingerprintPorts(ctx, probeOpen, CoveredServicePorts(services, resolved.DomainsByIP), logf)
+	applyFingerprints(probeOpen, fingerprints)
 	// 被动指纹之后补一次协议级核验：只有 TCP 可连、对端不说话的不算服务暴露。
-	VerifyOpenPorts(ctx, open, 50, 3*time.Second, logf)
+	VerifyOpenPorts(ctx, probeOpen, 50, 3*time.Second, logf)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	extra := probeExtraPorts(ctx, resolved, open, fingerprints, services, opts.MaxProbes, proxy, logf)
+	extra := probeExtraPorts(ctx, resolved, probeOpen, fingerprints, services, opts.MaxProbes, proxy, logf)
 	if len(extra) > 0 {
 		services = append(services, extra...)
 		sort.Slice(services, func(i, j int) bool { return services[i].URL < services[j].URL })
 		logf("补充 HTTP 探测：在非 Web 端口新增 %d 个 Web 服务", len(extra))
 	}
-	return &DiscoverResult{Resolved: resolved, Ports: open, Services: services, PortList: ports}, nil
+	return &DiscoverResult{Resolved: resolved, Ports: open, Services: services, PortList: ports, Honeypots: honeypots}, nil
 }
 
 // applyFingerprints copies passive fingerprint data back onto the open-port list
@@ -551,9 +577,7 @@ type probeCandidate struct {
 }
 
 func probeAll(ctx context.Context, res *Resolved, open []PortFinding, p *Prober, maxProbes int, logf func(string, ...any)) []WebService {
-	if maxProbes <= 0 {
-		maxProbes = 3000
-	}
+	unlimited := maxProbes <= 0
 	// Fixed URLs (explicit http/https targets) always get probed.
 	candidates := []probeCandidate{}
 	seen := map[string]bool{}
@@ -610,7 +634,7 @@ func probeAll(ctx context.Context, res *Resolved, open []PortFinding, p *Prober,
 		}
 	}
 
-	if len(candidates) > maxProbes {
+	if !unlimited && len(candidates) > maxProbes {
 		logf("HTTP 探测候选 %d 个，超过上限 %d，已截断；请缩小目标或端口范围", len(candidates), maxProbes)
 		candidates = candidates[:maxProbes]
 	}
@@ -655,6 +679,9 @@ func probeAll(ctx context.Context, res *Resolved, open []PortFinding, p *Prober,
 
 	// IP fallback for web ports where domain probing produced nothing.
 	fallbackBudget := maxProbes
+	if unlimited {
+		fallbackBudget = 1 << 30
+	}
 	for _, ip := range res.IPs {
 		if fallbackBudget <= 0 {
 			break

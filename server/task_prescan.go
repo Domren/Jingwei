@@ -216,7 +216,7 @@ func (s *Server) prescanTask(ctx context.Context, t *Task) {
 		}
 		res, err := scanner.Discover(ctx, targets, scanner.DiscoverOptions{
 			Ports: g.portSpec, Concurrency: 200, Timeout: 900 * time.Millisecond,
-			MaxProbes: 3000, MaxPortChecks: maxScanPortChecks,
+			MaxProbes: 0, MaxPortChecks: 0, // 2026-12-18：取消上限
 			Logf: func(format string, args ...any) { log.Printf("[prescan "+t.ID+"] "+format, args...) },
 		})
 		if err != nil {

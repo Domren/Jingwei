@@ -55,6 +55,8 @@ type Server struct {
 	tunnels *tunnelBudget
 	// pocSync 是 nuclei 官方模板库同步的进程内状态（单任务、可轮询）。
 	pocSync *pocSyncState
+	// cvePoc 是 CVE 情报 / PoC 采集的进程内状态（单任务、可轮询）。
+	cvePoc *cvePocState
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
@@ -206,6 +208,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	m.pg.UseSealKeys(key, prevKey, rotatedAt)
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key,
 		pocSync:    &pocSyncState{},
+		cvePoc:     &cvePocState{},
 		jwtKeyPrev: prevKey, jwtRotatedAt: rotatedAt, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
@@ -358,6 +361,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		s.resourceMgr.start(ctx)
 		go s.runIntranetHeartbeat(ctx)
 		go s.runIntranetArtifactExpiry(ctx)
+		go s.runCVEPoCDaily(ctx)
 	}
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	return s
@@ -996,6 +1000,21 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/pocs/{id}", s.pgGetPOC)
 	mux.HandleFunc("PATCH /api/pocs/{id}", s.pgUpdatePOC)
 	mux.HandleFunc("DELETE /api/pocs/{id}", s.pgDeletePOC)
+
+	// GitHub 公开 PoC 检索（按需查询，不定时拉取、不入库）
+	mux.HandleFunc("GET /api/github-poc", s.githubPoCHandler)
+
+	// 国产软件 POC 目录：与 Official nuclei 同步隔离的分类/指纹元数据
+	// CVE 情报与 PoC 采集
+	mux.HandleFunc("GET /api/cve-poc/settings", s.cvePocSettingsGet)
+	mux.HandleFunc("PUT /api/cve-poc/settings", s.cvePocSettingsPut)
+	mux.HandleFunc("GET /api/cve-poc/stats", s.cvePocStatsHandler)
+	mux.HandleFunc("GET /api/cve-poc/targets", s.cvePocTargetsHandler)
+	mux.HandleFunc("GET /api/cve-poc/runs", s.cvePocRunsHandler)
+	mux.HandleFunc("POST /api/cve-poc/run", s.cvePocRunHandler)
+	mux.HandleFunc("GET /api/pocs/catalog", s.pocCatalogHandler)
+	mux.HandleFunc("GET /api/pocs/catalog/summary", s.pocCatalogSummaryHandler)
+	mux.HandleFunc("POST /api/pocs/catalog/enable", s.pocCatalogSetEnable)
 
 	// 无 LLM 自动化漏扫：资产发现 → 指纹 → POC 匹配 → nuclei
 	mux.HandleFunc("GET /api/overview", s.overviewHandler)

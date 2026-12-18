@@ -16,6 +16,7 @@ func (s *Server) resourceTools() []actool.CoreTool {
 		s.toolListManagedResources(),
 		s.toolReleaseManagedResource(),
 		s.toolAuditLocalPorts(),
+		s.toolSearchGitHubPoC(),
 	}
 }
 

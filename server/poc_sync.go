@@ -44,6 +44,12 @@ func nucleiTemplatesSrcs() []string {
 	return out
 }
 
+// 同步隔离保证：runNucleiSync 只调用 CreatePOCTemplate（INSERT ... ON CONFLICT DO NOTHING），
+// 绝不 DELETE 或 UPDATE 既有行。因此本地导入的 source='cn_catalog'（及 manual 等）POC
+// 在点击「POC 同步」后一定完整保留；对应的分类/指纹元数据保存在 poc_catalog 表。
+const nucleiSyncSource = "nuclei"
+const localPOCSource = "cn_catalog"
+
 // nucleiSyncWorkers 与 cmd/pocsync 保持一致：解析是 CPU 活，写库是 IO 活，
 // 8 路足够把一万多个模板压到一两分钟，又不会把容器内存打满。
 const nucleiSyncWorkers = 8
@@ -252,7 +258,7 @@ func (s *Server) runNucleiSync() {
 					continue
 				}
 				sourceURL := "https://github.com/projectdiscovery/nuclei-templates/blob/main/" + filepath.ToSlash(rel)
-				_, err = s.m.pg.CreatePOCTemplate(tpl, "nuclei", sourceURL)
+				_, err = s.m.pg.CreatePOCTemplate(tpl, nucleiSyncSource, sourceURL)
 				switch {
 				case err == nil:
 					atomic.AddInt64(&st.imported, 1)

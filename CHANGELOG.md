@@ -2,6 +2,36 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [2.2.0] - 2026-12-18
+
+### 新增
+
+- **CVE 情报与 PoC 采集**（`/function/cve-poc`）：NVD 年度 feed 流式导入 + 增量 API；按
+  「高危 + 低利用难度 + 免认证 + 网络可达」筛目标；按优先级去 GitHub 搜公开 PoC，自动转换
+  nuclei / xray / afrog / Markdown 四种格式并入库（`source='cve_poc'`）；每日定时（默认关闭）。
+  新增表 `cve_intel`、`cve_poc_runs`（迁移 `0007_cve_poc.sql`）。
+- **GitHub PoC 按需检索**（`/function/github-poc`）：`GET /api/github-poc` 与 LLM 工具
+  `search_github_poc`，不入库、不定时拉取；查询词白名单校验防 SSRF。
+- **国产软件 POC 目录**：`poc_catalog` 表（厂商/产品/分类/指纹/置信度/来源），并入 POC 库
+  统一视图（新增「来源 / 厂商」列，`/api/pocs/stats` 增加 `by_source`）；离线工具
+  `tools/cn_poc_import.py`、`tools/validate_cn_poc/`、`tools/import_cn_poc.py`。
+- **资产测绘取消上限**：HTTP 探测候选、端口探测预算、IP 展开数改为「0 = 不设上限」，
+  CIDR 不再限制 `/24`。
+- **蜜罐识别**：单 IP 开放端口数超过阈值（默认 1000）或全端口开放即标记
+  `assets.is_honeypot` / `value_tier='honeypot'`，不登记服务资产，后续扫描跳过。
+- **资产价值分层**：`assets.value_tier`（high / medium / low / honeypot），迁移
+  `0006_asset_value_tier.sql`。
+
+### 安全
+
+- 新增代码通过 `gosec`（新增文件零告警）与 `govulncheck`（可调用漏洞 0）。
+- GitHub 仓库名 `owner/repo` 白名单校验、仓库压缩包 40 MB / 8000 条目 / 单文件 256 KB 上限、
+  只按文件名读取（防路径穿越）；NVD feed 400 MB、增量响应 64 MB 上限；采集单任务串行 + 限速。
+
+### 修复
+
+- `scanner/scanner_test.go`：CIDR 上限移除后同步更新用例口径。
+
 ## [2.1.1] - 2026-12-17
 
 ### 安全

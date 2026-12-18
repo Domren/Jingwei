@@ -1596,6 +1596,11 @@ export interface POCTemplate {
   content?: string;
   created_at: string;
   updated_at: string;
+  // 国产采集条目（source=cn_catalog）才有：来自 poc_catalog
+  vendor?: string;
+  fingerprint?: string;
+  category?: string;
+  confidence?: string;
 }
 
 export interface POCStats {
@@ -1603,6 +1608,7 @@ export interface POCStats {
   enabled: number;
   by_severity: Record<string, number>;
   sources: string[];
+  by_source?: Record<string, number>;
 }
 
 export interface POCRunResult {

@@ -148,9 +148,9 @@ func ParseTarget(raw string) (Target, error) {
 		if ip4 == nil {
 			return Target{}, fmt.Errorf("仅支持 IPv4 CIDR: %s", raw)
 		}
-		ones, bits := ipnet.Mask.Size()
-		if bits != 32 || ones < 24 {
-			return Target{}, fmt.Errorf("CIDR 最多支持 /24（256 个地址）: %s", raw)
+		_, bits := ipnet.Mask.Size()
+		if bits != 32 {
+			return Target{}, fmt.Errorf("仅支持 IPv4 CIDR: %s", raw)
 		}
 		return Target{Raw: raw, Kind: KindCIDR, Host: (&net.IPNet{IP: ip4.Mask(ipnet.Mask), Mask: ipnet.Mask}).String()}, nil
 	}
@@ -225,11 +225,8 @@ type Resolved struct {
 }
 
 // Resolve expands CIDRs, resolves domains and returns a deduplicated IP set.
-// maxHosts caps the total number of IPs (<=0 uses 256).
+// maxHosts caps the total number of IPs；<=0 表示不设上限。
 func Resolve(ctx context.Context, targets []Target, maxHosts int) (*Resolved, error) {
-	if maxHosts <= 0 {
-		maxHosts = 256
-	}
 	r := &Resolved{DomainsByIP: map[string][]string{}, Unresolved: map[string]string{}}
 	markUnresolved := func(host string, err error) {
 		r.Unresolved[host] = err.Error()
@@ -237,7 +234,7 @@ func Resolve(ctx context.Context, targets []Target, maxHosts int) (*Resolved, er
 	ipSeen := map[string]bool{}
 	addIP := func(ip, domain string) error {
 		if !ipSeen[ip] {
-			if len(r.IPs) >= maxHosts {
+			if maxHosts > 0 && len(r.IPs) >= maxHosts {
 				return fmt.Errorf("目标展开后超过 %d 个 IP，请缩小范围", maxHosts)
 			}
 			r.IPs = append(r.IPs, ip)

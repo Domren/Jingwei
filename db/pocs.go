@@ -39,6 +39,11 @@ type POCTemplate struct {
 	Content     string    `json:"content,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
+	// 国产 POC 目录元数据（由 poc_catalog 关联填充；官方 nuclei 模板为空）
+	Vendor      string `json:"vendor,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Category    string `json:"category,omitempty"`
+	Confidence  string `json:"confidence,omitempty"`
 }
 
 type POCFilter struct {
@@ -56,6 +61,7 @@ type POCStats struct {
 	Enabled    int            `json:"enabled"`
 	BySeverity map[string]int `json:"by_severity"`
 	Sources    []string       `json:"sources"`
+	BySource   map[string]int `json:"by_source"`
 }
 
 const pocCols = `id, template_id, name, severity, protocol, cve_id, cwe_id, cvss_score,
@@ -321,7 +327,7 @@ func (d *DB) POCTemplatesByTemplateIDs(templateIDs []string) ([]POCTemplate, err
 }
 
 func (d *DB) POCStats() (*POCStats, error) {
-	stats := &POCStats{BySeverity: map[string]int{}, Sources: []string{}}
+	stats := &POCStats{BySeverity: map[string]int{}, Sources: []string{}, BySource: map[string]int{}}
 	if err := d.QueryRow(`SELECT count(*), count(*) FILTER (WHERE enabled) FROM poc_templates`).Scan(&stats.Total, &stats.Enabled); err != nil {
 		return nil, err
 	}
@@ -340,6 +346,16 @@ func (d *DB) POCStats() (*POCStats, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if rows, err := d.Query(`SELECT source, count(*) FROM poc_templates GROUP BY source`); err == nil {
+		for rows.Next() {
+			var src string
+			var n int
+			if err := rows.Scan(&src, &n); err == nil {
+				stats.BySource[src] = n
+			}
+		}
+		rows.Close()
 	}
 	srcRows, err := d.Query(`SELECT DISTINCT source FROM poc_templates ORDER BY source`)
 	if err != nil {

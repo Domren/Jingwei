@@ -31,7 +31,11 @@ func TestParseTargets(t *testing.T) {
 	if targets[2].Kind != KindCIDR || targets[2].Host != "10.0.0.0/24" {
 		t.Fatalf("cidr target parsed wrong: %+v", targets[2])
 	}
-	for _, raw := range []string{"", "ftp://x/", "10.0.0.0/16", "300.1.1.1", "http://", "bad host"} {
+	// 2026-12-18：CIDR 不再限制 /24，大网段按「不设上限」口径放行（由调用方决定是否收敛）。
+	if tg, err := ParseTarget("10.0.0.0/16"); err != nil || tg.Kind != KindCIDR {
+		t.Fatalf("大网段应被接受: %+v %v", tg, err)
+	}
+	for _, raw := range []string{"", "ftp://x/", "300.1.1.1", "http://", "bad host"} {
 		if _, err := ParseTarget(raw); err == nil {
 			t.Fatalf("expected error for %q", raw)
 		}

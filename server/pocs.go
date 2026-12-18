@@ -54,6 +54,7 @@ func (s *Server) pgListPOCs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	attachCatalogMeta(pg, items)
 	writeJSON(w, 200, map[string]any{"pocs": items, "total": total})
 }
 
@@ -89,7 +90,39 @@ func (s *Server) pgGetPOC(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	tmp := []db.POCTemplate{*p}
+	attachCatalogMeta(pg, tmp)
+	*p = tmp[0]
 	writeJSON(w, 200, p)
+}
+
+// attachCatalogMeta 把 poc_catalog 的厂商/指纹/分类/置信度挂到模板上，
+// 让「官方 nuclei」与「国产采集」在同一个 POC 库里一起展示。
+func attachCatalogMeta(pg *db.DB, items []db.POCTemplate) {
+	if pg == nil || len(items) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(items))
+	for _, it := range items {
+		if it.Source == "cn_catalog" {
+			ids = append(ids, it.TemplateID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	meta, err := pg.POCCatalogByTemplateIDs(ids)
+	if err != nil {
+		return
+	}
+	for i := range items {
+		if e, ok := meta[items[i].TemplateID]; ok {
+			items[i].Vendor = e.Vendor
+			items[i].Fingerprint = e.Fingerprint
+			items[i].Category = e.Category
+			items[i].Confidence = e.Confidence
+		}
+	}
 }
 
 func (s *Server) pgCreatePOC(w http.ResponseWriter, r *http.Request) {

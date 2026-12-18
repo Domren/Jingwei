@@ -317,6 +317,26 @@ func (r *scanRun) execute() (status, stage, errMsg string, summary map[string]an
 	if err != nil {
 		return "failed", "failed", err.Error(), summary
 	}
+	// 2026-12-18：已标记蜜罐的目标直接跳过（不发起任何探测）。
+	if hp, err := r.pg.Assets().HoneypotTargets(); err == nil && len(hp) > 0 {
+		kept := make([]scanner.Target, 0, len(targets))
+		skipped := 0
+		for _, t := range targets {
+			if hp[t.Host] {
+				skipped++
+				r.logf("guard", "目标 %s 已标记蜜罐，跳过", t.Host)
+				continue
+			}
+			kept = append(kept, t)
+		}
+		if skipped > 0 {
+			summary["honeypot_skipped"] = skipped
+		}
+		targets = kept
+		if len(targets) == 0 {
+			return "done", "done", "全部目标均已标记蜜罐，已跳过", summary
+		}
+	}
 	rules, err := r.pg.ListAssetInterceptRules()
 	if err != nil {
 		return "failed", "failed", "加载资产拦截规则失败: " + err.Error(), summary
@@ -373,13 +393,17 @@ func (r *scanRun) execute() (status, stage, errMsg string, summary map[string]an
 	probeConcurrency := r.budget.clampProbes(200)
 	r.logf("discover", "开始资产发现：%d 个目标，端口策略 %s（探测并发 %d）", len(targets), r.task.Ports, probeConcurrency)
 	res, err := scanner.Discover(r.ctx, targets, scanner.DiscoverOptions{
-		Ports:         r.task.Ports,
-		Concurrency:   probeConcurrency,
-		Timeout:       900 * time.Millisecond,
-		MaxProbes:     3000,
-		MaxPortChecks: maxScanPortChecks,
-		Proxy:         r.task.Proxy,
-		Logf:          func(format string, args ...any) { r.logf("discover", format, args...) },
+		Ports:       r.task.Ports,
+		Concurrency: probeConcurrency,
+		Timeout:     900 * time.Millisecond,
+		// 2026-12-18：按需取消上限（0 = 不限）：探测候选数、端口探测预算、IP 展开数都不再封顶，
+		// 避免大目标直接失败或被静默截断；全端口策略不变。
+		MaxProbes:             0,
+		MaxPortChecks:         0,
+		MaxHosts:              0,
+		HoneypotPortThreshold: r.honeypotThreshold(),
+		Proxy:                 r.task.Proxy,
+		Logf:                  func(format string, args ...any) { r.logf("discover", format, args...) },
 	})
 	if err != nil {
 		return r.aborted("资产发现失败: "+err.Error(), summary)
@@ -1599,6 +1623,23 @@ func (r *scanRun) remapTunnelledDiscovery(res *scanner.DiscoverResult) (*scanner
 	return out, aliases
 }
 
+// honeypotThreshold 读取蜜罐判定阈值（单 IP 开放端口数超过即判蜜罐），默认 1000。
+func (r *scanRun) honeypotThreshold() int {
+	const def = 1000
+	if r.pg == nil {
+		return def
+	}
+	v, ok, err := r.pg.GetSetting("scan_honeypot_port_threshold")
+	if err != nil || !ok {
+		return def
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 0 {
+		return def
+	}
+	return n
+}
+
 func (r *scanRun) persistDiscovery(res *scanner.DiscoverResult) (*scanAssetIndex, int, int) {
 	idx := newScanAssetIndex()
 	res, discoveryAliases := r.remapTunnelledDiscovery(res)
@@ -1615,6 +1656,55 @@ func (r *scanRun) persistDiscovery(res *scanner.DiscoverResult) (*scanAssetIndex
 	for _, svc := range res.Services {
 		if svc.IP != "" {
 			serviceIPs[svc.IP] = true
+		}
+	}
+
+	// ── 资产价值分层 + 蜜罐标记（2026-12-18）───────────────────────────────
+	sensitivePorts := map[int]bool{
+		3306: true, 1433: true, 1521: true, 5432: true, 6379: true, 9200: true, 9300: true,
+		27017: true, 2375: true, 2376: true, 2379: true, 6443: true, 10250: true, 7001: true,
+		8848: true, 5601: true, 8161: true, 61616: true, 50070: true, 8088: true, 9000: true,
+	}
+	webByIP := map[string]int{}
+	techByIP := map[string]bool{}
+	for _, svc := range res.Services {
+		if svc.IP == "" {
+			continue
+		}
+		webByIP[svc.IP]++
+		if len(svc.Technologies) > 0 {
+			techByIP[svc.IP] = true
+		}
+	}
+	for _, ip := range res.Resolved.IPs {
+		ports := portsByIP[ip]
+		if len(ports) == 0 && webByIP[ip] == 0 {
+			continue
+		}
+		_, honeypot := res.Honeypots[ip]
+		tier := "low"
+		switch {
+		case honeypot:
+			tier = "honeypot"
+		case techByIP[ip]:
+			tier = "high"
+		default:
+			for _, ps := range ports {
+				if sensitivePorts[ps.Port] {
+					tier = "high"
+					break
+				}
+			}
+			if tier == "low" && webByIP[ip] > 0 {
+				tier = "medium"
+			}
+		}
+		if err := r.pg.Assets().MarkHostValue(ip, tier, honeypot, len(ports)); err != nil {
+			r.logf("discover", "标记资产价值失败 %s: %v", ip, err)
+			continue
+		}
+		if honeypot {
+			r.logf("guard", "蜜罐 %s：开放 %d 个端口，已标记并跳过服务登记与后续扫描", ip, len(ports))
 		}
 	}
 
@@ -1689,6 +1779,9 @@ func (r *scanRun) persistDiscovery(res *scanner.DiscoverResult) (*scanAssetIndex
 	for _, pf := range res.Ports {
 		if httpCovered[hostPortKey(pf.IP, pf.Port)] {
 			continue
+		}
+		if _, bad := res.Honeypots[pf.IP]; bad {
+			continue // 蜜罐不登记服务资产，只保留 IP 资产 + 蜜罐标记
 		}
 		name := pf.Service
 		if name == "" {

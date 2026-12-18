@@ -15,6 +15,12 @@
 
 ---
 
+## Jingwei 2.2.0
+
+> 2.2.0 是**「国产 POC 库 + CVE 情报采集 + 资产测绘提速」版本**：新增 CVE 情报与 PoC 采集
+> （NVD 导入、目标筛选、GitHub PoC 自动转换入库、每日定时）、GitHub PoC 按需检索与 LLM 工具、
+> 国产软件 POC 目录并入 POC 库统一视图；资产测绘取消扫描上限，新增蜜罐识别与资产价值分层。
+
 ## Jingwei 2.1.1
 
 > 2.1.1 是**「安全加固 + 依赖升级」版本**：工具链升到 Go 1.26.12、`golang.org/x/net` 升到
@@ -77,6 +83,17 @@
 > 对话、任务执行与 Agent 自动规划需要先在「系统 → LLM」配置模型。
 
 ## 版本历史
+
+### 2.2.0 — 2026-12-18
+
+- **CVE 情报与 PoC 采集**：NVD 年度 feed + 增量 API；目标口径「高危 + 低利用难度 + 免认证 + 网络可达」；
+  按优先级去 GitHub 搜 PoC，自动转换 nuclei / xray / afrog / Markdown 并入库（`source='cve_poc'`）；
+  每日定时（默认关闭）。
+- **GitHub PoC 检索**：页面 + `GET /api/github-poc` + LLM 工具 `search_github_poc`（不入库、不定时拉取）。
+- **国产软件 POC 目录**：`poc_catalog` 表并入 POC 库统一视图（来源/厂商/指纹/置信度），「POC 同步」不会清掉本地 POC。
+- **资产测绘**：取消探测/端口/IP 展开上限；蜜罐识别（开放端口 > 1000 或全端口开放即标记并跳过）；
+  资产价值分层 high / medium / low / honeypot。
+- 新增代码 `gosec` 零告警、`govulncheck` 可调用漏洞 0。
 
 ### 2.1.1 — 2026-12-17
 
@@ -561,7 +578,7 @@
 ### 方式一：使用仓库内 Compose（推荐）
 
 ```bash
-git clone --depth 1 --branch v2.1.1 https://github.com/Domren/Jingwei.git
+git clone --depth 1 --branch v2.2.0 https://github.com/Domren/Jingwei.git
 cd Jingwei/deploy
 cp .env.example .env
 # 编辑 .env：至少修改 POSTGRES_PASSWORD
@@ -573,8 +590,8 @@ docker compose up -d
 
 ```bash
 mkdir jingwei && cd jingwei
-curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v2.1.1/docker-compose.yml
-curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v2.1.1/deploy/.env.example
+curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v2.2.0/docker-compose.yml
+curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v2.2.0/deploy/.env.example
 # 编辑 .env 后启动
 docker compose pull
 docker compose up -d
@@ -588,7 +605,7 @@ docker compose up -d
 镜像发布在 GitHub Container Registry：
 
 ```bash
-docker pull ghcr.io/domren/jingwei:2.1.1
+docker pull ghcr.io/domren/jingwei:2.2.0
 ```
 
 仓库维护者将 Package 设为公开后可直接拉取。若镜像仍为私有，请使用具备
@@ -606,7 +623,7 @@ echo "$GHCR_TOKEN" | docker login ghcr.io -u Domren --password-stdin
 | --- | :---: | --- |
 | `POSTGRES_PASSWORD` | 是 | 数据库密码，建议使用字母数字强随机值 |
 | `POSTGRES_USER` / `POSTGRES_DB` | 否 | 默认均为 `jingwei` |
-| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:2.1.1` |
+| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:2.2.0` |
 | `JINGWEI_WEB_PORT` | 否 | Web/API 宿主端口，默认 `9790` |
 | `JINGWEI_PROXY_PORT` | 否 | 流量代理宿主端口，默认 `9791`，仅绑定 `127.0.0.1` |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 否 | 也可启动后在 UI 配置 |
@@ -681,11 +698,11 @@ cd web && npm ci && npm run build:static && cd ..
 # 2. 嵌入前端并编译 Linux 二进制
 rm -rf server/webui/dist && cp -r web/out server/webui/dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags embedui -trimpath \
-  -ldflags "-s -w -X main.version=2.1.1" -o dist/amd64/jingwei ./cmd/jingwei
+  -ldflags "-s -w -X main.version=2.2.0" -o dist/amd64/jingwei ./cmd/jingwei
 
 # 3. 构建运行镜像
 docker build --network=host --build-arg TARGETARCH=amd64 \
-  -t jingwei:2.1.1 .
+  -t jingwei:2.2.0 .
 ```
 
 本地开发运行后端与前端的方法见 [DEPLOY.md](DEPLOY.md#从源码开发)。

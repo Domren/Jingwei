@@ -21,6 +21,7 @@ import {
   Radar,
   Repeat,
   ScanSearch,
+  Search,
   ScrollText,
   ServerCog,
   Settings2,
@@ -87,6 +88,8 @@ export const sidebarItems: NavGroup[] = [
         icon: Crosshair,
         subItems: [
           { id: "deep-pocs", title: "POC 库", url: "/function/pocs", icon: FlaskConical },
+          { id: "deep-github-poc", title: "GitHub PoC 检索", url: "/function/github-poc", icon: Search },
+          { id: "deep-cve-poc", title: "CVE PoC 采集", url: "/function/cve-poc", icon: Radar },
           { id: "deep-scans", title: "自动化漏扫", url: "/function/scans", icon: Radar },
           { id: "deep-icp", title: "ICP 查询", url: "/function/icp", icon: ScanSearch },
           { id: "deep-subdomains", title: "子域名枚举", url: "/function/subdomains", icon: Globe2 },

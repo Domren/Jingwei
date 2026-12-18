@@ -46,6 +46,16 @@ import { cn } from "@/lib/utils";
 const PAGE_SIZES = [25, 50, 100, 200];
 const SEVERITIES = ["critical", "high", "medium", "low", "info", "unknown"];
 
+const SOURCE_LABELS: Record<string, string> = {
+  nuclei: "官方 nuclei",
+  cn_catalog: "国产采集",
+  manual: "手动上传",
+};
+
+function sourceLabel(src: string): string {
+  return SOURCE_LABELS[src] ?? src;
+}
+
 function fmtTime(ts: string) {
   return new Date(ts).toLocaleString("zh-CN", {
     month: "2-digit",
@@ -462,7 +472,8 @@ export default function POCsPage() {
             <SelectItem value="all">全部来源</SelectItem>
             {(stats?.sources ?? []).map((s) => (
               <SelectItem key={s} value={s}>
-                {s}
+                {sourceLabel(s)}
+                {stats?.by_source?.[s] != null ? `（${stats.by_source[s]}）` : ""}
               </SelectItem>
             ))}
           </SelectContent>
@@ -533,6 +544,7 @@ export default function POCsPage() {
               <TableHead className="w-20">协议</TableHead>
               <TableHead className="w-40">CVE / CWE</TableHead>
               <TableHead>标签</TableHead>
+              <TableHead className="w-44">来源 / 厂商</TableHead>
               <TableHead className="w-28">更新时间</TableHead>
               <TableHead className="w-32">启用</TableHead>
               <TableHead className="w-24">操作</TableHead>
@@ -541,13 +553,13 @@ export default function POCsPage() {
           <TableBody>
             {loading && items.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={9} className="h-32 text-center text-muted-foreground">
+                <TableCell colSpan={10} className="h-32 text-center text-muted-foreground">
                   <Loader2Icon className="mx-auto size-5 animate-spin" />
                 </TableCell>
               </TableRow>
             ) : items.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={9} className="h-32 text-center text-muted-foreground">
+                <TableCell colSpan={10} className="h-32 text-center text-muted-foreground">
                   暂无 POC 模板，点击右上角「上传 POC」导入 nuclei YAML。
                 </TableCell>
               </TableRow>
@@ -591,6 +603,22 @@ export default function POCsPage() {
                         <span className="text-xs text-muted-foreground">+{row.tags.length - 3}</span>
                       )}
                     </div>
+                  </TableCell>
+                  <TableCell className="text-xs">
+                    <Badge variant={row.source === "cn_catalog" ? "secondary" : "outline"}>
+                      {sourceLabel(row.source)}
+                    </Badge>
+                    {row.vendor ? (
+                      <div className="mt-1 truncate text-muted-foreground">
+                        {row.vendor}
+                        {row.fingerprint ? ` · ${row.fingerprint}` : ""}
+                      </div>
+                    ) : null}
+                    {row.confidence ? (
+                      <Badge variant="outline" className="mt-1 text-[10px]">
+                        置信度 {row.confidence}
+                      </Badge>
+                    ) : null}
                   </TableCell>
                   <TableCell className="text-xs text-muted-foreground">{fmtTime(row.updated_at)}</TableCell>
                   <TableCell>
@@ -644,7 +672,11 @@ export default function POCsPage() {
               </div>
               <div className="grid grid-cols-2 gap-2 text-xs text-muted-foreground">
                 <div>作者：{detail.author || "—"}</div>
-                <div>来源：{detail.source}</div>
+                <div>来源：{sourceLabel(detail.source)}</div>
+                {detail.vendor ? <div>厂商：{detail.vendor}</div> : null}
+                {detail.fingerprint ? <div>指纹：{detail.fingerprint}</div> : null}
+                {detail.category ? <div>分类：{detail.category}</div> : null}
+                {detail.confidence ? <div>置信度：{detail.confidence}</div> : null}
                 <div>导入：{fmtTime(detail.created_at)}</div>
                 <div>更新：{fmtTime(detail.updated_at)}</div>
               </div>
