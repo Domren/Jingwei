@@ -1637,7 +1637,7 @@ export interface POCRunResponse {
 
 // ---- LLM-free automated scanning ----
 export type ScanMode = "auto" | "selected" | "full" | "recon";
-export type ScanStatus = "queued" | "blocked" | "running" | "done" | "failed" | "canceled";
+export type ScanStatus = "queued" | "blocked" | "running" | "paused" | "done" | "failed" | "canceled";
 export type ScanStage =
   | "queued"
   | "discover"
@@ -1724,7 +1724,7 @@ export interface ScanResult {
 
 // ---- Deep exploitation (verification / exploitation / WAF bypass / webshell) ----
 export type DeepTaskKind = "verify" | "exploit" | "waf_bypass" | "webshell_inject";
-export type DeepTaskStatus = "queued" | "running" | "done" | "failed" | "canceled";
+export type DeepTaskStatus = "queued" | "running" | "paused" | "done" | "failed" | "canceled";
 
 export interface DeepTask {
   id: number;
@@ -2932,7 +2932,7 @@ export interface ScanDiff {
 }
 
 // ---- 弱口令检测（界面名） ----
-export type CredTaskStatus = "queued" | "running" | "done" | "failed" | "canceled";
+export type CredTaskStatus = "queued" | "running" | "paused" | "done" | "failed" | "canceled";
 
 export interface CredTask {
   id: number;
@@ -3054,7 +3054,7 @@ export interface ICPQueryResult {
 }
 
 // ── 子域名枚举（C3）──────────────────────────────────────────────────────────
-export type SubdomainTaskStatus = "queued" | "running" | "done" | "failed" | "canceled";
+export type SubdomainTaskStatus = "queued" | "running" | "paused" | "done" | "failed" | "canceled";
 
 export interface SubdomainTask {
   id: number;

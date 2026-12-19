@@ -1601,6 +1601,16 @@ export const api = {
   rerunScan: (id: number) => post<ScanTask>(`/scans/${id}/rerun`, {}),
   /** 续扫：只跑未完成/失败的分片（失败或已取消、且留有分片计划的任务可用）。 */
   resumeScan: (id: number) => post<{ resumed: boolean }>(`/scans/${id}/resume`, {}),
+  /** 暂停：排队/运行中的任务停住但不是终态，之后可以原样放回队列。 */
+  pauseScan: (id: number) => post<{ paused: boolean; id: number }>(`/scans/${id}/pause`, {}),
+  /** 恢复：把暂停的任务放回队列；有 POC 分片检查点的会从检查点续跑。 */
+  unpauseScan: (id: number) => post<{ resumed: boolean; id: number }>(`/scans/${id}/unpause`, {}),
+  /** 批量暂停/恢复扫描任务（升级、腾资源时一次要停上千条）。 */
+  controlScansBatch: (input: { ids: number[]; action: "pause" | "unpause" }) =>
+    post<{ action: string; changed: number; total: number; items: { id: number; ok: boolean; status?: string }[] }>(
+      "/scans/control/batch",
+      input,
+    ),
   deleteScan: (id: number) => del<{ deleted: number }>(`/scans/${id}`),
   scanAssets: (id: number) => get<{ assets: ScanAsset[] }>(`/scans/${id}/assets`),
   scanResults: (id: number) => get<{ results: ScanResult[] }>(`/scans/${id}/results`),
@@ -1623,6 +1633,8 @@ export const api = {
   credTask: (id: number) => get<{ task: CredTask; counts: Record<string, number> }>(`/credscan/tasks/${id}`),
   createCredTask: (input: CredTaskInput) => post<CredTask>("/credscan/tasks", input),
   cancelCredTask: (id: number) => post<{ canceled: boolean }>(`/credscan/tasks/${id}/cancel`, {}),
+  pauseCredTask: (id: number) => post<{ paused: boolean; id: number }>(`/credscan/tasks/${id}/pause`, {}),
+  unpauseCredTask: (id: number) => post<{ resumed: boolean; id: number }>(`/credscan/tasks/${id}/unpause`, {}),
   deleteCredTask: (id: number) => del<{ deleted: number }>(`/credscan/tasks/${id}`),
   deleteCredTasks: (ids: number[]) => post<{ deleted: number }>("/credscan/tasks/batch-delete", { ids }),
   downloadCredReport: async (id: number, internal: boolean): Promise<string> => {
@@ -1673,6 +1685,8 @@ export const api = {
   subdomainTask: (id: number) => get<{ task: SubdomainTask; result_count?: number }>(`/subdomain/tasks/${id}`),
   createSubdomainTask: (input: SubdomainTaskInput) => post<SubdomainTask>("/subdomain/tasks", input),
   cancelSubdomainTask: (id: number) => post<{ canceled: boolean }>(`/subdomain/tasks/${id}/cancel`, {}),
+  pauseSubdomainTask: (id: number) => post<{ paused: boolean; id: number }>(`/subdomain/tasks/${id}/pause`, {}),
+  unpauseSubdomainTask: (id: number) => post<{ resumed: boolean; id: number }>(`/subdomain/tasks/${id}/unpause`, {}),
   deleteSubdomainTasks: (ids: number[]) => post<{ deleted: number }>("/subdomain/tasks/batch-delete", { ids }),
   subdomainResults: (id: number, params?: { root?: string; source?: string; limit?: number }) => {
     const sp = new URLSearchParams();
@@ -1700,6 +1714,8 @@ export const api = {
     }>(`/deep/tasks/${id}`),
   createDeepTask: (input: DeepTaskInput) => post<DeepTask>("/deep/tasks", input),
   cancelDeepTask: (id: number) => post<{ ok: boolean }>(`/deep/tasks/${id}/cancel`, {}),
+  pauseDeepTask: (id: number) => post<{ paused: boolean; id: number }>(`/deep/tasks/${id}/pause`, {}),
+  unpauseDeepTask: (id: number) => post<{ resumed: boolean; id: number }>(`/deep/tasks/${id}/unpause`, {}),
   deleteDeepTask: (id: number) => del<{ ok: boolean }>(`/deep/tasks/${id}`),
   javaChainsStatus: () => get<JavaChainsStatus>("/deep/java-chains/status"),
 

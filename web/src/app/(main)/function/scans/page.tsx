@@ -8,6 +8,7 @@ import {
   CopyIcon,
   DownloadIcon,
   Loader2Icon,
+  PauseIcon,
   PlayIcon,
   RadarIcon,
   RotateCcwIcon,
@@ -86,6 +87,8 @@ function severityClass(sev: string) {
 
 function statusMeta(task: ScanTask): { label: string; className: string } {
   if (task.status === "queued") return { label: "排队中", className: "border-slate-500/30 bg-slate-500/10" };
+  if (task.status === "paused")
+    return { label: "已暂停", className: "border-amber-500/30 bg-amber-500/10 text-amber-600" };
   if (task.status === "blocked")
     return { label: "等待指纹", className: "border-violet-500/30 bg-violet-500/10 text-violet-600" };
   if (task.status === "running") {
@@ -472,6 +475,34 @@ export default function ScansPage() {
     }
   }
 
+  // 暂停不是取消：任务停在 paused，之后可以原样放回队列。
+  // 升级、腾资源时用它停住扫描，升级完再恢复，不用把几千条任务取消重建。
+  async function pauseTask(task: ScanTask) {
+    setBusyId(task.id);
+    try {
+      await api.pauseScan(task.id);
+      toast.success("已暂停：可随时恢复，不会丢失已完成分片");
+      setRefreshKey((k) => k + 1);
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function unpauseTask(task: ScanTask) {
+    setBusyId(task.id);
+    try {
+      await api.unpauseScan(task.id);
+      toast.success("已恢复排队");
+      setRefreshKey((k) => k + 1);
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   async function rerunTask(task: ScanTask) {
     setBusyId(task.id);
     try {
@@ -735,17 +766,40 @@ export default function ScansPage() {
                             续扫
                           </Button>
                         )}
-                        {active ? (
+                        {task.status === "paused" ? (
                           <Button
                             variant="ghost"
                             size="icon"
-                            className="size-7"
+                            className="size-7 text-amber-600"
                             disabled={busyId === task.id}
-                            onClick={() => stopTask(task)}
-                            title="停止"
+                            onClick={() => void unpauseTask(task)}
+                            title="恢复：放回队列继续跑，不丢失已完成分片"
                           >
-                            <SquareIcon className="size-3.5" />
+                            <PlayIcon className="size-3.5" />
                           </Button>
+                        ) : active ? (
+                          <>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="size-7"
+                              disabled={busyId === task.id}
+                              onClick={() => void pauseTask(task)}
+                              title="暂停：停在原地，可随时恢复（不丢分片）"
+                            >
+                              <PauseIcon className="size-3.5" />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="size-7"
+                              disabled={busyId === task.id}
+                              onClick={() => stopTask(task)}
+                              title="停止"
+                            >
+                              <SquareIcon className="size-3.5" />
+                            </Button>
+                          </>
                         ) : (
                           <Button
                             variant="ghost"

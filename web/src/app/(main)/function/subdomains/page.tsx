@@ -6,6 +6,8 @@ import {
   CopyIcon,
   Loader2Icon,
   NetworkIcon,
+  PauseIcon,
+  PlayIcon,
   PlusIcon,
   RefreshCwIcon,
   SquareIcon,
@@ -42,6 +44,7 @@ const STATUS_META: Record<string, { label: string; className: string }> = {
   done: { label: "已完成", className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400" },
   failed: { label: "失败", className: "border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400" },
   canceled: { label: "已取消", className: "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400" },
+  paused: { label: "已暂停", className: "border-amber-500/30 bg-amber-500/10 text-amber-600" },
 };
 
 const SOURCE_META: Record<string, string> = {
@@ -195,6 +198,26 @@ export default function SubdomainPage() {
     }
   };
 
+  const pause = async (id: number) => {
+    try {
+      await api.pauseSubdomainTask(id);
+      toast.success("已暂停：可随时恢复");
+      await Promise.all([loadTasks(), loadDetail(id)]);
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+  };
+
+  const unpause = async (id: number) => {
+    try {
+      await api.unpauseSubdomainTask(id);
+      toast.success("已恢复排队");
+      await Promise.all([loadTasks(), loadDetail(id)]);
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+  };
+
   const togglePick = (id: number) => {
     setPicked((prev) => {
       const next = new Set(prev);
@@ -339,17 +362,41 @@ export default function SubdomainPage() {
                 <TableCell className="text-right">{summaryNum(t, "open_ports")}</TableCell>
                 <TableCell className="text-muted-foreground text-xs">{fmtTime(t.created_at)}</TableCell>
                 <TableCell>
-                  {t.status === "queued" || t.status === "running" ? (
+                  {t.status === "paused" ? (
                     <Button
                       variant="ghost"
                       size="sm"
+                      className="text-amber-600"
                       onClick={(e) => {
                         e.stopPropagation();
-                        void cancel(t.id);
+                        void unpause(t.id);
                       }}
                     >
-                      <SquareIcon /> 停止
+                      <PlayIcon /> 恢复
                     </Button>
+                  ) : t.status === "queued" || t.status === "running" ? (
+                    <>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void pause(t.id);
+                        }}
+                      >
+                        <PauseIcon /> 暂停
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void cancel(t.id);
+                        }}
+                      >
+                        <SquareIcon /> 停止
+                      </Button>
+                    </>
                   ) : null}
                 </TableCell>
               </TableRow>

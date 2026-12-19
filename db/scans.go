@@ -620,6 +620,41 @@ WHERE id=$1 AND status IN ('queued','running')`, id)
 	return n > 0, nil
 }
 
+// PauseScanTask 把排队/运行中的扫描标记为已暂停。
+//
+// 与取消的区别：暂停是「先停一下、待会儿接着干」，任务不进入终态。
+//   - 排队中的任务直接改状态，扫描管理器只认领 queued，暂停的不会被取走；
+//   - 运行中的任务由调用方另行取消执行器 context。执行器收尾走 FinishScanTask，
+//     那里有 status='running' 守卫，所以不会把暂停覆盖成 failed；
+//   - 服务重启只把 running 标成失败（RecoverInterruptedScanTasks），暂停的任务原样保留。
+func (d *DB) PauseScanTask(id int64) (bool, error) {
+	res, err := d.Exec(`UPDATE scan_tasks
+SET status='paused', stage='paused'
+WHERE id=$1 AND status IN ('queued','running')`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ResumeScanTask 把暂停的扫描放回队列。
+//
+// 有 POC 分片检查点的任务同时置 resume_requested，让执行器从检查点续跑而不是从头
+// 重跑——暂停不该让已经跑完的分片白跑。判定口径与 RequestScanResume 一致
+// （plan 阶段为 poc 且分片行还在）。没有检查点的任务（探测/指纹阶段被暂停）只能重跑。
+func (d *DB) ResumeScanTask(id int64) (bool, error) {
+	res, err := d.Exec(`UPDATE scan_tasks
+SET status='queued', stage='queued', error='', started_at=NULL, finished_at=NULL,
+    resume_requested = (plan->>'phase'='poc' AND EXISTS (SELECT 1 FROM scan_task_shards s WHERE s.scan_task_id=scan_tasks.id))
+WHERE id=$1 AND status='paused'`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // RecoverInterruptedScanTasks fails tasks left running by a process restart.
 // The message must not promise more than the checkpoint can deliver: only a run
 // interrupted inside the sharded POC stage can be resumed, so the wording is

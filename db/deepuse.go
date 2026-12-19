@@ -301,6 +301,32 @@ WHERE id=$1 AND status IN ('queued','running')`, id)
 	return n > 0, nil
 }
 
+// PauseDeepTask 把排队/运行中的深度利用任务标记为已暂停。
+// 运行中的执行器由调用方另行取消 context；FinishDeepTask 有 status='running' 守卫，
+// 执行器收尾时不会把暂停覆盖掉。
+func (d *DB) PauseDeepTask(id int64) (bool, error) {
+	res, err := d.Exec(`UPDATE deep_tasks
+SET status='paused', stage='paused'
+WHERE id=$1 AND status IN ('queued','running')`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ResumeDeepTask 把暂停的深度利用任务放回队列。
+func (d *DB) ResumeDeepTask(id int64) (bool, error) {
+	res, err := d.Exec(`UPDATE deep_tasks
+SET status='queued', stage='queued', error='', finished_at=NULL
+WHERE id=$1 AND status='paused'`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // RecoverInterruptedDeepTasks fails deep tasks left running by a process restart.
 func (d *DB) RecoverInterruptedDeepTasks() (int64, error) {
 	res, err := d.Exec(`UPDATE deep_tasks

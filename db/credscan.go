@@ -239,6 +239,9 @@ WHERE id=$1`, id, line)
 
 // FinishCredTask 收尾。status 只接受 done/failed/canceled 三种，其余按 failed 处理，
 // 免得一个手误把任务永久留在 running 上。
+//
+// WHERE 带 status='running' 守卫：任务被暂停后执行器仍会走到这里收尾，
+// 不加守卫就会把「已暂停」覆盖成 failed，暂停等于没做。
 func (d *DB) FinishCredTask(id int64, status string, summary map[string]any, errMsg string) error {
 	switch status {
 	case CredTaskDone, CredTaskFailed, CredTaskCanceled:
@@ -248,8 +251,34 @@ func (d *DB) FinishCredTask(id int64, status string, summary map[string]any, err
 	_, err := d.Exec(`UPDATE cred_tasks
 SET status=$2, summary=$3::jsonb, error=$4, finished_at=now(),
     stage = CASE WHEN $2='done' THEN 'done' ELSE $2 END
-WHERE id=$1`, id, status, jsonObject(summary), strings.TrimSpace(errMsg))
+WHERE id=$1 AND status<>'paused'`, id, status, jsonObject(summary), strings.TrimSpace(errMsg))
 	return err
+}
+
+// PauseCredTask 把排队/运行中的凭据扫描任务标记为已暂停。
+// 运行中的执行器由调用方另行取消 context；FinishCredTask 的 status<>'paused'
+// 守卫保证暂停态不会被执行器的迟到收尾覆盖，其余状态的原有语义不变。
+func (d *DB) PauseCredTask(id int64) (bool, error) {
+	res, err := d.Exec(`UPDATE cred_tasks
+SET status='paused', stage='paused'
+WHERE id=$1 AND status IN ('queued','running')`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ResumeCredTask 把暂停的凭据扫描任务放回队列。
+func (d *DB) ResumeCredTask(id int64) (bool, error) {
+	res, err := d.Exec(`UPDATE cred_tasks
+SET status='queued', stage='queued', error='', finished_at=NULL
+WHERE id=$1 AND status='paused'`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // CancelCredTask 把排队/运行中的任务标成已取消。运行中的任务由调用方同时取消 context。

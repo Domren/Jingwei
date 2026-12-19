@@ -94,6 +94,8 @@ export function statusMeta(task: DeepTask): { label: string; className: string }
       return { label: "已完成", className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-600" };
     case "failed":
       return { label: "失败", className: "border-red-500/30 bg-red-500/10 text-red-600" };
+    case "paused":
+      return { label: "已暂停", className: "border-amber-500/30 bg-amber-500/10 text-amber-600" };
     default:
       return { label: "已停止", className: "border-amber-500/30 bg-amber-500/10 text-amber-600" };
   }
@@ -273,6 +275,32 @@ export function DeepTaskTable({
     }
   }
 
+  async function pause(task: DeepTask) {
+    setBusyId(task.id);
+    try {
+      await api.pauseDeepTask(task.id);
+      toast.success("已暂停：可随时恢复");
+      onChanged();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function unpause(task: DeepTask) {
+    setBusyId(task.id);
+    try {
+      await api.unpauseDeepTask(task.id);
+      toast.success("已恢复排队");
+      onChanged();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   async function remove(task: DeepTask) {
     if (!window.confirm(`删除深度利用任务「${task.name}」及其证据？`)) return;
     setBusyId(task.id);
@@ -329,12 +357,31 @@ export function DeepTaskTable({
                   <Button variant="ghost" size="sm" onClick={() => onOpen(t.id)}>
                     详情
                   </Button>
-                  {running && (
-                    <Button variant="ghost" size="sm" disabled={busyId === t.id} onClick={() => stop(t)}>
-                      停止
+                  {t.status === "paused" ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-amber-600"
+                      disabled={busyId === t.id}
+                      onClick={() => unpause(t)}
+                    >
+                      恢复
                     </Button>
+                  ) : (
+                    <>
+                      {running && (
+                        <Button variant="ghost" size="sm" disabled={busyId === t.id} onClick={() => pause(t)}>
+                          暂停
+                        </Button>
+                      )}
+                      {running && (
+                        <Button variant="ghost" size="sm" disabled={busyId === t.id} onClick={() => stop(t)}>
+                          停止
+                        </Button>
+                      )}
+                    </>
                   )}
-                  {!running && (
+                  {!running && t.status !== "paused" && (
                     <Button variant="ghost" size="sm" disabled={busyId === t.id} onClick={() => remove(t)}>
                       <Trash2Icon className="size-3.5" />
                     </Button>

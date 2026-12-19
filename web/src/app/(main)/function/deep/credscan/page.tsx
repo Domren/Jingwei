@@ -7,6 +7,7 @@ import {
   KeyRoundIcon,
   Loader2Icon,
   LockKeyholeIcon,
+  PauseIcon,
   PlayIcon,
   RefreshCwIcon,
   SquareIcon,
@@ -75,6 +76,8 @@ function statusMeta(task: CredTask): { label: string; className: string } {
     };
   if (task.status === "canceled")
     return { label: "已取消", className: "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400" };
+  if (task.status === "paused")
+    return { label: "已暂停", className: "border-amber-500/30 bg-amber-500/10 text-amber-600" };
   return { label: "失败", className: "border-destructive/40 bg-destructive/10 text-destructive" };
 }
 
@@ -287,6 +290,28 @@ export default function CredscanPage() {
     }
   }
 
+  async function pauseTask(id: number) {
+    try {
+      await api.pauseCredTask(id);
+      toast.success("已暂停：可随时恢复");
+      await loadTasks();
+      if (detailId === id) await loadDetail(id, outcome);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "暂停失败");
+    }
+  }
+
+  async function unpauseTask(id: number) {
+    try {
+      await api.unpauseCredTask(id);
+      toast.success("已恢复排队");
+      await loadTasks();
+      if (detailId === id) await loadDetail(id, outcome);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "恢复失败");
+    }
+  }
+
   async function removeTask(id: number) {
     try {
       await api.deleteCredTask(id);
@@ -410,13 +435,28 @@ export default function CredscanPage() {
                         <Button size="sm" variant="outline" onClick={() => setDetailId(task.id)}>
                           详情
                         </Button>
-                        {(task.status === "running" || task.status === "queued") && (
-                          <Button size="sm" variant="outline" onClick={() => void cancelTask(task.id)}>
-                            <SquareIcon className="size-3" />
-                            停止
+                        {task.status === "paused" ? (
+                          <Button size="sm" variant="outline" className="text-amber-600" onClick={() => void unpauseTask(task.id)}>
+                            <PlayIcon className="size-3" />
+                            恢复
                           </Button>
+                        ) : (
+                          <>
+                            {(task.status === "running" || task.status === "queued") && (
+                              <Button size="sm" variant="outline" onClick={() => void pauseTask(task.id)}>
+                                <PauseIcon className="size-3" />
+                                暂停
+                              </Button>
+                            )}
+                            {(task.status === "running" || task.status === "queued") && (
+                              <Button size="sm" variant="outline" onClick={() => void cancelTask(task.id)}>
+                                <SquareIcon className="size-3" />
+                                停止
+                              </Button>
+                            )}
+                          </>
                         )}
-                        {task.status !== "running" && task.status !== "queued" && (
+                        {task.status !== "running" && task.status !== "queued" && task.status !== "paused" && (
                           <Button size="sm" variant="ghost" onClick={() => void removeTask(task.id)}>
                             <Trash2Icon className="size-4" />
                           </Button>
