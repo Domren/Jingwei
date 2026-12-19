@@ -19,10 +19,15 @@ import (
 //go:embed fpdata/fingerprints_merged.json
 var externalFingerprintJSON []byte
 
+//go:embed fpdata/fingerprints_fingerprinthub.json
+var fingerprintHubJSON []byte
+
 const maxDetectedTechnologies = 10
 
 type externalLibrary struct {
-	Version     string                    `json:"version"`
+	// Version 用 any：上游库有的写字符串、有的写数字，类型不符会让整个库
+	// unmarshal 失败、几千条规则静默消失。这个字段从不参与匹配，容错比严格重要。
+	Version     any                       `json:"version"`
 	TotalRules  int                       `json:"total_rules"`
 	Fingerprint []externalFingerprintRule `json:"fingerprint"`
 }
@@ -70,11 +75,24 @@ func compileExternalFingerprints() *externalFingerprints {
 		faviconMMH3: map[int32][]int32{},
 		faviconMD5:  map[string][]int32{},
 	}
-	var lib externalLibrary
-	if err := json.Unmarshal(externalFingerprintJSON, &lib); err != nil {
-		return fp
-	}
+	// 两个库共用一张去重表：同名同方法同关键字的规则只收一次，
+	// 先加载的 FLUX 优先，FingerprintHub 只补它没有的产品。
 	seen := map[string]bool{}
+	addExternalLibrary(fp, externalFingerprintJSON, seen)
+	addExternalLibrary(fp, fingerprintHubJSON, seen)
+	fp.body.build()
+	fp.header.build()
+	fp.url.build()
+	return fp
+}
+
+// addExternalLibrary 把一个 fpdata 库编译进匹配器。单个库解析失败只丢它自己，
+// 不影响另一个库——指纹识别静默失效比少收几千条规则危险得多。
+func addExternalLibrary(fp *externalFingerprints, raw []byte, seen map[string]bool) {
+	var lib externalLibrary
+	if err := json.Unmarshal(raw, &lib); err != nil {
+		return
+	}
 	for _, rule := range lib.Fingerprint {
 		name := strings.TrimSpace(rule.Name)
 		method := strings.ToLower(strings.TrimSpace(rule.Method))
@@ -117,10 +135,6 @@ func compileExternalFingerprints() *externalFingerprints {
 			}
 		}
 	}
-	fp.body.build()
-	fp.header.build()
-	fp.url.build()
-	return fp
 }
 
 // ignorableFingerprintName drops rules whose "product" is just a generic

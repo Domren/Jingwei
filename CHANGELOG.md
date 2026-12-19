@@ -2,7 +2,40 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [未发布]
+## [2.2.1] - 2026-12-19
+
+### 新增
+
+- **蜜罐识别改为多维判定**（原先只看开放端口数量）：
+  - 端口维度降为**弱信号**并设得分上限 0.45——「只有端口多」永远到不了 `likely_honeypot`，
+    真实的大型网关、CDN 节点、云主机不再被误判并跳过探测。
+  - 新增**采样取证**：对端口维度可疑的目标读 banner 并发一次普通 `GET /`，拿到的
+    header / body 交给签名库评分，与端口维度合并后才定性。
+  - 新增 **banner 复核**：资产测绘本来就会给所有非 HTTP 端口读 banner，拿到后再过一遍
+    签名库，覆盖「只开两三个端口的蜜罐」（典型如只开 22 的 Cowrie）——这类目标端口维度
+    完全正常，原先 100% 漏检。
+  - 签名库扩充：HFish、T-Pot、OpenCanary、Conpot、Snare、Elasticpot、Mailoney、GasPot、
+    ADBHoney、Heralding、Endlessh，以及 Canarytoken 与显式自述。来源参考
+    [UnaPibaGeek/honeypots-detection](https://github.com/UnaPibaGeek/honeypots-detection)（MIT）
+    中被动可用的判据；该库依赖主动发畸形包的判据不收录。
+  - 判定依据随结果一起返回（`DiscoverResult.HoneypotScores`），日志里写明评分与命中规则，
+    便于复核判定是否合理。
+- **指纹库补充**：
+  - Web 指纹接入 [0x727/FingerprintHub](https://github.com/0x727/FingerprintHub)（MIT），
+    合并后技术条目 24,369 → **27,453**，`favicon` MMH3 哈希 735 个。
+  - 新增**服务 banner 指纹**（3,879 条规则 / 2,919 个产品），识别非 Web 端口的具体产品
+    （原先只有「是什么协议」，没有「是谁家的什么产品」）。只收来源库里 `probe=null` 的
+    被动规则；SNMP 等主动探测不收录。正则按 Go RE2 兼容性预筛，加载时编译失败即跳过。
+  - banner 按字节映射成 latin-1 再匹配，使 `\xNN` 形式的规则能命中二进制协议应答。
+  - 识别出的产品落 `asset_fingerprints`，供指纹驱动选模板使用。
+  - 转换器随仓库提供（`tools/fp_convert_web.py`、`tools/fp_convert_service.py`），数据来源
+    与许可证见 `scanner/fpdata/NOTICE.md`。
+
+### 变更
+
+- **流量录制保留规则**：命中漏洞的证据流量与任务级步骤流量永久保留，其余超过 24 小时清理
+  （设置项 `traffic_retention_hours`，1–8760，启动即跑一次、之后每小时一次）。清理按批
+  加锁、批间释放，避免长时间写锁阻塞录制。
 
 ### 修复
 

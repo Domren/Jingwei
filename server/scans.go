@@ -21,6 +21,7 @@ import (
 
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/evidence"
+	"github.com/Domren/jingwei/honeydetect"
 	"github.com/Domren/jingwei/report"
 	"github.com/Domren/jingwei/scanner"
 )
@@ -1819,7 +1820,11 @@ func (r *scanRun) persistDiscovery(res *scanner.DiscoverResult) (*scanAssetIndex
 			continue
 		}
 		if honeypot {
-			r.logf("guard", "蜜罐 %s：开放 %d 个端口，已标记并跳过服务登记与后续扫描", ip, len(ports))
+			detail := "端口维度 + 采样取证综合判定"
+			if score, ok := res.HoneypotScores[ip]; ok {
+				detail = fmt.Sprintf("评分 %.2f：%s", score.Value, honeydetect.Summary(score))
+			}
+			r.logf("guard", "蜜罐 %s：开放 %d 个端口，已标记并跳过服务登记与后续扫描（%s）", ip, len(ports), detail)
 		}
 	}
 
@@ -1906,6 +1911,9 @@ func (r *scanRun) persistDiscovery(res *scanner.DiscoverResult) (*scanAssetIndex
 		if pf.Banner != "" {
 			extra["banner"] = pf.Banner
 		}
+		if pf.Product != "" {
+			extra["product"] = pf.Product
+		}
 		if pf.TLS {
 			extra["tls"] = true
 			if pf.CertCN != "" {
@@ -1920,7 +1928,18 @@ func (r *scanRun) persistDiscovery(res *scanner.DiscoverResult) (*scanAssetIndex
 			continue
 		}
 		idx.addOtherService(pf.IP, pf.Port, id)
+		// banner 识别出的具体产品落成指纹观察：Service 只说明「是什么协议」，
+		// 指纹驱动选模板要的是「是谁家的什么产品」。
+		if pf.Product != "" {
+			if err := r.pg.SaveAssetFingerprint(id, net.JoinHostPort(pf.IP, strconv.Itoa(pf.Port)),
+				pf.Product, "", "service", []string{"banner"}, pf.Banner, "hit"); err != nil {
+				r.logf("discover", "写入服务指纹失败 %s:%d: %v", pf.IP, pf.Port, err)
+			}
+		}
 		note := fmt.Sprintf("%s 端口 %d", name, pf.Port)
+		if pf.Product != "" {
+			note = fmt.Sprintf("%s（%s）端口 %d", name, pf.Product, pf.Port)
+		}
 		if pf.Banner != "" {
 			note += " · " + pf.Banner
 			if len(note) > 160 {

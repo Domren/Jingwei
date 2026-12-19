@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Domren/jingwei/honeydetect"
 	"github.com/Domren/jingwei/internal/httpc"
 )
 
@@ -22,6 +23,8 @@ type PortFinding struct {
 	IP      string `json:"ip"`
 	Port    int    `json:"port"`
 	Service string `json:"service,omitempty"`
+	// Product 是被动 banner 识别出的具体产品，识别不出留空。
+	Product string `json:"product,omitempty"`
 	Banner  string `json:"banner,omitempty"`
 	// BannerRaw carries the unmodified bytes read from the port; it is never
 	// persisted as JSON, only used to build the report's raw protocol packet.
@@ -77,6 +80,8 @@ type DiscoverResult struct {
 	PortList []int         `json:"-"`
 	// Honeypots 记录被判为蜜罐的 IP 及其开放端口数（后续扫描跳过）。
 	Honeypots map[string]int `json:"honeypots,omitempty"`
+	// HoneypotScores 记录被判蜜罐的 IP 的评分依据，便于复核判定是否合理。
+	HoneypotScores map[string]honeydetect.Score `json:"honeypot_scores,omitempty"`
 }
 
 // Discover resolves targets, scans TCP ports and probes HTTP services.
@@ -129,20 +134,10 @@ func Discover(ctx context.Context, targets []Target, opts DiscoverOptions) (*Dis
 	}
 	logf("端口扫描完成：开放 %d 个端口", len(open))
 
-	// 蜜罐识别：单 IP 开放端口数超过阈值，或等于本次扫描的全部端口（全端口开放）。
-	honeypots := map[string]int{}
-	openByIP := map[string]int{}
-	for _, pf := range open {
-		openByIP[pf.IP]++
-	}
-	for ip, n := range openByIP {
-		allOpen := len(ports) > 0 && n >= len(ports)
-		tooMany := opts.HoneypotPortThreshold > 0 && n > opts.HoneypotPortThreshold
-		if allOpen || tooMany {
-			honeypots[ip] = n
-			logf("疑似蜜罐：%s 开放 %d 个端口（本次扫描端口数 %d），标记并跳过深度探测", ip, n, len(ports))
-		}
-	}
+	// 蜜罐识别：端口维度初筛 → 采样取证 → 签名维度 → 综合判定。
+	// 端口数量只是弱信号，单独命中不会定性——必须有 banner/header/body 特征佐证，
+	// 否则真实的大型网关、CDN 节点会被误判并跳过探测。
+	honeypots, honeypotScores := classifyHoneypotCandidates(ctx, open, len(ports), opts.HoneypotPortThreshold, dial, logf)
 	probeOpen := open
 	if len(honeypots) > 0 {
 		filtered := make([]PortFinding, 0, len(open))
@@ -150,7 +145,7 @@ func Discover(ctx context.Context, targets []Target, opts DiscoverOptions) (*Dis
 			if _, bad := honeypots[pf.IP]; !bad {
 				filtered = append(filtered, pf)
 			}
-			}
+		}
 		probeOpen = filtered
 	}
 
@@ -166,6 +161,16 @@ func Discover(ctx context.Context, targets []Target, opts DiscoverOptions) (*Dis
 	// without blindly sending GET requests to every open service.
 	fingerprints := FingerprintPorts(ctx, probeOpen, CoveredServicePorts(services, resolved.DomainsByIP), logf)
 	applyFingerprints(probeOpen, fingerprints)
+
+	// 用已采集的 banner 复核蜜罐特征：覆盖「端口数正常、但 banner 暴露蜜罐」的那一类
+	// （典型如只开 22 的 Cowrie）。探测已经做完，这里只影响资产标记与后续扫描是否跳过。
+	for ip, score := range scoreBannersForHoneypot(fingerprints, honeypotScores) {
+		if honeydetect.IsLikelyHoneypot(score) {
+			honeypots[ip] = countOpenPorts(open, ip)
+			honeypotScores[ip] = score
+			logf("banner 复核判定蜜罐：%s 评分 %.2f（%s）", ip, score.Value, honeydetect.Summary(score))
+		}
+	}
 	// 被动指纹之后补一次协议级核验：只有 TCP 可连、对端不说话的不算服务暴露。
 	VerifyOpenPorts(ctx, probeOpen, 50, 3*time.Second, logf)
 	if err := ctx.Err(); err != nil {
@@ -177,7 +182,25 @@ func Discover(ctx context.Context, targets []Target, opts DiscoverOptions) (*Dis
 		sort.Slice(services, func(i, j int) bool { return services[i].URL < services[j].URL })
 		logf("补充 HTTP 探测：在非 Web 端口新增 %d 个 Web 服务", len(extra))
 	}
-	return &DiscoverResult{Resolved: resolved, Ports: open, Services: services, PortList: ports, Honeypots: honeypots}, nil
+	return &DiscoverResult{
+		Resolved:       resolved,
+		Ports:          open,
+		Services:       services,
+		PortList:       ports,
+		Honeypots:      honeypots,
+		HoneypotScores: honeypotScores,
+	}, nil
+}
+
+// countOpenPorts 统计某个 IP 的开放端口数。
+func countOpenPorts(open []PortFinding, ip string) int {
+	n := 0
+	for _, pf := range open {
+		if pf.IP == ip {
+			n++
+		}
+	}
+	return n
 }
 
 // applyFingerprints copies passive fingerprint data back onto the open-port list
@@ -191,6 +214,7 @@ func applyFingerprints(open []PortFinding, fps map[string]ServiceFingerprint) {
 		if fp.Service != "" {
 			open[i].Service = fp.Service
 		}
+		open[i].Product = fp.Product
 		open[i].Banner = fp.Banner
 		open[i].BannerRaw = fp.BannerRaw
 		open[i].TLS = fp.TLS

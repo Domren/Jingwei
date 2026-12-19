@@ -27,6 +27,9 @@ type ServiceFingerprint struct {
 	Port    int    `json:"port"`
 	Service string `json:"service,omitempty"`
 	Banner  string `json:"banner,omitempty"`
+	// Product 是 banner 规则识别出的具体产品（如 "OpenSSH"、"ZyXEL Prestige 660HW"）。
+	// Service 只回答「是什么协议」，Product 回答「是谁家的什么版本」；识别不出就留空。
+	Product string `json:"product,omitempty"`
 	// BannerRaw keeps the bytes exactly as read from the socket; Banner is the
 	// readable/hex-compacted excerpt stored on assets. The raw copy is what the
 	// report turns into a reproducible protocol packet.
@@ -143,6 +146,7 @@ func fingerprintOne(ctx context.Context, pf PortFinding) ServiceFingerprint {
 		if svc := classifyBanner(banner); svc != "" {
 			fp.Service = svc
 		}
+		fp.Product = identifyBannerProduct(fp.BannerRaw)
 	}
 	if ctx.Err() != nil {
 		return fp
