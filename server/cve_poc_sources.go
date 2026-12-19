@@ -141,11 +141,30 @@ var (
 	reCvePocPyMethod = regexp.MustCompile(`(?i)method\s*=\s*["']([A-Z]+)["']`)
 	reCvePocDictKV   = regexp.MustCompile(`["']([A-Za-z0-9_.-]{1,60})["']\s*:\s*["']([^"']{0,300})["']`)
 	reCvePocInText   = regexp.MustCompile(`["']([^"'\n]{4,80})["']\s+in\s+[A-Za-z_][A-Za-z0-9_]*\s*\.\s*(?:text|content|body)`)
+	reCvePocInVar    = regexp.MustCompile(`["']([^"'\n]{4,80})["']\s+in\s+([A-Za-z_][A-Za-z0-9_.]*)`)
+	reCvePocJSONKey  = regexp.MustCompile(`\.\s*get\(\s*["']([A-Za-z_][A-Za-z0-9_]{3,40})["']\s*\)`)
+	reCvePocMarker   = regexp.MustCompile("(?i)(?:success\\s+marker|marker|标记)\\s*[:：]\\s*`?([A-Za-z0-9_-]{6,40})`?")
 	reCvePocAssertIn = regexp.MustCompile(`(?i)assert\s+["']([^"'\n]{4,80})["']\s+in\b`)
 	reCvePocGrep     = regexp.MustCompile(`grep\s+(?:-[A-Za-z]+\s+)*["']([^"'\n]{4,80})["']`)
 	reCvePocAssign   = regexp.MustCompile(`(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*f?["']([^"'\n]{1,300})["']`)
 	reCvePocPathLit  = regexp.MustCompile(`["'](/[^"'\s]{1,200})["']`)
+	// http.client: conn.request("POST", "/path", body=b"...")
+	reCvePocHTTPCli = regexp.MustCompile(`(?is)\.\s*request\s*\(\s*["']([A-Za-z]+)["']\s*,\s*["']([^"']{0,300})["']([^)]{0,800})\)`)
+	// urllib.request.Request(url, data=..., method="POST")
+	reCvePocUrllib   = regexp.MustCompile(`(?is)urllib\s*\.\s*request\s*\.\s*Request\s*\(([^)]{0,900})\)`)
+	reCvePocBodyLit  = regexp.MustCompile(`(?is)\bbody\s*=\s*b?["']([^"']{0,1000})["']`)
+	reCvePocDataLit  = regexp.MustCompile(`(?is)\bdata\s*=\s*b?["']([^"']{0,1000})["']`)
+	reCvePocMethodEq = regexp.MustCompile(`(?i)\bmethod\s*=\s*["']([A-Z]+)["']`)
+	// requests.Session() 之后的 s.post(...) 写法
+	reCvePocSessCall = regexp.MustCompile(`(?is)\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(get|post|put|delete|head|patch)\s*\(([^)]{0,1000})\)`)
 )
+
+// cvePocRespishVars 是「装响应内容」的常见变量名，用来判断 `if "xxx" in <var>` 是不是响应判据。
+var cvePocRespishVars = map[string]bool{
+	"raw": true, "resp": true, "response": true, "r": true, "res": true, "text": true,
+	"body": true, "content": true, "data": true, "out": true, "output": true, "line": true,
+	"result": true, "html": true, "page": true, "buf": true, "s": true,
+}
 
 // cvePocFromScript 从脚本类 PoC（.py/.sh/.txt 等）里提取请求，转成 nuclei 模板。
 // 支持三种写法：curl 命令、原始 HTTP 请求、python requests 调用。
@@ -178,12 +197,72 @@ func cvePocFromScript(content []byte, cveID, fallbackTitle string) []cvePocCandi
 		}
 	}
 
-	// 3) python requests
+	// 3) python requests（含 requests.Session() 之后的 s.post(...) 写法）
 	for _, m := range reCvePocPyReq.FindAllStringSubmatch(text, -1) {
 		if req, ok := cvePocParsePyRequests(m[1], m[2], vars); ok {
 			if c, ok := cvePocBuildReqTemplate(req, cveID, fallbackTitle, "python", words); ok {
 				out = append(out, c)
 			}
+		}
+		if len(out) >= 3 {
+			return out
+		}
+	}
+	if strings.Contains(text, "requests.Session(") {
+		for _, m := range reCvePocSessCall.FindAllStringSubmatch(text, -1) {
+			if req, ok := cvePocParsePyRequests(m[2], m[3], vars); ok {
+				if c, ok := cvePocBuildReqTemplate(req, cveID, fallbackTitle, "python-session", words); ok {
+					out = append(out, c)
+				}
+			}
+			if len(out) >= 3 {
+				return out
+			}
+		}
+	}
+
+	// 4) http.client：conn.request("POST", "/path", body=b"...")
+	for _, m := range reCvePocHTTPCli.FindAllStringSubmatch(text, -1) {
+		req := cvePocReq{Method: strings.ToUpper(m[1]), Path: m[2], Headers: map[string]string{}}
+		if bm := reCvePocBodyLit.FindStringSubmatch(m[3]); len(bm) == 2 {
+			req.Body = bm[1]
+		}
+		if c, ok := cvePocBuildReqTemplate(req, cveID, fallbackTitle, "http.client", words); ok {
+			out = append(out, c)
+		}
+		if len(out) >= 3 {
+			return out
+		}
+	}
+
+	// 5) urllib.request.Request(url, data=..., method="POST")
+	for _, m := range reCvePocUrllib.FindAllStringSubmatch(text, -1) {
+		args := m[1]
+		first := strings.TrimSpace(strings.SplitN(args, ",", 2)[0])
+		first = strings.Trim(first, `"'`)
+		if vars != nil {
+			if v, ok := vars[first]; ok {
+				first = v
+			}
+		}
+		req := cvePocReq{Headers: map[string]string{}, Path: cvePocURLToPath(first)}
+		if req.Path == "" {
+			continue
+		}
+		switch {
+		case reCvePocMethodEq.MatchString(args):
+			mm := reCvePocMethodEq.FindStringSubmatch(args)
+			req.Method = strings.ToUpper(mm[1])
+		case reCvePocDataLit.MatchString(args):
+			req.Method = "POST"
+		default:
+			req.Method = "GET"
+		}
+		if dm := reCvePocDataLit.FindStringSubmatch(args); len(dm) == 2 {
+			req.Body = dm[1]
+		}
+		if c, ok := cvePocBuildReqTemplate(req, cveID, fallbackTitle, "urllib", words); ok {
+			out = append(out, c)
 		}
 		if len(out) >= 3 {
 			return out
@@ -214,6 +293,24 @@ func cvePocScriptWords(text string) []string {
 		words = append(words, w)
 	}
 	for _, m := range reCvePocInText.FindAllStringSubmatch(text, -1) {
+		add(m[1])
+	}
+	// `if "xxx" in raw` 这类：变量名像响应内容才认，避免把普通字符串比较当判据
+	for _, m := range reCvePocInVar.FindAllStringSubmatch(text, -1) {
+		name := strings.ToLower(strings.TrimSpace(m[2]))
+		if i := strings.LastIndex(name, "."); i >= 0 {
+			name = name[i+1:]
+		}
+		if cvePocRespishVars[name] {
+			add(m[1])
+		}
+	}
+	// r.get("KEY")：解析 JSON 响应后取的字段名
+	for _, m := range reCvePocJSONKey.FindAllStringSubmatch(text, -1) {
+		add(m[1])
+	}
+	// README 里的「Success marker: XXX」
+	for _, m := range reCvePocMarker.FindAllStringSubmatch(text, -1) {
 		add(m[1])
 	}
 	for _, m := range reCvePocAssertIn.FindAllStringSubmatch(text, -1) {

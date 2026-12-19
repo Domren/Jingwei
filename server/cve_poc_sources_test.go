@@ -150,6 +150,84 @@ if "sql-syntax-error-marker" in r.text:
 	}
 }
 
+func TestCvePocFromScriptHTTPClient(t *testing.T) {
+	script := []byte(`import http.client, json
+c = http.client.HTTPConnection(target, 8080, timeout=25)
+c.request("POST", "/api/x", body=b"san")
+raw = c.getresponse().read().decode()
+if "NAMESPACED_TAG_RETAINED" in raw:
+    print("vuln")
+`)
+	out := cvePocFromScript(script, "CVE-2026-59167", "CVE-2026-59167")
+	if len(out) == 0 {
+		t.Fatal("应当从 http.client 产出模板")
+	}
+	body := string(out[0].Content)
+	if !strings.Contains(body, "POST") || !strings.Contains(body, "/api/x") {
+		t.Fatalf("方法或路径不对: %s", body)
+	}
+	if !strings.Contains(body, "NAMESPACED_TAG_RETAINED") {
+		t.Fatalf("应带上 in raw 判据: %s", body)
+	}
+	if _, err := pocparse.Parse(out[0].Content, "fallback"); err != nil {
+		t.Fatalf("模板非法: %v", err)
+	}
+}
+
+func TestCvePocFromScriptUrllib(t *testing.T) {
+	script := []byte(`import urllib.request
+url = "http://target/index.php?option=com_x"
+req = urllib.request.Request(url, data=b"task=getdatarow", method="POST")
+resp = urllib.request.urlopen(req).read().decode()
+if "POCBIT-76570-OK" in resp:
+    print("ok")
+`)
+	out := cvePocFromScript(script, "CVE-2026-76570", "CVE-2026-76570")
+	if len(out) == 0 {
+		t.Fatal("应当从 urllib 产出模板")
+	}
+	body := string(out[0].Content)
+	if !strings.Contains(body, "/index.php?option=com_x") {
+		t.Fatalf("路径不对: %s", body)
+	}
+	if !strings.Contains(body, "POCBIT-76570-OK") {
+		t.Fatalf("应带上响应关键字: %s", body)
+	}
+}
+
+func TestCvePocFromScriptSession(t *testing.T) {
+	script := []byte(`import requests
+s = requests.Session()
+r = s.post("http://target/login", data={"u": "admin"}, timeout=10)
+if "welcome-admin" in r.text:
+    print("ok")
+`)
+	out := cvePocFromScript(script, "CVE-2026-7777", "CVE-2026-7777")
+	if len(out) == 0 {
+		t.Fatal("应当从 requests.Session 产出模板")
+	}
+	if !strings.Contains(string(out[0].Content), "/login") {
+		t.Fatalf("路径不对: %s", string(out[0].Content))
+	}
+}
+
+func TestCvePocScriptWordsFromJSONKeys(t *testing.T) {
+	text := `r = json.loads(raw)
+if r.get("EVENT_HANDLER_RETAINED"):
+    print("x")
+`
+	words := cvePocScriptWords(text)
+	found := false
+	for _, w := range words {
+		if w == "EVENT_HANDLER_RETAINED" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("应从 r.get(\"KEY\") 提取判据，实际 %v", words)
+	}
+}
+
 func TestCvePocFromScriptRawHTTP(t *testing.T) {
 	txt := []byte("POST /admin/upload HTTP/1.1\nHost: target\nContent-Type: multipart/form-data; boundary=x\n\n--x\n")
 	out := cvePocFromScript(txt, "CVE-2026-3333", "CVE-2026-3333")
