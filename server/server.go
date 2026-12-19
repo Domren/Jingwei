@@ -362,6 +362,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		go s.runIntranetHeartbeat(ctx)
 		go s.runIntranetArtifactExpiry(ctx)
 		go s.runCVEPoCDaily(ctx)
+		go s.runTrafficPrune(ctx) // 流量保留：证据流量保活，其余超期清理
 	}
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	return s
@@ -4242,6 +4243,7 @@ func (s *Server) settingsPayload() map[string]any {
 	tunnelOn, tunnelTaskLimit, tunnelReqLimit, tunnelAnyProxy := s.tunnelSettings()
 	return map[string]any{
 		"traffic_capture":           s.m.TrafficEnabled(),
+		"traffic_retention_hours":   s.trafficRetentionHours(), // 流量保留期（小时，默认 24；证据流量不清理）
 		"agent_traffic_binding":     s.m.pg.GetBool(settingAgentTrafficBinding, true),
 		"task_intelligence_enabled": s.m.pg.GetBool(db.SettingTaskIntelligence, false),
 		db.SettingCredentialAgent:   s.m.pg.GetBool(db.SettingCredentialAgent, false),
@@ -4349,6 +4351,7 @@ func (s *Server) pgDetectPython(w http.ResponseWriter, r *http.Request) {
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		TrafficCapture      *bool `json:"traffic_capture"`
+		TrafficRetention    *int  `json:"traffic_retention_hours"` // 流量保留期（小时，1–8760，默认 24）
 		AgentTrafficBinding *bool `json:"agent_traffic_binding"`
 		TaskIntelligence    *bool `json:"task_intelligence_enabled"`
 		CredentialAgent     *bool `json:"credential_agent_enabled"`
@@ -4408,6 +4411,17 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	if req.TrafficRetention != nil {
+		n := *req.TrafficRetention
+		if n < minTrafficRetentionHours || n > maxTrafficRetentionHours {
+			writeErr(w, 400, "traffic_retention_hours 需在 1–8760 之间")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingTrafficRetentionHours, strconv.Itoa(n)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
 	}
 	if req.ICPOCRURL != nil {
 		v := strings.TrimSpace(*req.ICPOCRURL)
