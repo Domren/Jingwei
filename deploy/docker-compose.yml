@@ -17,7 +17,7 @@ services:
     restart: unless-stopped
 
   jingwei:
-    image: ${JINGWEI_IMAGE:-ghcr.io/domren/jingwei:2.2.2}
+    image: ${JINGWEI_IMAGE:-ghcr.io/domren/jingwei:2.2.3}
     depends_on:
       postgres:
         condition: service_healthy
@@ -25,6 +25,9 @@ services:
       JINGWEI_PG_DSN: ${JINGWEI_PG_DSN:-postgres://${POSTGRES_USER:-jingwei}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-jingwei}?sslmode=disable}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      # CVE PoC 采集的 GitHub 搜索 token：不配时搜索 API 仅 10 次/分钟，采集极慢。
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GH_TOKEN: ${GH_TOKEN:-}
       JINGWEI_LLM_PROVIDER: ${JINGWEI_LLM_PROVIDER:-}
       JINGWEI_AUTH_CAPTCHA: ${JINGWEI_AUTH_CAPTCHA:-}
       JINGWEI_LLM_MODEL: ${JINGWEI_LLM_MODEL:-}

@@ -291,6 +291,11 @@ type TemplateMeta struct {
 	TemplateID string
 	Name       string
 	Tags       []string
+	// Fingerprint 是 CVE PoC 采集时从厂商+产品推导出的指纹词（如 "apache log4j2"）。
+	// 由 poc_catalog 关联填充，用于让国产/自动采集的 PoC 也能被技术指纹命中。
+	Fingerprint string
+	Vendor      string
+	Category    string
 }
 
 // MatchTemplates returns template row IDs whose tags, id or name match one of
@@ -329,6 +334,16 @@ func MatchTemplates(techs []string, metas []TemplateMeta) []int64 {
 				tokens := tokenize(m.TemplateID + " " + m.Name)
 				for t := range tokens {
 					if aliases[t] {
+						matched = true
+						break
+					}
+				}
+			}
+			// 国产/自动采集的 PoC 目录条目靠 fingerprint 描述「厂商+产品」，
+			// 原来只比 Tags/ID/Name，这批 PoC 即使写对了指纹也永远选不上。
+			if !matched && m.Fingerprint != "" {
+				for t := range tokenize(m.Fingerprint) {
+					if aliases[t] || aliases[normToken(t)] {
 						matched = true
 						break
 					}

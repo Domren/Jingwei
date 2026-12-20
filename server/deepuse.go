@@ -536,7 +536,7 @@ func (r *deepRun) selectDeepTemplates(target string) ([]db.POCTemplate, error) {
 		if p.Protocol == "workflow" {
 			continue
 		}
-		smeta = append(smeta, scanner.TemplateMeta{ID: p.ID, TemplateID: p.TemplateID, Name: p.Name, Tags: p.Tags})
+		smeta = append(smeta, scanner.TemplateMeta{ID: p.ID, TemplateID: p.TemplateID, Name: p.Name, Tags: p.Tags, Fingerprint: p.Fingerprint})
 	}
 	matched := scanner.MatchTemplates(techs, smeta)
 	if len(matched) == 0 {

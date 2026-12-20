@@ -943,21 +943,51 @@ LIMIT 1`, scanID).Scan(&id)
 
 // ListEnabledPOCMetadata returns enabled templates without their YAML bodies,
 // used to match fingerprints before loading only the selected templates.
+// 关联 poc_catalog 带出国产/自动采集 PoC 的厂商与指纹词：只靠 Tags/ID/Name 匹配时，
+// 这批 PoC 即使写对了 fingerprint 也永远选不上（实测 8 条里 7 条命中不了资产）。
+const pocColsJoined = `t.id, t.template_id, t.name, t.severity, t.protocol, t.cve_id, t.cwe_id, t.cvss_score,
+       t.tags::text, t.author, t.description, t.refs::text, t.source, t.source_url, t.digest, t.enabled,
+       t.created_at, t.updated_at, octet_length(t.content)`
+
 func (d *DB) ListEnabledPOCMetadata() ([]POCTemplate, error) {
-	rows, err := d.Query(`SELECT ` + pocCols + ` FROM poc_templates WHERE enabled ORDER BY id`)
+	rows, err := d.Query(`SELECT ` + pocColsJoined + `,
+       COALESCE(c.vendor,''), COALESCE(c.fingerprint,''), COALESCE(c.category,''), COALESCE(c.confidence,'')
+FROM poc_templates t
+LEFT JOIN poc_catalog c ON c.template_id = t.template_id
+WHERE t.enabled ORDER BY t.id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []POCTemplate{}
 	for rows.Next() {
-		p, err := scanPOC(rows)
+		p, err := scanPOCWithCatalog(rows)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// scanPOCWithCatalog 在标准 POC 列之后多读 4 列 poc_catalog 元数据。
+func scanPOCWithCatalog(row interface{ Scan(...any) error }) (POCTemplate, error) {
+	var p POCTemplate
+	var tags, refs string
+	var cvss sql.NullFloat64
+	err := row.Scan(&p.ID, &p.TemplateID, &p.Name, &p.Severity, &p.Protocol, &p.CVEID, &p.CWEID,
+		&cvss, &tags, &p.Author, &p.Description, &refs, &p.Source, &p.SourceURL, &p.Digest,
+		&p.Enabled, &p.CreatedAt, &p.UpdatedAt, &p.SizeBytes,
+		&p.Vendor, &p.Fingerprint, &p.Category, &p.Confidence)
+	if err != nil {
+		return p, err
+	}
+	if cvss.Valid {
+		p.CVSSScore = &cvss.Float64
+	}
+	p.Tags = decodeStringList(tags)
+	p.References = decodeStringList(refs)
+	return p, nil
 }
 
 // ListEnabledPOCContents returns enabled templates with bodies for a full scan,

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -168,5 +169,27 @@ func TestCvePocIDIsASCII(t *testing.T) {
 	id := cvePocID("CVE-2026-12345", "seed")
 	if strings.ToLower(id) != id || !strings.HasPrefix(id, "cve-cve-2026-12345-") {
 		t.Fatalf("id 应为小写 ASCII 且带前缀: %s", id)
+	}
+}
+
+// 采集器误标回归：搜索失败（限流/DNS/超时）时不能标 none，那是「确认查过且没有」的语义。
+// 一旦误标，这个 CVE 在冷却期内不会再进队列，而网络问题恢复后也不会被重试。
+func TestCvePocShouldMarkNone(t *testing.T) {
+	cases := []struct {
+		name  string
+		repos []string
+		err   error
+		want  bool
+	}{
+		{"搜索成功且无仓库", nil, nil, true},
+		{"搜索成功有仓库", []string{"a/b"}, nil, false},
+		{"限流失败", nil, errors.New("GitHub 限流"), false},
+		{"DNS 失败", nil, errors.New("dial tcp: lookup: no such host"), false},
+		{"超时但有部分结果", []string{"a/b"}, errors.New("context deadline exceeded"), false},
+	}
+	for _, c := range cases {
+		if got := cvePocShouldMarkNone(c.repos, c.err); got != c.want {
+			t.Fatalf("%s: 得到 %v，期望 %v", c.name, got, c.want)
+		}
 	}
 }

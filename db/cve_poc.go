@@ -25,10 +25,16 @@ type CVEIntel struct {
 	LastCheckedAt    *time.Time `json:"last_checked_at"`
 }
 
+// cvePoCRecheckCoolDown 是「查过但没找到 PoC」的 CVE 多久后允许重新进采集队列。
+// 没有冷却期时，采集器按固定优先级排序会永远只跑最前面那一批（处理完又被标回 none），
+// 后面几万个目标永远轮不到；冷却期 + 最久未检查优先，才能让队列持续向前推进。
+const cvePoCRecheckCoolDown = 30 * 24 * time.Hour
+
 type CVEIntelFilter struct {
 	Query       string
 	OnlyTarget  bool
-	OnlyMissing bool
+	OnlyMissing bool // 纯 poc_status='none'（列表展示用，不跳过冷却）
+	OnlyStale   bool // 采集用：none 且（从未检查 或 超过冷却期），按最久未检查优先
 	Page        int
 	Size        int
 }
@@ -92,7 +98,14 @@ func (d *DB) ListCVEIntel(f CVEIntelFilter) ([]CVEIntel, int, error) {
 	if f.OnlyTarget {
 		where = append(where, `is_target = true`)
 	}
-	if f.OnlyMissing {
+	if f.OnlyStale {
+		// 只选「从未检查」或「超过冷却期」的 none：已检查过的在冷却期内不再入选，
+		// 配合下面的 last_checked_at 升序，采集队列才会持续向后推进而不是空转。
+		secs := int(cvePoCRecheckCoolDown / time.Second)
+		where = append(where, `(poc_status = 'none' AND (last_checked_at IS NULL OR last_checked_at < now() - ($`+
+			itoaInt(len(args)+1)+`::int * interval '1 second')))`)
+		args = append(args, secs)
+	} else if f.OnlyMissing {
 		where = append(where, `poc_status = 'none'`)
 	}
 	cond := ""
@@ -111,8 +124,12 @@ func (d *DB) ListCVEIntel(f CVEIntelFilter) ([]CVEIntel, int, error) {
 	if page < 0 {
 		page = 0
 	}
-	rows, err := d.Query(`SELECT `+cveIntelCols+` FROM cve_intel`+cond+
-		` ORDER BY priority DESC, published_at DESC NULLS LAST LIMIT $`+itoaInt(len(args)+1)+
+	order := ` ORDER BY priority DESC, published_at DESC NULLS LAST`
+	if f.OnlyStale {
+		order = ` ORDER BY last_checked_at ASC NULLS FIRST, priority DESC, published_at DESC NULLS LAST`
+	}
+	rows, err := d.Query(`SELECT `+cveIntelCols+` FROM cve_intel`+cond+order+
+		` LIMIT $`+itoaInt(len(args)+1)+
 		` OFFSET $`+itoaInt(len(args)+2), append(args, size, page*size)...)
 	if err != nil {
 		return nil, 0, err
@@ -134,6 +151,16 @@ func (d *DB) MarkCVEPoC(cveID, status string, count int) error {
 	_, err := d.Exec(`UPDATE cve_intel
 		SET poc_status = $2, poc_count = $3, last_checked_at = now(), updated_at = now()
 		WHERE cve_id = $1`, cveID, status, count)
+	return err
+}
+
+// MarkCVEPoCChecked 只记录「这一轮查过」，不改 poc_status。
+// 搜索/下载失败（限流、DNS、超时）时用它：既推进采集队列（last_checked_at 不再为 NULL，
+// 下一轮会被冷却期排除），又不把「没查成」误写成「确认没有 PoC」。30 天后自动重试。
+func (d *DB) MarkCVEPoCChecked(cveID string) error {
+	_, err := d.Exec(`UPDATE cve_intel
+		SET last_checked_at = now(), updated_at = now()
+		WHERE cve_id = $1`, cveID)
 	return err
 }
 

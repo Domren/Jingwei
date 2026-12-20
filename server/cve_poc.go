@@ -745,16 +745,26 @@ func (s *Server) cvePocMetaOf(cveID string) cvePocMeta {
 
 var reCvePocIDShape = regexp.MustCompile(`^CVE-\d{4}-\d{4,}$`)
 
+// cvePocShouldMarkNone 决定是否把 CVE 标成「确认没有 PoC」。
+// 只有「搜索成功且确实没找到仓库」才算确认；任何失败（限流/DNS/超时）都不能标，
+// 否则还没真正查过的 CVE 会被永久跳过，采集器会在固定排序下空转。
+func cvePocShouldMarkNone(repos []string, err error) bool {
+	return err == nil && len(repos) == 0
+}
+
 // cvePocHarvest 按优先级给缺 PoC 的目标 CVE 找公开 PoC 并入库。
 //
+// 队列推进：用 OnlyStale（30 天冷却 + 最久未检查优先）取任务，处理完的会带上
+// last_checked_at，下一轮不再入选，否则固定排序下永远只跑最前面那几个。
 // 限流处理：GitHub 搜索 API 未带 token 只有 10 次/分钟，撞限流不再整轮中止，
 // 而是原地等待后重试同一个 CVE——否则一千多个目标永远只能跑前几个。
+// 网络/DNS 失败同样重试，且一律不标成 none（那是「确认没有 PoC」的语义）。
 func (s *Server) cvePocHarvest(ctx context.Context, limit int) (fetched, created, skipped int, err error) {
 	cfg := s.cvePocSettings()
 	if limit <= 0 {
 		limit = cfg.PerRun
 	}
-	items, _, err := s.m.pg.ListCVEIntel(db.CVEIntelFilter{OnlyTarget: true, OnlyMissing: true, Page: 0, Size: limit})
+	items, _, err := s.m.pg.ListCVEIntel(db.CVEIntelFilter{OnlyTarget: true, OnlyStale: true, Page: 0, Size: limit})
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -775,33 +785,43 @@ func (s *Server) cvePocHarvest(ctx context.Context, limit int) (fetched, created
 				break
 			}
 			log.Printf("[cve-poc] %s 搜索失败（第 %d 次）：%v", it.CVEID, attempt+1, err)
-			if !strings.Contains(err.Error(), "限流") {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return fetched, created, skipped, ctx.Err()
-			case <-time.After(70 * time.Second): // 等限流窗口过去再试
+			rateLimited := strings.Contains(err.Error(), "限流")
+			if attempt < 2 {
+				wait := 2 * time.Second // DNS/网络抖动，短退避即可
+				if rateLimited {
+					wait = 70 * time.Second // 等限流窗口过去再试
+				}
+				select {
+				case <-ctx.Done():
+					return fetched, created, skipped, ctx.Err()
+				case <-time.After(wait):
+				}
 			}
 		}
-		if len(repos) == 0 {
-			// 搜索失败时不能标记成「没有 PoC」：那会把还没查过的 CVE 永久跳过。
-			if err != nil && strings.Contains(err.Error(), "限流") {
-				log.Printf("[cve-poc] %s 仍被限流，本轮跳过（不标记）", it.CVEID)
-				skipped++
-				time.Sleep(gap)
-				continue
-			}
+		if cvePocShouldMarkNone(repos, err) {
 			_ = s.m.pg.MarkCVEPoC(it.CVEID, "none", 0)
 			skipped++
 			time.Sleep(gap)
 			continue
 		}
+		if len(repos) == 0 {
+			// 搜索失败（限流、DNS、网络超时）不能标成「没有 PoC」（none 表示确认查过且没有）。
+			// 但必须记录检查时间：否则 last_checked_at 一直是 NULL，在 NULLS FIRST 排序下
+			// 每轮都排最前，队列反而彻底卡死。只 touch 不改状态，30 天后自动重试。
+			log.Printf("[cve-poc] %s 搜索未成功，仅记录检查时间：%v", it.CVEID, err)
+			_ = s.m.pg.MarkCVEPoCChecked(it.CVEID)
+			skipped++
+			time.Sleep(gap)
+			continue
+		}
 		n := 0
+		harvestFailed := false
 		for _, repo := range repos {
 			got, err := s.cvePocHarvestRepo(ctx, repo, meta)
 			if err != nil {
 				log.Printf("[cve-poc] %s 仓库 %s 处理失败：%v", it.CVEID, repo, err)
+				harvestFailed = true
+				continue
 			}
 			n += got
 			if n > 0 {
@@ -811,6 +831,11 @@ func (s *Server) cvePocHarvest(ctx context.Context, limit int) (fetched, created
 		if n > 0 {
 			created += n
 			_ = s.m.pg.MarkCVEPoC(it.CVEID, "imported", n)
+		} else if harvestFailed {
+			// 搜到了仓库但下载/解压全失败（DNS/网络/限流）：同样只 touch，不误标 none。
+			log.Printf("[cve-poc] %s 仓库处理均失败，仅记录检查时间", it.CVEID)
+			_ = s.m.pg.MarkCVEPoCChecked(it.CVEID)
+			skipped++
 		} else {
 			_ = s.m.pg.MarkCVEPoC(it.CVEID, "none", 0)
 			skipped++

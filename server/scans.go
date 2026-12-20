@@ -2373,7 +2373,7 @@ func (r *scanRun) selectTemplates(services []scanner.WebService) ([]scanner.Nucl
 				continue
 			}
 			rankByID[p.ID] = rank
-			smeta = append(smeta, scanner.TemplateMeta{ID: p.ID, TemplateID: p.TemplateID, Name: p.Name, Tags: p.Tags})
+			smeta = append(smeta, scanner.TemplateMeta{ID: p.ID, TemplateID: p.TemplateID, Name: p.Name, Tags: p.Tags, Fingerprint: p.Fingerprint})
 		}
 		ids := scanner.MatchTemplates(techs, smeta)
 		if len(versionRanges) > 0 {

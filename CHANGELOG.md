@@ -2,6 +2,31 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [2.2.3] - 2026-12-20
+
+### 修复
+
+- **CVE PoC 采集器空转**：采集原按固定优先级反复取同一批 `poc_status='none'` 的 CVE，
+  处理完又标回 `none`，8.9 万目标里始终只有最前几个被查。新增 `OnlyStale` 过滤
+  （30 天冷却 + 最久未检查优先），已检查的下一轮不再入选，队列持续推进。
+- **网络失败不再误标「没有 PoC」**：搜索/下载失败（限流、DNS、超时）原来直接写
+  `none`，把还没查成的 CVE 永久跳过。新增 `MarkCVEPoCChecked` 只记录检查时间、
+  不改状态；配合冷却期 30 天后自动重试。失败重试区分限流（等 70s）与网络抖动（等 2s）。
+- **PoC 指纹关联断点**：`poc_catalog.fingerprint` 虽写入但从未参与模板匹配——
+  `MatchTemplates` 原来只比 Tags/模板 ID/Name。现在 `TemplateMeta` 携带 fingerprint，
+  `ListEnabledPOCMetadata` 关联 `poc_catalog` 带出厂商/指纹/分类/置信度，预扫、完整扫描、
+  深度利用三个入口统一传入，自动采集的 PoC 能被资产指纹选中。
+
+### 新增
+
+- **部署可注入 GitHub token**：`GITHUB_TOKEN` / `GH_TOKEN` 补进两份 compose 与
+  `.env.example`，采集器不再只能跑 10 次/分钟的匿名限流。
+
+### 验证
+
+- 新增 3 个专项测试（采集队列冷却/网络失败不误标/指纹匹配），db 用真实 PG 跑通；
+  `go build ./...`、`go vet`、`go test ./...` 全绿（仅剩 1 个既有无关测试失败）。
+
 ## [2.2.2] - 2026-12-20
 
 ### 新增
