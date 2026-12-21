@@ -56,6 +56,7 @@ const task: Record<string, StatusMeta> = {
   paused: { label: "暂停", tone: "amber" },
   done: { label: "完成", tone: "green" },
   failed: { label: "失败", tone: "red" },
+  canceled: { label: "已取消", tone: "slate" },
   // 历史兼容：超时视为失败；预算/空跑收尾视为完成。
   timeout: { label: "失败", tone: "red" },
   budget: { label: "完成", tone: "green" },

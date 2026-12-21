@@ -2024,6 +2024,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return {
       total: mockFindings.length,
       pending: mockFindings.filter((f) => f.status === "pending").length,
+      confirmed: mockFindings.filter((f) => f.status === "confirmed").length,
+      confirmed_critical: mockFindings.filter((f) => f.status === "confirmed" && f.severity === "critical").length,
+      confirmed_high: mockFindings.filter((f) => f.status === "confirmed" && f.severity === "high").length,
+      confirmed_medium: mockFindings.filter((f) => f.status === "confirmed" && f.severity === "medium").length,
+      confirmed_low: mockFindings.filter((f) => f.status === "confirmed" && f.severity === "low").length,
       critical: mockFindings.filter((f) => f.severity === "critical").length,
       high: mockFindings.filter((f) => f.severity === "high").length,
       medium: mockFindings.filter((f) => f.severity === "medium").length,
@@ -2435,6 +2440,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       if (anchored.length > 0) assets[id] = anchored;
     }
     return { items, total: matched.length, page, size, edges, refs, assets };
+  }
+  if (path === "/exploration/activity/latest") {
+    const since = Number(q.get("since") ?? 0);
+    const limit = Math.min(200, Math.max(1, Number(q.get("limit") ?? 30)));
+    const items = mockActivity.filter((item) => item.seq > since && item.kind !== "usage")
+      .sort((a, b) => b.seq - a.seq).slice(0, limit);
+    return { items, cursor: items[0]?.seq ?? since };
   }
   if (path === "/exploration/activity" && seg.length === 2) {
     const since = Number(q.get("since") ?? 0);

@@ -8,7 +8,6 @@ import {
   ActivityIcon,
   ArrowUpRightIcon,
   BugIcon,
-  ClockIcon,
   NetworkIcon,
   ShieldCheckIcon,
   TargetIcon,
@@ -24,20 +23,14 @@ import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
 import type {
   Activity,
-  Agent,
-  ConvTokenSummary,
   Finding,
+  FindingStats,
   InterceptPending,
-  LLMProfile,
-  MCPServer,
   Settings,
-  SkillItem,
   Stats,
   ScanTask,
   SubdomainTask,
   Task,
-  TokenTotal,
-  Tool,
   TrafficExchange,
   UsageStats,
 } from "@/lib/types";
@@ -46,26 +39,38 @@ import { cn } from "@/lib/utils";
 // ── chart constants ───────────────────────────────────────────────────────────
 
 const dailyTrendConfig = {
-  input: { label: "输入", color: "hsl(217 91% 60%)" },
+  input: { label: "输入(未命中)", color: "hsl(217 91% 60%)" },
   output: { label: "输出", color: "hsl(263 70% 60%)" },
   cacheRead: { label: "缓存读", color: "hsl(160 60% 45%)" },
 } satisfies ChartConfig;
 
 // 全局追踪快照：来自 /api/overview 的聚合结构（三类工作单元一次拉齐）。
+type OverviewFindings = {
+  total: number;
+  pending: number;
+  confirmed: number;
+  confirmed_critical: number;
+  confirmed_high: number;
+  confirmed_medium: number;
+  confirmed_low: number;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  distinct_total: number;
+};
 type ApiOverview = {
   ts: number;
   server: { version: string; uptime_secs: number };
   tasks: { items: Task[]; counts: Record<string, number> };
-  scans: { items: ScanTask[]; counts: Record<string, number> };
+  scans: { items: ScanTask[]; counts: Record<string, number>; total?: number };
   subdomains: { items: SubdomainTask[]; counts: Record<string, number> };
+  findings?: OverviewFindings;
+  scan_results?: { total: number; with_finding: number; last_24h: number; last_24h_with_finding: number };
 };
 
-function fmtDurMs(ms: number): string {
-  if (ms < 0) ms = 0;
-  const m = Math.floor(ms / 60000);
-  const sec = Math.floor((ms % 60000) / 1000);
-  return m > 0 ? `${m}分${sec}秒` : `${sec}秒`;
-}
+// 活动流条目：全局最新活动附带所属任务信息。
+type LatestActivity = Activity & { task_id?: string; task_name?: string };
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -154,21 +159,16 @@ export default function DashboardPage() {
   // 统计卡片必须用 counts，否则数字会随截断而偏小。
   const [taskCounts, setTaskCounts] = React.useState<Record<string, number>>({});
   const [findings, setFindings] = React.useState<Finding[]>([]);
+  // 全表发现统计（确认发现/严重度分档）——不再从截断的 findings 数组算。
+  const [findingStats, setFindingStats] = React.useState<FindingStats | null>(null);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [settings, setSettings] = React.useState<Settings | null>(null);
   const [pending, setPending] = React.useState<InterceptPending[]>([]);
-  const [activity, setActivity] = React.useState<Activity[]>([]);
-  const [tokens, setTokens] = React.useState<TokenTotal | null>(null);
-  const [convTokens, setConvTokens] = React.useState<ConvTokenSummary[]>([]);
+  const [activity, setActivity] = React.useState<LatestActivity[]>([]);
   const [usageStats, setUsageStats] = React.useState<UsageStats | null>(null);
   const [assetCounts, setAssetCounts] = React.useState<Record<string, number>>({});
   const [traffic, setTraffic] = React.useState<TrafficExchange[]>([]);
-  const [agents, setAgents] = React.useState<Agent[]>([]);
-  const [mcpServers, setMcpServers] = React.useState<MCPServer[]>([]);
-  const [skills, setSkills] = React.useState<SkillItem[]>([]);
-  const [tools, setTools] = React.useState<Tool[]>([]);
   const [overview, setOverview] = React.useState<ApiOverview | null>(null);
-  const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
 
   // 全局追踪：一次拉三类工作单元（渗透/漏扫/子域名）。任务列表也来自这里
   // （items 是后端截断后的最近若干条，counts 是全量计数）——此前单独轮询
@@ -201,6 +201,9 @@ export default function DashboardPage() {
   }, []);
 
   // The remaining fast sources stay batched so one poll causes a single render.
+  // 发现统计走 /exploration/findings/stats（全表聚合，~80ms）；最近发现只取 8 条
+  // （此前每 5 秒拉 /exploration/findings 全量 500 条裸数组 = 2.8MB/次，又慢又重）。
+  // 活动流走全局最新活动接口（跨任务、已过滤 usage、按 id 倒序）。
   React.useEffect(() => {
     let alive = true;
     let loading = false;
@@ -208,23 +211,21 @@ export default function DashboardPage() {
       if (loading) return;
       loading = true;
       try {
-        const [findings, stats, settings, pending, activity, tokens, conversationTokens] = await Promise.all([
-          api.findings(),
+        const [stats, settings, pending, activity, findingStats, recent] = await Promise.all([
           api.stats(),
           api.settings(),
           api.interceptPending(),
-          api.activity(undefined, { limit: 30 }),
-          api.tokenStats(),
-          api.conversationTokens(),
+          api.activityLatest({ limit: 30 }),
+          api.findingStats(),
+          api.findingsPage({ page: 1, pageSize: 8, sort: "time" }),
         ]);
         if (!alive) return;
-        setFindings(findings);
         setStats(stats);
         setSettings(settings);
         setPending(pending);
         setActivity(activity.items);
-        setTokens(tokens.total ?? null);
-        setConvTokens(conversationTokens);
+        setFindingStats(findingStats);
+        setFindings(recent.items);
       } catch {
         // Preserve stale data and retry on the next interval.
       } finally {
@@ -239,32 +240,27 @@ export default function DashboardPage() {
     };
   }, []);
 
-  // slow poll: traffic, assets, system-static (every 15s)
+  // slow poll: traffic, assets, token usage (every 15s)
   React.useEffect(() => {
     let alive = true;
+    let loading = false;
     const load = async () => {
+      if (loading) return;
+      loading = true;
       try {
-        const [traf, counts, agentList, mcpList, skillList, toolList, profileList, usage] = await Promise.all([
+        const [traf, counts, usage] = await Promise.all([
           api.traffic(0, 50),
           api.assetCounts(),
-          api.agents(),
-          api.mcpServers(),
-          api.skills(),
-          api.tools(),
-          api.llmProfiles(),
           api.usageStats(365),
         ]);
         if (!alive) return;
         setTraffic(traf.exchanges ?? []);
         setAssetCounts(counts ?? {});
-        setAgents(agentList);
-        setMcpServers(mcpList);
-        setSkills(skillList);
-        setTools(toolList);
-        setLLMProfiles(profileList);
         setUsageStats(usage);
       } catch {
         /* transient errors */
+      } finally {
+        loading = false;
       }
     };
     void load();
@@ -290,20 +286,15 @@ export default function DashboardPage() {
     [tasksByStatus],
   );
 
-  const findingsBySev = React.useMemo(() => {
-    const m = { critical: 0, high: 0, medium: 0, low: 0 };
-    for (const f of findings) {
-      if (f.severity in m) m[f.severity as keyof typeof m]++;
-    }
-    return m;
-  }, [findings]);
-
-  const sortedTasks = React.useMemo(
-    () =>
-      [...tasks]
-        .sort((a, b) => (b.last_activity_unix ?? b.created_unix ?? 0) - (a.last_activity_unix ?? a.created_unix ?? 0))
-        .slice(0, 5),
-    [tasks],
+  // 确认发现的严重度分档：用全表聚合 stats（不再从截断的 findings 数组累加）。
+  const findingsBySev = React.useMemo(
+    () => ({
+      critical: findingStats?.confirmed_critical ?? 0,
+      high: findingStats?.confirmed_high ?? 0,
+      medium: findingStats?.confirmed_medium ?? 0,
+      low: findingStats?.confirmed_low ?? 0,
+    }),
+    [findingStats],
   );
 
   const recentFindings = React.useMemo(
@@ -311,14 +302,8 @@ export default function DashboardPage() {
     [findings],
   );
 
-  const recentActivity = React.useMemo(
-    () =>
-      [...activity]
-        .filter((a) => a.kind !== "usage")
-        .sort((a, b) => b.seq - a.seq)
-        .slice(0, 6),
-    [activity],
-  );
+  // 服务端已按 id 倒序返回全局最新活动（跨任务、已过滤 usage），这里直接取前 6 条。
+  const recentActivity = React.useMemo(() => activity.slice(0, 6), [activity]);
 
   const totalAssets = React.useMemo(() => Object.values(assetCounts).reduce((a, b) => a + b, 0), [assetCounts]);
 
@@ -348,85 +333,47 @@ export default function DashboardPage() {
   const recentTraffic = [...traffic].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 5);
 
   // system
-  const activeProfile = llmProfiles.find((p) => p.is_default);
-  const enabledTools = tools.filter((t) => t.enabled);
   const pendingCount = pending.length;
 
   // ── token stats per LLM profile ──────────────────────────────────────────
-  // tasks whose llm_profile_id is null/undefined used the active default profile
-  const defaultProfileId = activeProfile ? Number(activeProfile.id) : null;
-
-  // 数据源开关：旧版 = activity（task.tokens + 会话），新版 = llm_usage 计量账本。
-  const [tokenVersion, setTokenVersion] = React.useState<"old" | "new">("old");
-  // selected profile tab: "all" = 全部; number = specific profile id
-  const [tokenTab, setTokenTab] = React.useState<number | null | "all">("all");
+  // 数据源只有 llm_usage 计量账本（逐次调用精确、含中断消耗、带 profile_name）。
+  // 动态 LLM 池没有全局默认配置，所以不依赖 is_default：profile 分栏直接
+  // 按 llm_usage 的 profile_name 聚合，历史上没有归属的调用也各自成桶、计入「全部」。
+  // selected profile tab: "all" = 全部; string = specific profile_name
+  const [tokenTab, setTokenTab] = React.useState<string>("all");
   // day range for the daily bar chart
   const [tokenDays, setTokenDays] = React.useState<7 | 30 | 90 | 180 | 365>(30);
 
-  // profile 名 → id，用于把 llm_usage 的 profile_name 映射到现有 profile 分栏。
-  const profileIdByName = React.useMemo(() => {
-    const m = new Map<string, number>();
-    for (const p of llmProfiles) m.set(p.name, Number(p.id));
-    return m;
-  }, [llmProfiles]);
+  type Bucket = { input: number; output: number; cacheRead: number; cacheWrite: number; calls: number; taskCount: number };
 
-  type Bucket = { input: number; output: number; cacheRead: number; cacheWrite: number; taskCount: number };
-
-  // 旧版：按 profile 归桶（来自 activity 的 task.tokens + 会话用量）。
-  const tokenByProfileOld = React.useMemo<Map<number | null, Bucket>>(() => {
-    const m = new Map<number | null, Bucket>();
-    const fold = (key: number | null, inp: number, out: number, cr: number, cw: number, addTask: boolean) => {
-      const prev = m.get(key) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
-      m.set(key, {
-        input: prev.input + inp,
-        output: prev.output + out,
-        cacheRead: prev.cacheRead + cr,
-        cacheWrite: prev.cacheWrite + cw,
-        taskCount: prev.taskCount + (addTask ? 1 : 0),
-      });
-    };
-    for (const t of tasks) {
-      fold(
-        t.llm_profile_id ?? defaultProfileId,
-        t.tokens?.input_tokens ?? 0,
-        t.tokens?.output_tokens ?? 0,
-        t.tokens?.cache_read_tokens ?? 0,
-        t.tokens?.cache_write_tokens ?? 0,
-        true,
-      );
-    }
-    for (const c of convTokens) {
-      fold(
-        c.llm_profile_id ?? defaultProfileId,
-        c.input_tokens,
-        c.output_tokens,
-        c.cache_read_tokens,
-        c.cache_write_tokens,
-        false,
-      );
-    }
-    return m;
-  }, [tasks, convTokens, defaultProfileId]);
-
-  // 新版：按 profile 归桶（来自 llm_usage 全局聚合，逐次调用精确）。
-  const tokenByProfileNew = React.useMemo<Map<number | null, Bucket>>(() => {
-    const m = new Map<number | null, Bucket>();
+  // 按 profile_name 归桶（来自 llm_usage 全局聚合，逐次调用精确）。
+  const tokenByProfile = React.useMemo<Map<string, Bucket>>(() => {
+    const m = new Map<string, Bucket>();
     for (const p of usageStats?.by_profile ?? []) {
-      // 未匹配到现有 profile（改名/删除/空名）→ 落到默认桶，仍计入「全部」。
-      const key = profileIdByName.get(p.profile_name) ?? defaultProfileId;
-      const prev = m.get(key) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
+      const key = p.profile_name ?? "";
+      const prev = m.get(key) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0, taskCount: 0 };
       m.set(key, {
         input: prev.input + p.input_tokens,
         output: prev.output + p.output_tokens,
         cacheRead: prev.cacheRead + p.cache_read_tokens,
         cacheWrite: prev.cacheWrite + p.cache_write_tokens,
+        calls: prev.calls + p.calls,
         taskCount: prev.taskCount + p.tasks,
       });
     }
     return m;
-  }, [usageStats, profileIdByName, defaultProfileId]);
+  }, [usageStats]);
 
-  const tokenByProfile = tokenVersion === "new" ? tokenByProfileNew : tokenByProfileOld;
+  // profile 分栏列表：按消耗倒序（by_profile 已排序）。
+  const tokenProfiles = React.useMemo(
+    () => (usageStats?.by_profile ?? []).map((p) => p.profile_name ?? ""),
+    [usageStats],
+  );
+
+  // 若选中的 profile 在新数据里消失（改名/清空），回落到「全部」。
+  React.useEffect(() => {
+    if (tokenTab !== "all" && usageStats && !tokenByProfile.has(tokenTab)) setTokenTab("all");
+  }, [tokenTab, usageStats, tokenByProfile]);
 
   const displayedTokens = React.useMemo(() => {
     if (tokenTab === "all") {
@@ -434,69 +381,40 @@ export default function DashboardPage() {
         output = 0,
         cacheRead = 0,
         cacheWrite = 0,
-        taskCount = 0;
+        calls = 0;
       for (const v of tokenByProfile.values()) {
         input += v.input;
         output += v.output;
         cacheRead += v.cacheRead;
         cacheWrite += v.cacheWrite;
-        taskCount += v.taskCount;
+        calls += v.calls;
       }
-      return { input, output, cacheRead, cacheWrite, taskCount };
+      return { input, output, cacheRead, cacheWrite, calls };
     }
-    const v = tokenByProfile.get(tokenTab as number | null);
+    const v = tokenByProfile.get(tokenTab);
     return v
-      ? { input: v.input, output: v.output, cacheRead: v.cacheRead, cacheWrite: v.cacheWrite, taskCount: v.taskCount }
-      : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
+      ? { input: v.input, output: v.output, cacheRead: v.cacheRead, cacheWrite: v.cacheWrite, calls: v.calls }
+      : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 };
   }, [tokenTab, tokenByProfile]);
 
-  // 旧版每日：把任务/会话的总量按其创建日期归桶（近似，非真实每日消耗）。
-  const dailyTokenDataOld = React.useMemo(() => {
-    const now = new Date();
-    now.setDate(now.getDate() - tokenDays);
-    const cutoff = now.toISOString().slice(0, 10);
-    const m = new Map<string, { input: number; output: number; cacheRead: number }>();
-    const fold = (date: string, inp: number, out: number, cr: number) => {
-      if (date < cutoff) return;
-      const prev = m.get(date) ?? { input: 0, output: 0, cacheRead: 0 };
-      m.set(date, { input: prev.input + inp, output: prev.output + out, cacheRead: prev.cacheRead + cr });
-    };
-    for (const t of tasks) {
-      if (tokenTab !== "all" && (t.llm_profile_id ?? defaultProfileId) !== tokenTab) continue;
-      fold(
-        t.created_at.slice(0, 10),
-        t.tokens?.input_tokens ?? 0,
-        t.tokens?.output_tokens ?? 0,
-        t.tokens?.cache_read_tokens ?? 0,
-      );
-    }
-    for (const c of convTokens) {
-      if (tokenTab !== "all" && (c.llm_profile_id ?? defaultProfileId) !== tokenTab) continue;
-      fold(c.created_at.slice(0, 10), c.input_tokens, c.output_tokens, c.cache_read_tokens);
-    }
-    return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date: date.slice(5), ...v }));
-  }, [tasks, convTokens, tokenDays, tokenTab, defaultProfileId]);
-
-  // 新版每日：来自 llm_usage 的真实每日消耗（ts 是实际调用时刻）。
-  const dailyTokenDataNew = React.useMemo(() => {
+  // 每日消耗：来自 llm_usage 的真实每日调用（ts 是实际调用时刻，按 UTC 日分桶）。
+  const dailyTokenData = React.useMemo(() => {
     const now = new Date();
     now.setDate(now.getDate() - tokenDays);
     const cutoff = now.toISOString().slice(0, 10);
     const m = new Map<string, { input: number; output: number; cacheRead: number }>();
     for (const d of usageStats?.daily ?? []) {
       if (d.date < cutoff) continue;
-      if (tokenTab !== "all" && (profileIdByName.get(d.profile_name) ?? defaultProfileId) !== tokenTab) continue;
+      if (tokenTab !== "all" && (d.profile_name ?? "") !== tokenTab) continue;
       const prev = m.get(d.date) ?? { input: 0, output: 0, cacheRead: 0 };
       m.set(d.date, {
-        input: prev.input + d.input_tokens,
+        input: prev.input + Math.max(0, d.input_tokens - d.cache_read_tokens),
         output: prev.output + d.output_tokens,
         cacheRead: prev.cacheRead + d.cache_read_tokens,
       });
     }
     return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date: date.slice(5), ...v }));
-  }, [usageStats, tokenDays, tokenTab, profileIdByName, defaultProfileId]);
-
-  const dailyTokenData = tokenVersion === "new" ? dailyTokenDataNew : dailyTokenDataOld;
+  }, [usageStats, tokenDays, tokenTab]);
 
   // activity kind label
   function kindLabel(a: Activity): string {
@@ -556,7 +474,10 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <BugIcon className="size-3" /> 确认发现
             </div>
-            <div className="text-2xl font-semibold tabular-nums">{findings.length}</div>
+            <div className="flex items-baseline gap-1.5">
+              <span className="text-2xl font-semibold tabular-nums">{findingStats?.confirmed ?? 0}</span>
+              <span className="text-xs text-muted-foreground">/ {findingStats?.total ?? 0}</span>
+            </div>
           </CardHeader>
           <CardContent className="flex flex-wrap gap-2.5 text-[10px]">
             <span className="text-rose-500">严重 {findingsBySev.critical}</span>
@@ -604,7 +525,7 @@ export default function DashboardPage() {
               <ZapIcon className="size-3" /> Token 用量
             </div>
             <div className="text-2xl font-semibold tabular-nums">
-              {fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
+              {usageStats ? fmtTokens(displayedTokens.input + displayedTokens.output) : "—"}
             </div>
           </CardHeader>
           <CardContent className="text-[10px] text-muted-foreground">
@@ -642,77 +563,42 @@ export default function DashboardPage() {
           </div>
 
           {(() => {
-            // 口径：只统计「本轮」= 最近 24 小时创建的批次。历史任务全部是终态
-            // （done/failed），把它们混进计数会让进度条虚高（实测：全库 done 17
-            // 里 12 个是历史任务，本轮实际只完成 5/84）。「累计完成」单独展示。
-            const CUTOFF = Date.now() - 24 * 3600 * 1000;
-            const round = overview.scans.items.filter(
-              (s) => s.created_at && Date.parse(s.created_at) >= CUTOFF,
-            );
-            const done = round.filter((s) => s.status === "done").length;
-            const running = round.filter((s) => s.status === "running").length;
-            const queued = round.filter((s) => s.status === "queued").length;
-            const failed = round.filter((s) => s.status === "failed").length;
-            const total = round.length;
+            // 口径：计数全部来自后端全量聚合（overview.scans.counts 覆盖全部顶层批次，
+            // 不再只统计被截断的 items 数组；也不再混入 prescan 叶子行）。
+            const scanCounts = overview.scans.counts ?? {};
+            const done = scanCounts.done ?? 0;
+            const running = scanCounts.running ?? 0;
+            const queued = scanCounts.queued ?? 0;
+            const failed = scanCounts.failed ?? 0;
+            const canceled = scanCounts.canceled ?? 0;
+            const total = overview.scans.total ?? Object.values(scanCounts).reduce((a, b) => a + b, 0);
+            const finished = done + failed + canceled;
             const pct = total ? Math.round((done / total) * 100) : 0;
-            const cumDone = overview.scans.counts.done || 0;
-            // 分片进度：汇总所有运行中批次的分片
-            let shardDone = 0;
-            let shardTotal = 0;
-            for (const s of round) {
-              if (s.status !== "running") continue;
-              const sh = (s.progress as Record<string, Record<string, number>> | undefined)?.shards;
-              if (sh) {
-                shardDone += sh.done || 0;
-                shardTotal += sh.total || 0;
-              }
-            }
-            // ETA：只用最近 3 小时内创建的完成批次估算速率——更早的批次与本轮
-            // 批量任务无关（历史测试），把它们算进分母会把速率稀释成 0.00，
-            // ETA 就会膨胀成几天（实测 204766 分钟的教训）。
-            let eta = running + queued > 0 ? "样本不足，统计中" : "";
-            {
-              const cutoff = Date.now() - 3 * 3600 * 1000;
-              const recent = round
-                .filter((s) => s.status === "done" && s.created_at)
-                .map((s) => Date.parse(s.created_at as string))
-                .filter((t) => Number.isFinite(t) && t >= cutoff);
-              if (recent.length >= 2) {
-                const first = Math.min(...recent);
-                const rate = recent.length / ((Date.now() - first) / 60000);
-                if (rate > 0.005) {
-                  eta = `约 ${fmtDurMs(((running + queued) / rate) * 60000)}（${rate.toFixed(2)} 批/分钟）`;
-                } else {
-                  eta = "速率过低，暂无法估算";
-                }
-              }
-            }
-            // 活跃渗透任务
-            const activeTasks = overview.tasks.items.filter(
+            // 不用截断的 items 或任务创建时间估算全局分片进度/ETA，避免展示伪精确数字。
+            // 活跃渗透任务（items 已按活跃优先排序，这里再过滤一次）
+            const activeTasks = (overview.tasks.items ?? []).filter(
               (t) => t.status === "running" || t.status === "queued",
             );
+            const activeTaskCount = (overview.tasks.counts?.running ?? 0) + (overview.tasks.counts?.queued ?? 0);
+            const scanResults = overview.scan_results;
+            const ovFindings = overview.findings;
             return (
               <>
-                <div className="mb-3 grid grid-cols-2 gap-x-6 gap-y-2 text-[11px] sm:grid-cols-3 lg:grid-cols-6">
+                <div className="mb-3 grid grid-cols-2 gap-x-6 gap-y-2 text-[11px] sm:grid-cols-3 lg:grid-cols-7">
                   {[
                     { label: "漏扫完成", v: done, cls: "text-green-600" },
                     { label: "运行中", v: running, cls: "text-blue-600" },
                     { label: "排队", v: queued, cls: "text-muted-foreground" },
                     { label: "失败", v: failed, cls: failed ? "text-red-600" : "text-muted-foreground" },
+                    { label: "已取消", v: canceled, cls: "text-muted-foreground" },
                     {
                       label: "POC 命中",
-                      v: round.reduce(
-                        (a, s) => a + ((s.summary as Record<string, number> | undefined)?.results ?? 0),
-                        0,
-                      ),
+                      v: scanResults?.total ?? 0,
                       cls: "",
                     },
                     {
                       label: "已确认发现",
-                      v: round.reduce(
-                        (a, s) => a + ((s.summary as Record<string, number> | undefined)?.findings ?? 0),
-                        0,
-                      ),
+                      v: ovFindings?.confirmed ?? 0,
                       cls: "text-green-600",
                     },
                   ].map(({ label, v, cls }) => (
@@ -724,24 +610,21 @@ export default function DashboardPage() {
                 </div>
 
                 <div className="mb-2 flex items-center gap-3">
-                  <span className="w-28 shrink-0 text-[10px] text-muted-foreground">
-                    本轮进度 {done}/{total}（{pct}%）· 累计完成 {cumDone}
+                  <span className="w-40 shrink-0 text-[10px] text-muted-foreground">
+                    完成 {done}/{total}（{pct}%）· 终态 {finished} · 累计批次 {total}
                   </span>
                   <Progress value={pct} className="h-2 flex-1" />
                 </div>
-                {shardTotal > 0 && (
+                {scanResults && (
                   <div className="mb-2 text-[10px] text-muted-foreground">
-                    分片进度 {shardDone}/{shardTotal} 完成
-                    {eta ? ` · 预计剩余 ${eta}` : ""}
+                    POC 命中记录 {scanResults.total} 条（关联发现 {scanResults.with_finding}）· 近 24h 新增{" "}
+                    {scanResults.last_24h} 条（关联发现 {scanResults.last_24h_with_finding}）
                   </div>
-                )}
-                {eta && shardTotal === 0 && (
-                  <div className="mb-2 text-[10px] text-muted-foreground">预计剩余 {eta}</div>
                 )}
 
                 <div className="border-t pt-2">
                   <div className="mb-1 text-[10px] text-muted-foreground">
-                    活跃渗透任务 {activeTasks.length}
+                    活跃渗透任务 {activeTaskCount}
                     {overview.subdomains.counts.running
                       ? ` · 子域名枚举运行 ${overview.subdomains.counts.running}`
                       : ""}
@@ -754,12 +637,12 @@ export default function DashboardPage() {
                       {activeTasks.slice(0, 4).map((t) => (
                         <Link
                           key={t.id}
-                          href="/function/tasks"
+                          href={`/function/tasks/detail?id=${t.id}`}
                           className="flex flex-wrap items-center gap-2 text-[11px] hover:bg-muted/40"
                         >
                           <StatusBadge domain={"task"} value={t.status} />
                           <span className="text-muted-foreground">#{t.id}</span>
-                          <span className="truncate">{t.goal || t.description}</span>
+                          <span className="truncate">{t.name || t.goal || t.description || `#${t.id}`}</span>
                           {t.findings && (
                             <span className="text-[10px] text-muted-foreground">
                               发现 {((t.findings as Record<string, number>).critical ?? 0) + ((t.findings as Record<string, number>).high ?? 0)}
@@ -786,39 +669,9 @@ export default function DashboardPage() {
           <div className="flex items-center gap-1.5 text-xs font-semibold">
             <ZapIcon className="size-3.5 text-muted-foreground" />
             LLM Token 消耗
-            {/* 数据源开关：旧版=activity 统计（含历史任务），新版=llm_usage 计量账本（更准，仅覆盖启用后） */}
-            <div className="ml-1 flex gap-0.5 rounded-md border bg-muted/30 p-0.5">
-              {(
-                [
-                  { v: "old", label: "旧版" },
-                  { v: "new", label: "新版" },
-                ] as const
-              ).map(({ v, label }) => (
-                <button
-                  type="button"
-                  key={v}
-                  onClick={() => setTokenVersion(v)}
-                  title={
-                    v === "new"
-                      ? "新版：来自 llm_usage 计量账本，逐次调用精确、含中断消耗；仅覆盖启用后的数据"
-                      : "旧版：来自 activity 统计（含历史任务），中断消耗不计、无法精确到模型"
-                  }
-                  className={cn(
-                    "rounded px-2 py-0.5 text-[9px] font-medium transition-colors",
-                    tokenVersion === v
-                      ? "bg-background text-foreground shadow-sm"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <span className="text-[10px] font-normal text-muted-foreground">
-              {tokenVersion === "new" ? "llm_usage" : "activity"}
-            </span>
+            <span className="text-[10px] font-normal text-muted-foreground">llm_usage</span>
           </div>
-          {/* Profile tabs */}
+          {/* Profile tabs：按 llm_usage 的 profile_name 分栏（不依赖 is_default） */}
           <div className="flex flex-wrap items-center gap-1">
             <button
               type="button"
@@ -832,36 +685,22 @@ export default function DashboardPage() {
             >
               全部
             </button>
-            {llmProfiles.map((p) => {
-              const key = Number(p.id);
-              const hasData = tokenByProfile.has(key) || (p.is_default && tokenByProfile.has(defaultProfileId));
-              const resolvedKey = tokenByProfile.has(key) ? key : p.is_default ? defaultProfileId : key;
+            {tokenProfiles.map((name) => {
+              const label = name || "(未归属)";
               return (
                 <button
                   type="button"
-                  key={p.id}
-                  onClick={() => setTokenTab(resolvedKey)}
+                  key={label}
+                  onClick={() => setTokenTab(name)}
+                  title={name || "历史调用未记录 profile 名"}
                   className={cn(
                     "flex items-center gap-1 rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors",
-                    tokenTab === resolvedKey
+                    tokenTab === name
                       ? "bg-foreground text-background"
                       : "bg-muted/30 text-muted-foreground hover:text-foreground",
-                    !hasData && "opacity-40",
                   )}
                 >
-                  {p.name}
-                  {p.is_default && (
-                    <span
-                      className={cn(
-                        "rounded px-1 py-0 text-[8px]",
-                        tokenTab === resolvedKey
-                          ? "bg-background/20 text-background"
-                          : "bg-emerald-500/20 text-emerald-400",
-                      )}
-                    >
-                      默认
-                    </span>
-                  )}
+                  {label}
                 </button>
               );
             })}
@@ -878,7 +717,10 @@ export default function DashboardPage() {
               <div className="mt-0.5 text-3xl font-bold tabular-nums tracking-tight">
                 {fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
               </div>
-              <div className="mt-0.5 text-[10px] text-muted-foreground">{displayedTokens.taskCount} 个任务</div>
+              <div className="mt-0.5 text-[10px] text-muted-foreground">
+                {displayedTokens.calls} 次调用 ·{" "}
+                {tokenTab === "all" ? tokenByProfile.size : 1} 个 profile
+              </div>
             </div>
 
             {/* Per-type bars */}
@@ -889,7 +731,7 @@ export default function DashboardPage() {
                 return [
                   {
                     label: "输入(未命中)",
-                    value: displayedTokens.input - displayedTokens.cacheRead,
+                    value: Math.max(0, displayedTokens.input - displayedTokens.cacheRead),
                     barColor: dailyTrendConfig.input.color!,
                     text: "text-blue-400",
                   },
@@ -1048,7 +890,7 @@ export default function DashboardPage() {
             </div>
             <div className="flex items-center gap-2">
               <span className="text-[10px] text-muted-foreground">
-                {activity.filter((a) => a.kind !== "usage").length} 条事件
+                最近 {activity.length} 条（跨任务最新）
               </span>
               <Link
                 href="/function/tasks"
@@ -1086,7 +928,14 @@ export default function DashboardPage() {
                     {a.worker}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="text-[11px] font-medium">{kindLabel(a)}</div>
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium">
+                      <span>{kindLabel(a)}</span>
+                      {(a.task_name || a.task_id) && (
+                        <span className="truncate text-[9px] font-normal text-muted-foreground">
+                          {a.task_name || `#${a.task_id}`}
+                        </span>
+                      )}
+                    </div>
                     <div className="mt-0.5 truncate text-[10px] text-muted-foreground">{a.summary}</div>
                   </div>
                   <div className="shrink-0 text-right">
@@ -1146,94 +995,6 @@ export default function DashboardPage() {
         </Card>
       </div>
 
-      {/* ── Row 4: 任务表格 ── */}
-      <Card className="overflow-hidden p-0">
-        <div className="flex items-center justify-between border-b px-4 py-3">
-          <div className="flex items-center gap-1.5 text-xs font-semibold">
-            <ClockIcon className="size-3.5 text-muted-foreground" />
-            任务
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="text-[10px] text-muted-foreground">{taskTotal} 个任务</span>
-            <Link
-              href="/function/tasks"
-              className="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground"
-            >
-              全部 <ArrowUpRightIcon className="size-3" />
-            </Link>
-          </div>
-        </div>
-        <table className="w-full border-collapse text-xs">
-          <thead>
-            <tr className="border-b">
-              {["任务", "状态", "引擎", "目标进度", "在途", "最近活动"].map((h) => (
-                <th
-                  key={h}
-                  className="px-4 py-2 text-left text-[9px] font-semibold uppercase tracking-widest text-muted-foreground first:pl-4"
-                >
-                  {h}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {sortedTasks.length === 0 ? (
-              <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-xs text-muted-foreground">
-                  暂无任务
-                </td>
-              </tr>
-            ) : (
-              sortedTasks.map((t) => {
-                const goalsPct = t.goals_total ? Math.round(((t.goals_met ?? 0) / t.goals_total) * 100) : null;
-                return (
-                  <tr key={t.id} className="border-b last:border-0 transition-colors hover:bg-muted/30">
-                    <td className="max-w-xs px-4 py-3">
-                      <Link href={`/function/tasks/detail?id=${t.id}`} className="group flex flex-col">
-                        <span className="truncate font-medium group-hover:underline">{t.description}</span>
-                        <span className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">{t.id}</span>
-                      </Link>
-                    </td>
-                    <td className="px-4 py-3">
-                      <StatusBadge domain="task" value={t.status} dot className="px-1.5 py-0 text-[10px]" />
-                    </td>
-                    <td className="px-4 py-3">
-                      <StatusBadge
-                        domain="engine"
-                        value={t.engine_mode ?? "idle"}
-                        className="px-1.5 py-0 text-[10px]"
-                      />
-                    </td>
-                    <td className="px-4 py-3">
-                      {goalsPct !== null ? (
-                        <div className="flex items-center gap-2">
-                          <Progress value={goalsPct} className="h-1 w-14" />
-                          <span className="tabular-nums text-muted-foreground">
-                            {t.goals_met ?? 0}/{t.goals_total}
-                          </span>
-                        </div>
-                      ) : (
-                        <span className="text-muted-foreground">—</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 tabular-nums">
-                      {(t.in_flight ?? 0) > 0 ? (
-                        <span className="font-semibold">{t.in_flight}</span>
-                      ) : (
-                        <span className="text-muted-foreground">—</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 tabular-nums text-muted-foreground">
-                      {fmtRel(t.last_activity_unix ?? t.created_unix)}
-                    </td>
-                  </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-      </Card>
-
       {/* ── Row 5: 资产分布 | 流量状态码 | 拦截 & 待审批 ── */}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
         {/* 资产分布 */}
@@ -1248,7 +1009,7 @@ export default function DashboardPage() {
             <div className="flex flex-col gap-2">
               {assetByType.map(([type, count]) => (
                 <div key={type} className="flex items-center gap-2 text-xs">
-                  <span className="w-8 shrink-0 text-right text-[10px] text-muted-foreground">
+                  <span className="w-12 shrink-0 text-right text-[10px] text-muted-foreground">
                     {ASSET_TYPE_LABELS[type] ?? type}
                   </span>
                   <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
@@ -1257,7 +1018,7 @@ export default function DashboardPage() {
                       style={{ width: `${(count / assetMax) * 100}%` }}
                     />
                   </div>
-                  <span className="w-4 text-right tabular-nums">{count}</span>
+                  <span className="min-w-4 shrink-0 whitespace-nowrap text-right tabular-nums">{count}</span>
                 </div>
               ))}
             </div>
@@ -1353,12 +1114,6 @@ export default function DashboardPage() {
               </Badge>
             </div>
 
-            {activeProfile && (
-              <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2">
-                <div className="text-[10px] text-muted-foreground">激活模型</div>
-                <span className="font-mono text-[10px]">{activeProfile.model}</span>
-              </div>
-            )}
           </div>
 
           {/* pending approvals */}

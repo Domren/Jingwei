@@ -668,6 +668,11 @@ export interface FindingStats {
   distinct?: FindingDistinctStats;
   total: number;
   pending: number;
+  confirmed: number;
+  confirmed_critical: number;
+  confirmed_high: number;
+  confirmed_medium: number;
+  confirmed_low: number;
   critical: number;
   high: number;
   medium: number;
@@ -1095,9 +1100,14 @@ export interface Settings {
   tunnel_busy?: { endpoint: string; used: number }[];
   // LLM 轮询(故障转移)。默认关；开启后「未指定模型」的 agent 在当前配置不可用
   // （余额不足/key 失效/限流/服务异常）时自动切到下一个配置。
-  llm_pool_enabled?: boolean; // 默认 false
+  llm_pool_enabled?: boolean; // 动态池开关（建议开启）
   // 绑定了指定配置的 agent/任务失败时是否也回落到轮询链。默认 false = 绑定即独占。
   llm_pool_bind_fallback?: boolean;
+  // 动态 LLM 池全局配置：不设默认，按质量分自动排序、自动分配任务。
+  llm_pool_auto_probe?: boolean; // 默认 true：周期探测每个配置的真实质量
+  llm_pool_auto_assign?: boolean; // 默认 true：未绑定配置的渗透任务自动分配池内最优 LLM
+  llm_pool_probe_interval_sec?: number; // 默认 120（15..3600）
+  llm_pool_quality_window_min?: number; // 默认 60（5..1440）
   // 操作约束注入范围(默认都开):把任务的 allow/deny 约束拼进对应 agent 的系统提示。
   constraints_inject_planner?: boolean;
   constraints_inject_worker?: boolean;
@@ -1258,7 +1268,7 @@ export interface LLMPoolMember {
   model: string;
   format: string;
   priority: number;
-  active: boolean; // 是否为当前激活配置（恒为链首）
+  active: boolean; // 兼容旧字段：已不再有默认/激活配置
   excluded: boolean; // pool_exclude：不参与轮询
   state: "ok" | "degraded" | "tripped";
   fails: number;
@@ -1266,12 +1276,24 @@ export interface LLMPoolMember {
   cooldown_secs: number;
   last_error?: string;
   last_at?: string;
+  // 动态质量：每次调用按 score 重新排序，未绑定任务自动取最优。
+  score: number; // 0..1000
+  probe_ok?: boolean;
+  probe_latency_ms?: number;
+  probe_at?: string;
+  calls?: number;
+  ok?: number;
+  avg_latency_ms?: number;
 }
 
 export interface LLMPoolStatus {
   enabled: boolean;
   bind_fallback: boolean;
-  chain: LLMPoolMember[];
+  auto_probe: boolean;
+  auto_assign: boolean;
+  probe_interval_sec: number;
+  quality_window_min: number;
+  chain: LLMPoolMember[]; // 已按质量分从高到低排序
 }
 
 // ---- Agents ----

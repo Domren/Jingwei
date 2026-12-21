@@ -9,7 +9,6 @@ import {
   RefreshCwIcon,
   RotateCcwIcon,
   SaveIcon,
-  StarIcon,
   Trash2Icon,
   ZapIcon,
 } from "lucide-react";
@@ -123,7 +122,14 @@ function PoolSheet({
     return () => clearInterval(t);
   }, [open, pool, onReload]);
 
-  async function toggle(patch: { llm_pool_enabled?: boolean; llm_pool_bind_fallback?: boolean }) {
+  async function toggle(patch: {
+    llm_pool_enabled?: boolean;
+    llm_pool_bind_fallback?: boolean;
+    llm_pool_auto_probe?: boolean;
+    llm_pool_auto_assign?: boolean;
+    llm_pool_probe_interval_sec?: number;
+    llm_pool_quality_window_min?: number;
+  }) {
     if (busy) return;
     setBusy(true);
     try {
@@ -153,8 +159,10 @@ function PoolSheet({
 
   const enabled = pool?.enabled ?? false;
   const chain = pool?.chain ?? [];
-  // 参与轮询的成员（排除被标记「不参与轮询」的），顺序即后端实际的尝试顺序。
-  const inChain = chain.filter((m) => m.active || !m.excluded);
+  // 参与动态调度的成员（未被标记「不参与轮询」的）。顺序即后端按实时质量分排出的
+  // 实际尝试顺序：分数高的在前，同分轮流打头。动态池**不设默认/激活配置**，
+  // 所以这里没有「激活中」的概念。
+  const inChain = chain.filter((m) => !m.excluded);
   const tripped = chain.filter((m) => m.state === "tripped");
 
   return (
@@ -162,19 +170,22 @@ function PoolSheet({
       <SheetContent side="right" className="flex flex-col gap-0 p-0 data-[side=right]:sm:max-w-lg">
         <SheetHeader className="px-4">
           <SheetTitle className="flex items-center gap-2">
-            <ZapIcon className="size-4" /> LLM 轮询 · 故障转移
+            <ZapIcon className="size-4" /> 动态 LLM 池 · 自动质量调度
           </SheetTitle>
           <SheetDescription>
-            开启后，<b>未指定模型</b>的 Agent 在当前配置不可用（余额不足 / Key 失效 / 限流 /
-            服务异常）时自动切到下一个配置。
+            不设默认配置。每次调用按 <b>真实成功率 / 延迟 / 主动探测 / 熔断状态</b>
+            动态排序，未指定模型的渗透任务自动使用当前最优配置，失败自动切换。
           </SheetDescription>
         </SheetHeader>
 
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-6">
           <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
             <div className="grid gap-0.5">
-              <Label className="text-sm">启用轮询</Label>
-              <p className="text-muted-foreground text-xs">默认关闭。关闭时始终只用激活配置，失败即失败。</p>
+              <Label className="text-sm">启用动态池</Label>
+              <p className="text-muted-foreground text-xs">
+                关闭后不做任何自动分配：未指定模型的任务会明确报「无可用 LLM」，
+                不会静默使用某个配置。
+              </p>
             </div>
             <Switch
               checked={enabled}
@@ -186,6 +197,66 @@ function PoolSheet({
 
           {enabled && (
             <>
+              <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
+                <div className="grid gap-0.5">
+                  <Label className="text-sm">自动探测质量</Label>
+                  <p className="text-muted-foreground text-xs">
+                    周期用最小请求探测每个配置，结果参与排序；探测成功会自动解除熔断冷却。
+                  </p>
+                </div>
+                <Switch
+                  checked={pool?.auto_probe ?? true}
+                  disabled={busy}
+                  onCheckedChange={(v) => void toggle({ llm_pool_auto_probe: v })}
+                  aria-label="自动探测质量开关"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
+                <div className="grid gap-0.5">
+                  <Label className="text-sm">任务自动分配 LLM</Label>
+                  <p className="text-muted-foreground text-xs">
+                    新建渗透任务无需指定模型，自动使用池内质量最高的配置。
+                  </p>
+                </div>
+                <Switch
+                  checked={pool?.auto_assign ?? true}
+                  disabled={busy}
+                  onCheckedChange={(v) => void toggle({ llm_pool_auto_assign: v })}
+                  aria-label="任务自动分配开关"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <Label className="grid gap-1 text-xs">
+                  探测周期（秒）
+                  <Input
+                    type="number"
+                    min={15}
+                    max={3600}
+                    defaultValue={pool?.probe_interval_sec ?? 120}
+                    key={`probe-${pool?.probe_interval_sec ?? 120}`}
+                    onBlur={(e) => {
+                      const n = Number(e.target.value);
+                      if (n >= 15 && n <= 3600 && n !== pool?.probe_interval_sec)
+                        void toggle({ llm_pool_probe_interval_sec: n });
+                    }}
+                  />
+                </Label>
+                <Label className="grid gap-1 text-xs">
+                  质量窗口（分钟）
+                  <Input
+                    type="number"
+                    min={5}
+                    max={1440}
+                    defaultValue={pool?.quality_window_min ?? 60}
+                    key={`window-${pool?.quality_window_min ?? 60}`}
+                    onBlur={(e) => {
+                      const n = Number(e.target.value);
+                      if (n >= 5 && n <= 1440 && n !== pool?.quality_window_min)
+                        void toggle({ llm_pool_quality_window_min: n });
+                    }}
+                  />
+                </Label>
+              </div>
               <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
                 <div className="grid gap-0.5">
                   <Label className="text-sm">指定模型失败时也兜底</Label>
@@ -206,7 +277,7 @@ function PoolSheet({
 
               <div className="grid gap-2">
                 <div className="flex items-center justify-between">
-                  <Label className="text-sm">轮询顺序</Label>
+                  <Label className="text-sm">当前质量排序</Label>
                   {tripped.length > 0 && (
                     <Button size="sm" variant="ghost" onClick={() => void recover()}>
                       <RotateCcwIcon /> 全部恢复
@@ -219,7 +290,7 @@ function PoolSheet({
                   </p>
                 )}
                 {chain.map((m) => {
-                  const excluded = m.excluded && !m.active;
+                  const excluded = m.excluded;
                   const order = excluded ? null : inChain.findIndex((x) => x.profile_id === m.profile_id) + 1;
                   return (
                     <div
@@ -235,11 +306,9 @@ function PoolSheet({
                           {order ?? "—"}
                         </span>
                         <span className="font-medium">{m.name}</span>
-                        {m.active && (
-                          <Badge variant="outline" className="border-amber-400/50 text-amber-500">
-                            激活
-                          </Badge>
-                        )}
+                        <Badge variant="outline" className="border-sky-400/50 text-sky-600 dark:text-sky-400">
+                          质量 {m.score}
+                        </Badge>
                         {excluded && <Badge variant="outline">不参与轮询</Badge>}
                         <div className="ml-auto flex items-center gap-2">
                           {m.state === "tripped" && m.cooldown_secs > 0 && (
@@ -264,7 +333,12 @@ function PoolSheet({
                       </div>
                       <div className="flex flex-wrap items-center gap-x-3 pl-7 text-muted-foreground text-xs">
                         <code className="truncate font-mono">{m.model}</code>
-                        {!m.active && <span>优先级 {m.priority}</span>}
+                        {m.calls !== undefined && m.calls > 0 && (
+                          <span>
+                            真实 {m.ok}/{m.calls} · 均延迟 {m.avg_latency_ms}ms
+                          </span>
+                        )}
+                        {m.probe_at && <span>探测 {m.probe_ok ? "通" : "失败"} · {m.probe_latency_ms}ms</span>}
                       </div>
                       {m.last_error && (
                         <p className="truncate pl-7 font-mono text-muted-foreground text-xs" title={m.last_error}>
@@ -282,9 +356,9 @@ function PoolSheet({
               </div>
 
               <div className="rounded-lg border border-dashed p-3 text-muted-foreground text-xs leading-relaxed">
-                激活配置恒为第 1 顺位，其余按优先级从高到低（在各配置里设置）。某个配置失败后进入冷却 （60s → 5min →
-                30min），冷却期内被跳过，恢复后自动切回。上下文窗口装不下当前请求的配置会被跳过。 指定了模型的 Agent
-                与任务默认不参与轮询。
+                没有全局默认配置：每次调用都会按当前质量分重新排序（真实调用成功率 / 延迟、主动探测、熔断状态），
+                分数高的优先；同分配置轮换使用，避免单一配置独占。失败进入冷却（60s → 5min → 30min）后被跳过，
+                探测成功会自动恢复。上下文窗口装不下当前请求的配置会被跳过。显式指定了模型的 Agent/任务仍优先用指定配置。
               </div>
             </>
           )}
@@ -446,8 +520,8 @@ function ProfileSheet({
         session_header_key: sessionHeaderKey.trim(),
         retry,
       });
-      if (isNew) toast.success(`已新建：${name.trim()}（在卡片上「设为激活」以启用）`);
-      else toast.success(profile?.is_default ? "已保存，激活配置即时生效，无需重启" : "已保存");
+      if (isNew) toast.success(`已新建：${name.trim()}（已进入动态池，按质量自动参与分配）`);
+      else toast.success("已保存，动态池下次调用即生效，无需重启");
       onSaved(String(id));
       onOpenChange(false);
     } catch (e) {
@@ -466,16 +540,16 @@ function ProfileSheet({
         <SheetHeader className="px-4">
           <SheetTitle className="flex items-center gap-2">
             {isNew ? "新建模型配置" : `编辑：${profile?.name}`}
-            {profile?.is_default && (
-              <Badge variant="outline" className="border-amber-400/50 text-amber-500">
-                激活中
+            {profile && !profile.pool_exclude && (
+              <Badge variant="outline" className="border-sky-400/50 text-sky-600 dark:text-sky-400">
+                池内
               </Badge>
             )}
           </SheetTitle>
           <SheetDescription>
             {isNew
-              ? "新建后不会自动激活，请在卡片上「设为激活」以启用。"
-              : "修改后点击保存；激活配置保存后对全部 Agent 立即生效。"}
+              ? "保存后立即进入动态池：已填 API Key 且未排除的配置，会按实时质量分自动参与分配。"
+              : "修改后点击保存；动态池每次调用都按当前质量分重新排序，保存后立即生效。"}
           </SheetDescription>
         </SheetHeader>
 
@@ -636,10 +710,11 @@ function ProfileSheet({
             <div className="flex items-center justify-between gap-4">
               <div className="grid gap-0.5">
                 <Label htmlFor="p-priority" className="text-sm">
-                  轮询优先级
+                  质量同分时的次级排序
                 </Label>
                 <p className="text-muted-foreground text-xs">
-                  数字越大越先被选中；激活配置恒为第 1 顺位，与本值无关。相同优先级的配置会轮流打头，天然分摊额度。
+                  动态池按<b>实时质量分</b>（真实成功率 / 延迟 / 主动探测 / 熔断状态）排序，本值只在
+                  质量分完全相同时才作为次级排序键。相同值的配置会轮流打头，天然分摊额度。
                 </p>
               </div>
               <Input
@@ -826,21 +901,7 @@ export default function LLMPage() {
     return m;
   }, [pool]);
 
-  async function activate(id: string, name: string) {
-    try {
-      await api.activateLLMProfile(id);
-      toast.success(`已激活：${name}`);
-      await load();
-    } catch (e) {
-      toast.error(`激活失败：${(e as Error).message}`);
-    }
-  }
-
   async function remove(p: LLMProfile) {
-    if (p.is_default) {
-      toast.error("无法删除当前激活的配置");
-      return;
-    }
     try {
       await api.deleteLLMProfile(p.id);
       toast.success(`已删除：${p.name}`);
@@ -858,15 +919,15 @@ export default function LLMPage() {
         <div>
           <h1 className="font-semibold text-xl tracking-tight">LLM</h1>
           <p className="text-muted-foreground text-sm">
-            全 Agent 共享的格式 / 模型 / 限速配置。点击卡片编辑，星标为当前激活配置。
+            全 Agent 共享的格式 / 模型 / 限速配置。动态池按质量自动排序，未指定模型的任务自动分配最优配置（无全局默认）。
           </p>
         </div>
         <div className="flex items-center gap-2">
           <Button size="sm" variant="outline" onClick={() => setPoolOpen(true)}>
-            <ZapIcon /> 轮询配置
+            <ZapIcon /> 动态池配置
             {poolOn && (
               <Badge variant="outline" className="ml-1 border-emerald-500/50 text-emerald-600 dark:text-emerald-400">
-                已开启
+                自动调度中
               </Badge>
             )}
           </Button>
@@ -899,19 +960,11 @@ export default function LLMPage() {
                       openEditor(p);
                     }
                   }}
-                  className={cn(
-                    "cursor-pointer gap-0 py-4 outline-none transition-colors hover:border-foreground/30",
-                    p.is_default && "border-amber-400/50 bg-amber-400/5",
-                  )}
+                  className="cursor-pointer gap-0 py-4 outline-none transition-colors hover:border-foreground/30"
                 >
                   <CardContent className="grid gap-2 px-4">
                     <div className="flex items-start gap-2">
-                      <StarIcon
-                        className={cn(
-                          "mt-0.5 size-4 shrink-0",
-                          p.is_default ? "fill-amber-400 text-amber-400" : "text-muted-foreground",
-                        )}
-                      />
+                      <ZapIcon className="text-muted-foreground mt-0.5 size-4 shrink-0" />
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="truncate font-medium text-sm">{p.name}</span>
@@ -935,25 +988,10 @@ export default function LLMPage() {
                       {p.reasoning_effort && (
                         <span>思考 {p.reasoning_effort === "off" ? "关" : p.reasoning_effort}</span>
                       )}
-                      {/* 轮询相关的两个字段只在轮询开着时才有意义，关着时不占版面 */}
-                      {poolOn &&
-                        !p.is_default &&
-                        (p.pool_exclude ? <span>不参与轮询</span> : <span>优先级 {p.priority ?? 0}</span>)}
+                      {p.pool_exclude ? <span>不参与池</span> : <span>动态池 · 质量 {health.get(p.id)?.score ?? "—"}</span>}
                     </div>
 
                     <div className="mt-1 flex gap-2">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        className="flex-1"
-                        disabled={p.is_default}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void activate(p.id, p.name);
-                        }}
-                      >
-                        {p.is_default ? "已激活" : "设为激活"}
-                      </Button>
                       <Button
                         size="icon"
                         variant="outline"

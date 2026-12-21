@@ -3348,6 +3348,10 @@ export const settings: Settings = {
 export const llmPool: LLMPoolStatus = {
   enabled: true,
   bind_fallback: false,
+  auto_probe: true,
+  auto_assign: true,
+  probe_interval_sec: 120,
+  quality_window_min: 60,
   chain: [
     {
       profile_id: "1",
@@ -3361,6 +3365,7 @@ export const llmPool: LLMPoolStatus = {
       fails: 0,
       trips: 0,
       cooldown_secs: 0,
+      score: 900,
     },
     {
       profile_id: "2",
@@ -3376,6 +3381,7 @@ export const llmPool: LLMPoolStatus = {
       cooldown_secs: 42,
       last_error: "openai: status 402: insufficient balance",
       last_at: T("2026-07-26T00:10:00Z"),
+      score: 0,
     },
   ],
 };

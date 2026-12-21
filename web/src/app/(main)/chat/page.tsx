@@ -292,9 +292,9 @@ function LLMProfileRow({
   rightSlot?: React.ReactNode;
 }) {
   const [open, setOpen] = React.useState(false);
-  const activeDefault = profiles.find((p) => p.is_default);
   const current = selected != null ? profiles.find((p) => Number(p.id) === selected) : null;
-  const label = current ? current.name : `默认${activeDefault ? `（${activeDefault.name}）` : ""}`;
+  // 动态池不设全局默认配置：未选定 = 跟随动态池，由后端按实时质量分自动分配。
+  const label = current ? current.name : "动态池自动分配";
 
   return (
     <div className="flex min-w-0 shrink-0 items-center gap-1 px-1 pt-0.5 pb-1">
@@ -327,12 +327,10 @@ function LLMProfileRow({
               selected == null && "bg-accent",
             )}
           >
-            <span className="text-sm">默认{activeDefault ? `（${activeDefault.name}）` : ""}</span>
-            {activeDefault && (
-              <span className="text-muted-foreground text-[11px]">
-                {activeDefault.format} · {activeDefault.model}
-              </span>
-            )}
+            <span className="text-sm">动态池自动分配</span>
+            <span className="text-muted-foreground text-[11px]">
+              不指定模型，由后端按当前质量分自动挑选
+            </span>
           </button>
           {profiles.map((p) => (
             <button

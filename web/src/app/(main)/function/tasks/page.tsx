@@ -457,10 +457,16 @@ export default function TasksPage() {
   // POLL_MS but usually comes back unchanged, and setTasks on an identical payload would
   // re-render the whole page for nothing. Bail out when it matches.
   const lastRef = React.useRef<string>("");
+  // inFlightRef 防重入：任务状态轮询必须实时刷新，但上一轮响应还没回来时不能
+  // 再叠一轮请求（否则慢响应下请求越积越多、页面状态滞后越来越久）。
+  // 同时给单次请求加 8s 超时，卡死的连接会被中止、下一轮照常继续。
+  const inFlightRef = React.useRef(false);
 
   const load = React.useCallback(() => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     api
-      .tasks()
+      .tasksWithTimeout(8000)
       .then((r) => {
         const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
         const sig = JSON.stringify(next);
@@ -470,6 +476,9 @@ export default function TasksPage() {
       })
       .catch(() => {
         // Polling is best-effort; the next interval retries automatically.
+      })
+      .finally(() => {
+        inFlightRef.current = false;
       });
   }, []);
 

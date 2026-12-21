@@ -123,7 +123,6 @@ export function TaskLLMProfileChain({
                     <span className="flex min-w-0 items-center gap-2">
                       <span className="truncate">
                         {profile?.name ?? `配置 #${id}`}
-                        {profile?.is_default ? "（激活）" : ""}
                       </span>
                     </span>
                     {profile && <span className="truncate text-muted-foreground text-xs">{profile.model}</span>}

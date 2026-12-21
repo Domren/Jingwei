@@ -190,7 +190,7 @@ import type {
   WorkspaceSearchResult,
 } from "@/lib/types";
 
-export type ApiInit = RequestInit & { skipAuthRedirect?: boolean };
+export type ApiInit = RequestInit & { skipAuthRedirect?: boolean; timeoutMs?: number };
 
 // 滑块验证码图片与几何信息。答案 (answerX) 只存在服务端，客户端提交拖动后的
 // 拼图左边缘像素坐标，由 /api/auth/login 一次性校验。
@@ -218,6 +218,8 @@ export async function http<T>(path: string, init?: ApiInit): Promise<T> {
   // 会话凭据是 HttpOnly Cookie，浏览器自动携带；不再读取或注入 Bearer token。
   const r = await fetch(`/api${path}`, {
     ...fetchInit,
+    // 动态数据接口一律不走浏览器缓存：轮询必须拿到服务端最新结果。
+    cache: "no-store",
     credentials: "same-origin",
     headers: {
       ...(fetchInit.body ? { "Content-Type": "application/json" } : {}),
@@ -303,7 +305,21 @@ export function openSSE(path: string): EventSource {
   return new EventSource(url, { withCredentials: local && target.hostname === window.location.hostname });
 }
 
-const get = <T>(p: string, init?: ApiInit) => http<T>(p, init);
+// get 走同一套 http 实现，额外把 ApiInit.timeoutMs 变成 AbortController 超时：
+// 轮询接口响应变慢时请求会在超时后被中止，不会无限堆积占满浏览器连接池。
+const get = <T>(p: string, init?: ApiInit) => {
+  const { timeoutMs = 12000, ...rest } = init ?? {};
+  if (timeoutMs <= 0) return http<T>(p, rest);
+  const ctl = new AbortController();
+  const abort = () => ctl.abort();
+  if (rest.signal?.aborted) ctl.abort();
+  else rest.signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(abort, timeoutMs);
+  return http<T>(p, { ...rest, signal: ctl.signal }).finally(() => {
+    clearTimeout(timer);
+    rest.signal?.removeEventListener("abort", abort);
+  });
+};
 const post = <T>(p: string, body?: unknown, init?: ApiInit) =>
   http<T>(p, { ...init, method: "POST", body: body ? JSON.stringify(body) : undefined });
 const put = <T>(p: string, body?: unknown) =>
@@ -372,15 +388,33 @@ export const api = {
 
   // ---- tasks ----
   tasks: () =>
-    get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
+    get<{ tasks: Task[]; active: string }>("/tasks", { timeoutMs: 8000 }).then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
+  tasksWithTimeout: (timeoutMs = 8000) =>
+    get<{ tasks: Task[]; active: string }>("/tasks", { timeoutMs }).then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
     // 全局追踪：渗透任务 + POC 漏扫批次 + 子域名枚举的聚合快照（首页 5s 轮询）。
+    // findings/scan_results 为全表真实口径（不再从截断数组累加）。
     overview: () =>
       get<{
         ts: number;
         server: { version: string; uptime_secs: number };
         tasks: { items: Task[]; counts: Record<string, number> };
-        scans: { items: ScanTask[]; counts: Record<string, number> };
+        scans: { items: ScanTask[]; counts: Record<string, number>; total?: number };
         subdomains: { items: SubdomainTask[]; counts: Record<string, number> };
+        findings?: {
+          total: number;
+          pending: number;
+          confirmed: number;
+          confirmed_critical: number;
+          confirmed_high: number;
+          confirmed_medium: number;
+          confirmed_low: number;
+          critical: number;
+          high: number;
+          medium: number;
+          low: number;
+          distinct_total: number;
+        };
+        scan_results?: { total: number; with_finding: number; last_24h: number; last_24h_with_finding: number };
       }>("/overview"),
 
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
@@ -963,9 +997,21 @@ export const api = {
     const q = new URLSearchParams();
     if (task) q.set("task", task);
     if (opts?.intent) q.set("intent", opts.intent);
-    if (opts?.since) q.set("since", String(opts.since));
+    if (opts?.since !== undefined) q.set("since", String(opts.since));
     if (opts?.limit) q.set("limit", String(opts.limit));
     return get<{ items: Activity[]; cursor: number }>(`/exploration/activity?${q.toString()}`).then((r) => ({
+      items: arr(r.items),
+      cursor: r.cursor ?? 0,
+    }));
+  },
+  // 全平台最新活动（跨任务，过滤 usage），仪表盘活动流用。
+  activityLatest: (opts?: { since?: number; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (opts?.since !== undefined) q.set("since", String(opts.since));
+    if (opts?.limit) q.set("limit", String(opts.limit));
+    return get<{ items: (Activity & { task_id?: string; task_name?: string })[]; cursor: number }>(
+      `/exploration/activity/latest?${q.toString()}`,
+    ).then((r) => ({
       items: arr(r.items),
       cursor: r.cursor ?? 0,
     }));

@@ -167,6 +167,11 @@ const EMPTY_GROUP_SYSTEMS: GroupSystemsState = { items: [], total: 0, loaded: fa
 const EMPTY_STATS: FindingStats = {
   total: 0,
   pending: 0,
+  confirmed: 0,
+  confirmed_critical: 0,
+  confirmed_high: 0,
+  confirmed_medium: 0,
+  confirmed_low: 0,
   critical: 0,
   high: 0,
   medium: 0,

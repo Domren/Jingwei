@@ -49,11 +49,42 @@ const SEVERITIES = ["critical", "high", "medium", "low", "info", "unknown"];
 const SOURCE_LABELS: Record<string, string> = {
   nuclei: "官方 nuclei",
   cn_catalog: "国产采集",
+  cve_poc: "CVE 采集",
   manual: "手动上传",
 };
 
 function sourceLabel(src: string): string {
   return SOURCE_LABELS[src] ?? src;
+}
+
+// POC 展示名：CVE 采集条目以 CVE 编号为主名（规范、可检索），原始模板名退居副标题；
+// 其余来源保持原名。名称与编号重复时不再重复显示。
+function pocDisplayName(row: POCTemplate): { primary: string; secondary?: string } {
+  const name = (row.name ?? "").trim();
+  const cve = (row.cve_id ?? "").trim().toUpperCase();
+  if (row.source === "cve_poc" && cve) {
+    if (!name) return { primary: cve };
+    if (name.toUpperCase().startsWith(cve)) return { primary: name };
+    return { primary: cve, secondary: name };
+  }
+  return { primary: name || row.template_id || `#${row.id}` };
+}
+
+// 标签清洗：去空白、大小写去重、剔除与 cve_id 重复的标签。
+function pocCleanTags(tags: string[] | undefined, cveId: string): string[] {
+  const cve = (cveId ?? "").trim().toLowerCase();
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of tags ?? []) {
+    const t = (raw ?? "").trim();
+    if (!t) continue;
+    const key = t.toLowerCase();
+    if (cve && (key === cve || key.replace(/-/g, "") === cve.replace(/-/g, ""))) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(t);
+  }
+  return out;
 }
 
 function fmtTime(ts: string) {
@@ -302,7 +333,7 @@ export default function POCsPage() {
   }
 
   async function removePOC(row: POCTemplate) {
-    if (!window.confirm(`删除 POC「${row.name}」？此操作不可撤销。`)) return;
+    if (!window.confirm(`删除 POC「${pocDisplayName(row).primary}」？此操作不可撤销。`)) return;
     try {
       await api.deletePoc(row.id);
       toast.success("已删除");
@@ -606,13 +637,18 @@ export default function POCsPage() {
                 </TableCell>
               </TableRow>
             ) : (
-              items.map((row) => (
+              items.map((row) => {
+                const display = pocDisplayName(row);
+                const tags = pocCleanTags(row.tags, row.cve_id);
+                const vendor = (row.vendor ?? "").trim();
+                const fingerprint = (row.fingerprint ?? "").trim();
+                return (
                 <TableRow key={row.id}>
                   <TableCell>
                     <Checkbox
                       checked={selectedIds.has(row.id)}
                       onCheckedChange={(v) => toggleOne(row.id, v === true)}
-                      aria-label={`选择 ${row.name}`}
+                      aria-label={`选择 ${display.primary}`}
                     />
                   </TableCell>
                   <TableCell>
@@ -620,9 +656,13 @@ export default function POCsPage() {
                       type="button"
                       className="max-w-md truncate text-left font-medium hover:underline"
                       onClick={() => openDetail(row)}
+                      title={display.secondary ? `${display.primary} · ${display.secondary}` : display.primary}
                     >
-                      {row.name}
+                      {display.primary}
                     </button>
+                    {display.secondary && (
+                      <div className="max-w-md truncate text-xs text-muted-foreground">{display.secondary}</div>
+                    )}
                     <div className="max-w-md truncate font-mono text-xs text-muted-foreground">{row.template_id}</div>
                   </TableCell>
                   <TableCell>
@@ -636,24 +676,24 @@ export default function POCsPage() {
                   </TableCell>
                   <TableCell>
                     <div className="flex max-w-56 flex-wrap gap-1">
-                      {row.tags.slice(0, 3).map((t) => (
+                      {tags.slice(0, 3).map((t) => (
                         <Badge key={t} variant="secondary" className="text-[10px]">
                           {t}
                         </Badge>
                       ))}
-                      {row.tags.length > 3 && (
-                        <span className="text-xs text-muted-foreground">+{row.tags.length - 3}</span>
+                      {tags.length > 3 && (
+                        <span className="text-xs text-muted-foreground">+{tags.length - 3}</span>
                       )}
                     </div>
                   </TableCell>
                   <TableCell className="text-xs">
-                    <Badge variant={row.source === "cn_catalog" ? "secondary" : "outline"}>
+                    <Badge variant={row.source === "cn_catalog" || row.source === "cve_poc" ? "secondary" : "outline"}>
                       {sourceLabel(row.source)}
                     </Badge>
-                    {row.vendor ? (
+                    {vendor ? (
                       <div className="mt-1 truncate text-muted-foreground">
-                        {row.vendor}
-                        {row.fingerprint ? ` · ${row.fingerprint}` : ""}
+                        {vendor}
+                        {fingerprint ? ` · ${fingerprint}` : ""}
                       </div>
                     ) : null}
                     {row.confidence ? (
@@ -682,7 +722,8 @@ export default function POCsPage() {
                     </div>
                   </TableCell>
                 </TableRow>
-              ))
+                );
+              })
             )}
           </TableBody>
         </Table>
@@ -692,9 +733,19 @@ export default function POCsPage() {
       <Sheet open={detailOpen} onOpenChange={setDetailOpen}>
         <SheetContent className="flex w-full flex-col gap-0 sm:max-w-2xl">
           <SheetHeader>
-            <SheetTitle className="pr-8">{detail?.name ?? "加载中..."}</SheetTitle>
+            <SheetTitle className="pr-8">
+              {detail ? pocDisplayName(detail).primary : "加载中..."}
+            </SheetTitle>
             <SheetDescription className="font-mono text-xs">
-              {detail ? `${detail.template_id} · ${fmtBytes(detail.size_bytes)}` : ""}
+              {detail
+                ? [
+                    detail.name && detail.name !== pocDisplayName(detail).primary ? detail.name : "",
+                    detail.template_id,
+                    fmtBytes(detail.size_bytes),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
+                : ""}
             </SheetDescription>
           </SheetHeader>
           {detailLoading || !detail ? (
@@ -715,8 +766,8 @@ export default function POCsPage() {
               <div className="grid grid-cols-2 gap-2 text-xs text-muted-foreground">
                 <div>作者：{detail.author || "—"}</div>
                 <div>来源：{sourceLabel(detail.source)}</div>
-                {detail.vendor ? <div>厂商：{detail.vendor}</div> : null}
-                {detail.fingerprint ? <div>指纹：{detail.fingerprint}</div> : null}
+                {detail.vendor?.trim() ? <div>厂商：{detail.vendor.trim()}</div> : null}
+                {detail.fingerprint?.trim() ? <div>指纹：{detail.fingerprint.trim()}</div> : null}
                 {detail.category ? <div>分类：{detail.category}</div> : null}
                 {detail.confidence ? <div>置信度：{detail.confidence}</div> : null}
                 <div>导入：{fmtTime(detail.created_at)}</div>
