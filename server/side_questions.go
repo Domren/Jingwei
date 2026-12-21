@@ -157,8 +157,8 @@ func (s *Server) buildApprovalSideSnapshot(ctx context.Context, p sidequestion.P
 		profileID = s.m.interceptor.GetJudgeConfig().ProfileID
 	}
 	if profileID == 0 {
-		if active, err := s.m.pg.ActiveProfile(); err == nil && active != nil {
-			profileID = active.ID
+		if p := s.bestPoolProfile(); p != nil {
+			profileID = p.ID
 		}
 	}
 	prov, cfg, ok := s.providerForProfile(profileID)

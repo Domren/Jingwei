@@ -242,6 +242,13 @@ func TestCvePocFromScriptRawHTTP(t *testing.T) {
 	}
 }
 
+func TestCvePocPyBodyStringLiteral(t *testing.T) {
+	got := cvePocPyBody(`data="a=1&b=2"`)
+	if got != "a=1&b=2" {
+		t.Fatalf("字符串请求体解析错误: got %q", got)
+	}
+}
+
 func TestCvePocMarkdownCurlBlock(t *testing.T) {
 	md := []byte("# 某漏洞\n\n```bash\ncurl 'http://target/api/x?id=1' -H 'Cookie: a=b'\n```\n\n响应里包含 `uid=` 标记\n")
 	out := cvePocFromMarkdown(md, "CVE-2026-4444")

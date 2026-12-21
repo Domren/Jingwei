@@ -151,6 +151,18 @@ type Server struct {
 	// learned about which backends are out of credit / rate-limited.
 	llmHealth *llmpool.Registry
 
+	// llmQual 是动态 LLM 池的质量快照：真实调用统计 + 主动探测 + 熔断状态。
+	// 每次调用按当前分数重排池内配置，不设默认、不写死顺序。
+	llmQual *llmQualityRuntime
+
+	// poolCfg 缓存全局池设置的解析结果（auto_probe / auto_assign / 周期 / 窗口）。
+	// 这些设置改动不频繁，但判定点在每次调用路径上，用短 TTL 缓存避免把
+	// 「每次调用查 3 次 DB」变成常态开销；设置保存时主动失效，立即生效。
+	poolCfgMu sync.Mutex
+	poolCfg   llmPoolConfig
+	poolCfgAt time.Time
+	poolCfgOK bool
+
 	// liveCap 缓存「存活 LLM × 1」的并发口径，避免每次准入都查库遍历配置。
 	liveCap liveCapCache
 
@@ -214,6 +226,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
+		llmQual:    &llmQualityRuntime{probes: map[int64]db.PoolQuality{}, usage: map[string]db.ProfileUsageQuality{}, scores: map[int64]int{}, eligible: map[int64]bool{}, names: map[int64]string{}},
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
 		tunnels: newTunnelBudget()}
 	s.resourceMgr = newResourceManager(s)
@@ -339,6 +352,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
 	}
 	s.restoreTaskRuntimes()
+	// 动态 LLM 池：首轮质量快照 + 周期探测。所有任务按当前质量自动分配，
+	// 不依赖任何「激活/默认」配置。
+	if m.pg != nil {
+		s.refreshLLMQuality()
+		s.startLLMProbeLoop(ctx)
+	}
 	if m.pg != nil {
 		// 反弹 shell 监听器配置在库里，重启后要重新 bind——目标端的载荷带重试
 		// 循环，监听一恢复就会自动回连。
@@ -432,10 +451,13 @@ func (s *Server) agentRunSeconds(key string) int {
 	return a.RunSecs
 }
 
-// loadLLMConfig reads the active LLM profile from PG (llm_profiles).
+// loadLLMConfig reads the best LLM profile from the dynamic pool. There is no
+// global default: the pool is ranked by live quality and the top member supplies
+// the config used for chat/window settings; every actual call is routed through
+// the dynamic pool and may pick a different member.
 func (s *Server) loadLLMConfig() (agent.Config, bool) {
-	p, err := s.m.pg.ActiveProfile()
-	if err != nil || p == nil {
+	p := s.bestPoolProfile()
+	if p == nil {
 		return agent.Config{}, false
 	}
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
@@ -483,10 +505,10 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 			}
 		}
 	}
-	newID, err := s.m.pg.SaveProfile(&db.LLMProfile{
+	_, err := s.m.pg.SaveProfile(&db.LLMProfile{
 		ID: id, Name: "default", Format: format, Model: cfg.Model, BaseURL: cfg.BaseURL, Proxy: cfg.Proxy,
 		APIKey: cfg.APIKey, RatePerSecond: cfg.RatePerSecond, RatePerMinute: cfg.RatePerMinute,
-		ContextWindowK: cfg.ContextWindowK, ThinkingType: cfg.ThinkingType, ReasoningEffort: cfg.ReasoningEffort, IsDefault: true,
+		ContextWindowK: cfg.ContextWindowK, ThinkingType: cfg.ThinkingType, ReasoningEffort: cfg.ReasoningEffort, IsDefault: false,
 		Priority: priority, PoolExclude: poolExclude, Streaming: streaming,
 		MaxTokens: maxTokens, MaxTokensField: maxTokensField, SessionHeaderKey: sessionHeaderKey,
 		Retry: retry,
@@ -494,22 +516,62 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 	if err != nil {
 		return err
 	}
-	return s.m.pg.SetActiveProfile(newID)
+	// 全局默认已取消：新配置直接进动态池，按质量自动参与分配。
+	s.refreshLLMQuality()
+	return nil
 }
 
-// reapplyActiveProfile hot-reloads the engine from the active DB profile so that
-// saving or activating a profile takes effect without a restart. Best-effort:
-// logs on failure and leaves the running engine untouched.
+// reapplyActiveProfile hot-reloads the engine from the dynamic pool so that
+// saving a profile — or flipping a pool switch — takes effect without a restart.
+//
+// 动态池**不设全局默认**：当池被关闭、或自动分配被关闭时，池里没有任何配置可以
+// 自动分配给未绑定的任务。此时必须**明确拆掉**全局 provider，而不是静默沿用上一次
+// 构造的旧链——否则「关掉自动分配」在运行时根本不生效，未绑定任务仍会继续自动取模型。
+// 回落顺序：动态池最优配置 → 环境变量配置 → 无（明确报错）。
 func (s *Server) reapplyActiveProfile() {
+	s.invalidateLLMPoolConfig()
+	s.refreshLLMQuality()
 	cfg, ok := s.loadLLMConfig()
 	if !ok {
+		if envCfg, envOK := agent.FromEnv(); envOK {
+			if err := s.applyLLM(envCfg); err != nil {
+				log.Printf("[engine] reapply env LLM config failed: %v", err)
+				return
+			}
+			log.Printf("[engine] LLM reapplied from env: %s / %s", envCfg.Provider(), envCfg.Model)
+			return
+		}
+		s.resetGlobalLLM()
 		return
 	}
 	if err := s.applyLLM(cfg); err != nil {
-		log.Printf("[engine] reapply active profile failed: %v", err)
+		log.Printf("[engine] reapply pool LLM config failed: %v", err)
 		return
 	}
-	log.Printf("[engine] LLM reapplied from active profile: %s / %s", cfg.Provider(), cfg.Model)
+	log.Printf("[engine] LLM reapplied from dynamic pool: %s / %s", cfg.Provider(), cfg.Model)
+}
+
+// resetGlobalLLM tears down the global (unbound) LLM path. Used when the dynamic
+// pool can no longer auto-assign anything: no global default exists by design,
+// so unbound tasks must fail with a clear reason instead of silently reusing a
+// provider built under the old switch state.
+//
+// 显式绑定的路径（Agent 绑定 / 任务链 / 对话选定）不受影响：它们走
+// providerForProfile 与 per-profile 缓存，不经过全局 provider。
+func (s *Server) resetGlobalLLM() {
+	s.cfgMu.Lock()
+	had := s.llmOn || s.llmProv != nil
+	s.llmProv, s.llmDirect, s.chatAgent = nil, nil, nil
+	s.llmCfg, s.llmProf, s.llmOn = agent.Config{}, "", false
+	s.cfgMu.Unlock()
+	if !had {
+		return
+	}
+	// 丢掉按旧开关状态建好的 task bundle / per-profile chat agent，让它们下次按新状态重建。
+	s.invalidateTaskAgents()
+	s.invalidateProfileAgents()
+	log.Printf("[engine] 动态 LLM 池当前不提供可自动分配的模型（池关闭或自动分配关闭）——" +
+		"未绑定的任务将明确报错，不再沿用旧配置；显式指定模型的 Agent/任务不受影响")
 }
 
 // webSearchFor gates the global web-search opts (backend/key) by an agent's own
@@ -543,11 +605,12 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	// fingerprints before any rebuilt agent can run.
 	s.refreshGuardSecrets()
 	var prov llm.Provider
-	// A persisted active profile must use the same cached provider as task chains
-	// and Agent bindings, otherwise each path owns a separate rate limiter.
-	if active, _ := s.m.pg.ActiveProfile(); active != nil {
-		if activeCfg, ok := s.loadProfileConfig(active.ID); ok && activeCfg == cfg {
-			prov, _, _ = s.providerForProfile(active.ID)
+	// 动态池路径：全局没有默认/激活配置。若 cfg 来自池内最优配置，就复用该
+	// profile 的 provider 缓存——否则同一 profile 会有两个 provider、两个限流器，
+	// 配额被算成两倍。旧的 is_default 语义已从这条路径移除。
+	if best := s.bestPoolProfile(); best != nil {
+		if bestCfg, ok := s.loadProfileConfig(best.ID); ok && bestCfg == cfg {
+			prov, _, _ = s.providerForProfile(best.ID)
 		}
 	}
 	if prov == nil {
@@ -563,15 +626,15 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
+	// 动态 LLM 池：全局路径没有默认/激活配置，所有未绑定任务按当前质量分
+	// 每次调用重新排序并自动故障转移。绑定配置的路径仍由 providerForProfile 独占
+	// （除非打开 bind_fallback）。
+	prov = s.poolForGlobal(0, prov, cfg)
 	s.cfgMu.Lock()
+	// 旁路提问（side questions）继承主 Agent 的模型：全局路径下它同样走动态池，
+	// 而不是钉在某一个 profile 上——否则池内排序变化时旁路仍用旧模型。
 	s.llmDirect = prov
 	s.cfgMu.Unlock()
-	// LLM 轮询(默认关):把激活配置包进故障转移链,当前配置不可用时自动切下一个。
-	// 只影响「走全局激活配置」的这条路径——agent 绑定 / 任务 pin 的走 providerForProfile,
-	// 默认仍然独占该配置(见 poolForBinding)。关闭或无备选时返回原 provider,行为不变。
-	if act, err := s.m.pg.ActiveProfile(); err == nil && act != nil {
-		prov = s.poolForActive(act.ID, prov, cfg)
-	}
 	// No global planner/worker pair: every task runs on its own task-routed pair
 	// (agentsForTask), resolved through the engine's authoritative resolver. Global
 	// readiness (Ready()/llm_configured) is reported from s.llmOn, set below.
@@ -668,11 +731,11 @@ func (s *Server) chatUnavailableReason() string {
 		if profiles, err := s.m.pg.ListProfiles(); err == nil && len(profiles) == 0 {
 			return "尚未配置 LLM：请到 系统 → LLM 配置 添加一个配置"
 		}
-		if active, err := s.m.pg.ActiveProfile(); err == nil && active == nil {
-			return "没有已激活的 LLM 配置：请到 系统 → LLM 配置 激活一个，或在本对话为该会话指定一个配置"
+		if best := s.bestPoolProfile(); best != nil {
+			return "" // 动态池里有可用配置，无需“默认/激活”配置
 		}
 	}
-	return "LLM 未就绪，无法对话：请检查 系统 → LLM 配置是否有可用且已激活的配置"
+	return "LLM 未就绪，无法对话：请检查 系统 → LLM 配置是否有可用配置（已填 API Key 且未排除出池）"
 }
 
 // providerForProfile returns a cached provider+cfg for a profile id, so every agent
@@ -962,6 +1025,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/graph", s.explorationGraph)
 	mux.HandleFunc("GET /api/exploration/nodes", s.explorationNodes)
 	mux.HandleFunc("GET /api/exploration/activity", s.activity)
+	mux.HandleFunc("GET /api/exploration/activity/latest", s.activityLatest)
 	mux.HandleFunc("GET /api/exploration/activity/history", s.activityHistory)
 	mux.HandleFunc("GET /api/exploration/main-sessions", s.mainSessions)
 	mux.HandleFunc("POST /api/exploration/main-session/new", s.newMainSession)
@@ -1402,10 +1466,10 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
-		// 列表/聚合接口不下发 description/goal 全文（单任务详情接口才带），
-		// 否则 1000+ 任务的全文字段让 /api/tasks 响应膨胀到 ~1.8MB、耗时 40s+。
-		dto.Description = ""
-		dto.Goal = ""
+		// 列表只带截断后的描述/目标：任务页要展示这两列，全文会让 1000+ 任务
+		// 的响应膨胀到 ~1.8MB；截断到 120 字符既保留可读信息又控制体积。
+		dto.Description = truncateRunes(dto.Description, 120)
+		dto.Goal = truncateRunes(dto.Goal, 120)
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		metric := metrics[t.ExpID]
 		dto.Tokens = tokenTotalDTO(metric.Tokens)
@@ -3628,6 +3692,40 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": activityDTOs(items), "cursor": cursor})
 }
 
+// activityLatest returns the newest platform-wide activity across all tasks
+// (kind='usage' accounting rows excluded), newest first. Powers the dashboard
+// activity stream, which previously read only the active task's oldest 30 rows.
+func (s *Server) activityLatest(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	q := r.URL.Query()
+	limit := atoiDefault(q.Get("limit"), 30)
+	since := int64(atoiDefault(q.Get("since"), 0))
+	items, cursor, err := pg.GlobalActivityLatest(since, limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	type latestActivityDTO struct {
+		ActivityDTO
+		TaskID   string `json:"task_id,omitempty"`
+		TaskName string `json:"task_name,omitempty"`
+	}
+	out := make([]latestActivityDTO, 0, len(items))
+	for _, it := range items {
+		dto := activityDTO(it.Activity)
+		d := latestActivityDTO{ActivityDTO: dto}
+		if it.TaskID > 0 {
+			d.TaskID = i64s(it.TaskID)
+		}
+		d.TaskName = it.TaskName
+		out = append(out, d)
+	}
+	writeJSON(w, 200, map[string]any{"items": out, "cursor": cursor})
+}
+
 // parseActivitySession maps a stable session key (main | plan | intent:<ID>) to a
 // DB session filter. Goal Agent + Planner both live under worker="planner" (the
 // single Plan session); a Worker session is one intent, keyed by its node id.
@@ -4294,6 +4392,11 @@ func (s *Server) settingsPayload() map[string]any {
 		// 自动切到下一个配置。bind_fallback 仅在轮询开启时有意义(默认关)。
 		"llm_pool_enabled":       s.m.LLMPoolEnabled(),
 		"llm_pool_bind_fallback": s.m.LLMPoolBindFallback(),
+		// 动态 LLM 池全局配置（不设默认、按质量自动排序/分配）。
+		"llm_pool_auto_probe":         s.m.pg.GetBool(settingLLMPoolAutoProbe, true),
+		"llm_pool_auto_assign":        s.m.pg.GetBool(settingLLMPoolAutoAssign, true),
+		"llm_pool_probe_interval_sec": int(s.llmPoolConfig().ProbeEvery / time.Second),
+		"llm_pool_quality_window_min": int(s.llmPoolConfig().Window / time.Minute),
 		// 操作约束注入范围(默认都开):把本任务的 allow/deny 约束拼进对应 agent 的系统提示。
 		"constraints_inject_planner": s.constraintInjectPlanner(),
 		"constraints_inject_worker":  s.constraintInjectWorker(),
@@ -4402,6 +4505,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// 重建 provider 链才生效，走下面的 changed → applyLLM 路径。
 		LLMPoolEnabled      *bool `json:"llm_pool_enabled"`
 		LLMPoolBindFallback *bool `json:"llm_pool_bind_fallback"`
+		// 动态池全局配置：自动探测 / 自动分配 / 周期 / 质量窗口。
+		LLMPoolAutoProbe        *bool `json:"llm_pool_auto_probe"`
+		LLMPoolAutoAssign       *bool `json:"llm_pool_auto_assign"`
+		LLMPoolProbeIntervalSec *int  `json:"llm_pool_probe_interval_sec"`
+		LLMPoolQualityWindowMin *int  `json:"llm_pool_quality_window_min"`
 		// 操作约束注入范围开关(默认都开);即时生效(planner/worker 每轮读),无需重建 agent。
 		ConstraintsInjectPlanner *bool `json:"constraints_inject_planner"`
 		ConstraintsInjectWorker  *bool `json:"constraints_inject_worker"`
@@ -4628,6 +4736,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	changed := false
+	// poolChanged 标记「动态池的形状或判定条件变了」：主开关、自动分配开关、
+	// 绑定兜底开关、探测开关、探测周期、质量窗口。这类改动必须走
+	// reapplyActiveProfile()（它会在池不再能自动分配时**明确拆掉**全局 provider），
+	// 而不是拿旧 cfg 去 applyLLM —— 后者会把刚拆掉的 provider 又建回来，
+	// 让「关闭自动分配」在运行时形同虚设。
+	poolChanged := false
 	if req.LLMPoolEnabled != nil {
 		if err := s.m.SetLLMPoolEnabled(*req.LLMPoolEnabled); err != nil {
 			writeErr(w, 500, err.Error())
@@ -4642,10 +4756,45 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		changed = true
 	}
+	if req.LLMPoolAutoProbe != nil {
+		if err := s.m.pg.SetBool(settingLLMPoolAutoProbe, *req.LLMPoolAutoProbe); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.LLMPoolAutoAssign != nil {
+		if err := s.m.pg.SetBool(settingLLMPoolAutoAssign, *req.LLMPoolAutoAssign); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.LLMPoolProbeIntervalSec != nil {
+		n := clampInt(*req.LLMPoolProbeIntervalSec, 15, 3600, defaultProbeIntervalSec)
+		if err := s.m.pg.SetSetting(settingLLMPoolProbeIntervalSec, strconv.Itoa(n)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.LLMPoolQualityWindowMin != nil {
+		n := clampInt(*req.LLMPoolQualityWindowMin, 5, 1440, defaultQualityWindowMin)
+		if err := s.m.pg.SetSetting(settingLLMPoolQualityWindowMin, strconv.Itoa(n)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.LLMPoolAutoProbe != nil || req.LLMPoolAutoAssign != nil || req.LLMPoolProbeIntervalSec != nil || req.LLMPoolQualityWindowMin != nil {
+		// 池设置已变更 → 让缓存立即失效（否则 TTL 内还能读到旧值），
+		// 重算质量快照，并重建 provider 链（auto_assign 变了链的形状也变）。
+		s.invalidateLLMPoolConfig()
+		s.refreshLLMQuality()
+		poolChanged = true
+	}
 	if req.LLMPoolEnabled != nil || req.LLMPoolBindFallback != nil {
+		s.invalidateLLMPoolConfig()
 		// Pinned tasks' planner/worker and per-profile chat agents hold providers
 		// built under the OLD switch state — drop them so they pick up the new one.
 		s.invalidateProfileAgents()
+		poolChanged = true
 	}
 	if req.TaskIntelligence != nil || req.CredentialAgent != nil || req.CredentialTraffic != nil {
 		if err := s.m.pg.SetIntelligenceSettings(r.Context(), req.TaskIntelligence, req.CredentialAgent, req.CredentialTraffic); err != nil {
@@ -4717,12 +4866,17 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		s.refreshGuardSecrets()
 		changed = true
 	}
-	if changed {
+	if changed || poolChanged {
 		// rebuild agents so the new proxy/tools/prompt/web-search take hold (only if LLM configured).
 		s.cfgMu.Lock()
 		cfg, on := s.llmCfg, s.llmOn
 		s.cfgMu.Unlock()
-		if on {
+		if poolChanged {
+			// 池的形状/判定条件变了：必须由 reapplyActiveProfile 重新解析「当前该用谁」，
+			// 这样当池关闭或自动分配关闭时，全局 provider 会被明确拆除，而不是用旧 cfg
+			// 把刚拆掉的链又建回来（那会让开关形同虚设）。
+			s.reapplyActiveProfile()
+		} else if on {
 			if err := s.applyLLM(cfg); err != nil {
 				writeErr(w, 500, err.Error())
 				return
@@ -5086,6 +5240,8 @@ func cors(next http.Handler) http.Handler {
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	// 所有 API 都是实时数据：禁止浏览器/代理缓存，避免轮询拿到旧响应。
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }

@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/Domren/jingwei/db"
@@ -39,11 +40,24 @@ func overviewRank(status string) int {
 		return 0
 	case "paused":
 		return 1
-	case "failed", "timeout", "budget":
+	case "failed", "timeout", "budget", "canceled":
 		return 2
 	default:
 		return 3
 	}
+}
+
+// truncateRunes 按字符截断，避免把整段 description/goal 塞进列表响应。
+func truncateRunes(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
 }
 
 func (s *Server) overviewHandler(w http.ResponseWriter, r *http.Request) {
@@ -52,16 +66,19 @@ func (s *Server) overviewHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 渗透任务：全部转 DTO，活跃的排前面。
+	// 渗透任务：全部转 DTO，活跃的排前面。状态用 resolvedTaskStatus 派生（与任务页一致），
+	// 不再用内存里的 t.Status——编排运行中内存状态可能滞后于数据库/意图状态。
 	tasks := s.m.List()
 	dtos := make([]TaskDTO, 0, len(tasks))
 	for _, t := range tasks {
 		if t == nil {
 			continue
 		}
-		dto := taskDTO(t, t.Status)
-		dto.Description = ""
-		dto.Goal = ""
+		dto := taskDTO(t, s.resolvedTaskStatus(t))
+		// 列表只需要可读的短摘要：保留截断后的描述/目标，供活跃任务行与任务表展示，
+		// 同时避免 1200+ 条任务的全文撑爆响应。
+		dto.Description = truncateRunes(dto.Description, 120)
+		dto.Goal = truncateRunes(dto.Goal, 120)
 		dtos = append(dtos, dto)
 	}
 	sort.SliceStable(dtos, func(i, j int) bool {
@@ -80,27 +97,61 @@ func (s *Server) overviewHandler(w http.ResponseWriter, r *http.Request) {
 		dtos = dtos[:overviewTaskItems]
 	}
 
-	// POC 漏扫批次：最近的批次（批量漏扫动辄上百批，取 200 足够页面展示）。
-	scans, _, scanErr := pg.ListScanTasks(200, 0)
+	// POC 漏扫批次：只看顶层工作单元（is_group 父任务 + 非 prescan 的普通顶层任务），
+	// 子任务在 SQL 里一次性聚合出派生状态。此前用 ListScanTasks(200) 取最新 200 条，
+	// 结果全是 prescan 叶子行（done），全局追踪的漏扫计数因此永远只有「完成 200」。
+	scanGroups, scanErr := pg.TopLevelScanGroups()
 	if scanErr != nil {
-		scans = nil
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "漏扫统计暂时不可用"})
+		return
+	}
+	scanCounts := overviewCounts(scanGroups, func(t *db.ScanTask) string { return t.Status })
+	// 列表排序：活跃（running/queued）优先，其次按 id 倒序；截断到 50 条。
+	sortedScans := make([]*db.ScanTask, len(scanGroups))
+	copy(sortedScans, scanGroups)
+	sort.SliceStable(sortedScans, func(i, j int) bool {
+		ri, rj := overviewRank(sortedScans[i].Status), overviewRank(sortedScans[j].Status)
+		if ri != rj {
+			return ri < rj
+		}
+		return sortedScans[i].ID > sortedScans[j].ID
+	})
+	const overviewScanItems = 50
+	if len(sortedScans) > overviewScanItems {
+		sortedScans = sortedScans[:overviewScanItems]
 	}
 
-	// 子域名枚举任务。
+	// 子域名枚举任务：列表取最近 100 条，计数用全量 SQL 聚合。
 	subs, subErr := pg.ListSubdomainTasks(100)
 	if subErr != nil {
-		subs = nil
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "子域名任务暂时不可用"})
+		return
 	}
-
-	scanItems := make([]*db.ScanTask, 0, len(scans))
-	scanItems = append(scanItems, scans...)
-	scanCounts := overviewCounts(scanItems, func(t *db.ScanTask) string { return t.Status })
-	const overviewScanItems = 50
-	if len(scanItems) > overviewScanItems {
-		scanItems = scanItems[:overviewScanItems]
+	subCounts, subCountErr := pg.SubdomainTaskCounts()
+	if subCountErr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "子域名统计暂时不可用"})
+		return
 	}
 	subItems := make([]*db.SubdomainTask, 0, len(subs))
 	subItems = append(subItems, subs...)
+
+	// 全表发现口径：确认发现/严重度分档来自 findings 全表聚合（含归档任务），
+	// 不再用「最近 24h 批次 summary」累加（那既不是全量，也不是已确认）。
+	findingsStats, fErr := pg.FindingStats()
+	if fErr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "发现统计暂时不可用"})
+		return
+	}
+	distinctStats, dErr := pg.DistinctFindingStats("")
+	if dErr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "去重统计暂时不可用"})
+		return
+	}
+	scanResultStats, srErr := pg.ScanResultGlobalStats()
+	if srErr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "扫描结果统计暂时不可用"})
+		return
+	}
 
 	writeJSON(w, 200, map[string]any{
 		"ts": time.Now().UnixMilli(),
@@ -113,12 +164,90 @@ func (s *Server) overviewHandler(w http.ResponseWriter, r *http.Request) {
 			"counts": taskCounts,
 		},
 		"scans": map[string]any{
-			"items":  scanItems,
+			"items":  sortedScans,
 			"counts": scanCounts,
+			"total":  len(scanGroups),
 		},
 		"subdomains": map[string]any{
 			"items":  subItems,
-			"counts": overviewCounts(subItems, func(t *db.SubdomainTask) string { return t.Status }),
+			"counts": subCounts,
 		},
+		"findings": map[string]any{
+			"total":              findingsStatsTotal(findingsStats),
+			"pending":            findingsStatsPending(findingsStats),
+			"confirmed":          findingsStatsConfirmed(findingsStats),
+			"confirmed_critical": findingsStatsConfirmedSeverity(findingsStats, "critical"),
+			"confirmed_high":     findingsStatsConfirmedSeverity(findingsStats, "high"),
+			"confirmed_medium":   findingsStatsConfirmedSeverity(findingsStats, "medium"),
+			"confirmed_low":      findingsStatsConfirmedSeverity(findingsStats, "low"),
+			"critical":           findingsStatsSeverity(findingsStats, "critical"),
+			"high":               findingsStatsSeverity(findingsStats, "high"),
+			"medium":             findingsStatsSeverity(findingsStats, "medium"),
+			"low":                findingsStatsSeverity(findingsStats, "low"),
+			"distinct_total":     distinctStatsTotal(distinctStats),
+		},
+		"scan_results": scanResultStats,
 	})
+}
+
+func findingsStatsTotal(st *db.FindingStats) int {
+	if st == nil {
+		return 0
+	}
+	return st.Total
+}
+
+func findingsStatsPending(st *db.FindingStats) int {
+	if st == nil {
+		return 0
+	}
+	return st.Pending
+}
+
+func findingsStatsConfirmed(st *db.FindingStats) int {
+	if st == nil {
+		return 0
+	}
+	return st.Confirmed
+}
+
+func findingsStatsConfirmedSeverity(st *db.FindingStats, sev string) int {
+	if st == nil {
+		return 0
+	}
+	switch sev {
+	case "critical":
+		return st.ConfirmedCritical
+	case "high":
+		return st.ConfirmedHigh
+	case "medium":
+		return st.ConfirmedMedium
+	case "low":
+		return st.ConfirmedLow
+	}
+	return 0
+}
+
+func findingsStatsSeverity(st *db.FindingStats, sev string) int {
+	if st == nil {
+		return 0
+	}
+	switch sev {
+	case "critical":
+		return st.Critical
+	case "high":
+		return st.High
+	case "medium":
+		return st.Medium
+	case "low":
+		return st.Low
+	}
+	return 0
+}
+
+func distinctStatsTotal(st *db.FindingDistinctStats) int {
+	if st == nil {
+		return 0
+	}
+	return st.Total
 }

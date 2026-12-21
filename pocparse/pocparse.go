@@ -193,6 +193,8 @@ func sanitizeText(s string) string {
 }
 
 func cleanList(in []string) []string {
+	// 标签/引用去重不区分大小写：同一份 PoC 里常见 "RCE" 与 "rce"、"Hikvision"
+	// 与 "hikvision" 并存，大小写敏感去重会在 POC 库里显示成重复标签。
 	seen := make(map[string]struct{}, len(in))
 	out := make([]string, 0, len(in))
 	for _, item := range in {
@@ -200,10 +202,11 @@ func cleanList(in []string) []string {
 		if item == "" {
 			continue
 		}
-		if _, ok := seen[item]; ok {
+		key := strings.ToLower(item)
+		if _, ok := seen[key]; ok {
 			continue
 		}
-		seen[item] = struct{}{}
+		seen[key] = struct{}{}
 		out = append(out, item)
 	}
 	return out

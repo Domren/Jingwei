@@ -9,8 +9,10 @@ import (
 )
 
 // TestChatUnavailableReasonDistinguishesStates pins the operator-facing message
-// to the actual configuration state: nothing configured vs. configured-but-not-
-// activated must read differently so the user knows what to do.
+// to the actual configuration state under the dynamic LLM pool: nothing
+// configured vs. configured-but-no-auto-assigned-model (pool off or auto-assign
+// off) vs. a usable pool member (reason empty). The old "没有已激活" message is
+// gone because is_default no longer decides anything.
 func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
@@ -51,17 +53,41 @@ func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 		_ = m.pg.DeleteProfile(id)
 	})
 
-	// Profile exists but is not activated.
-	if reason := s.chatUnavailableReason(); !strings.Contains(reason, "没有已激活") {
-		t.Fatalf("inactive reason=%q, want 没有已激活", reason)
-	}
-
-	// Once activated, the reason no longer claims a missing/inactive config.
-	if err := m.pg.SetActiveProfile(id); err != nil {
+	// Profile exists but the dynamic pool is off: there is no auto-assigned
+	// model, so the hint must be the generic unavailable message rather than
+	// claiming "nothing configured".
+	restorePoolSettings(t, m)
+	if err := m.SetLLMPoolEnabled(false); err != nil {
 		t.Fatal(err)
 	}
-	if reason := s.chatUnavailableReason(); strings.Contains(reason, "尚未配置") || strings.Contains(reason, "没有已激活") {
-		t.Fatalf("active reason=%q should not report missing/inactive", reason)
+	if err := m.pg.SetBool(settingLLMPoolAutoAssign, true); err != nil {
+		t.Fatal(err)
+	}
+	s.invalidateLLMPoolConfig()
+	if reason := s.chatUnavailableReason(); reason == "" || strings.Contains(reason, "尚未配置") {
+		t.Fatalf("pool-off reason=%q, want the generic unavailable hint", reason)
+	}
+
+	// Pool on but auto-assign off: unbound chats still get no model.
+	if err := m.SetLLMPoolEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.SetBool(settingLLMPoolAutoAssign, false); err != nil {
+		t.Fatal(err)
+	}
+	s.invalidateLLMPoolConfig()
+	if reason := s.chatUnavailableReason(); reason == "" || strings.Contains(reason, "尚未配置") {
+		t.Fatalf("auto-assign-off reason=%q, want the generic unavailable hint", reason)
+	}
+
+	// Pool on + auto-assign on with a usable member: a candidate exists, so the
+	// reason is empty — no "default/activated" profile is required any more.
+	if err := m.pg.SetBool(settingLLMPoolAutoAssign, true); err != nil {
+		t.Fatal(err)
+	}
+	s.invalidateLLMPoolConfig()
+	if reason := s.chatUnavailableReason(); reason != "" {
+		t.Fatalf("pool-ready reason=%q, want empty", reason)
 	}
 }
 

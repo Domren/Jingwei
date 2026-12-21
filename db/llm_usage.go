@@ -45,6 +45,13 @@ CREATE TABLE IF NOT EXISTS llm_usage (
 CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_ts    ON llm_usage(ts DESC);
+-- 仪表盘 Token 卡片按 profile 聚合与按天聚合各扫一遍 26 万行表；
+-- 覆盖索引让聚合走 index-only scan，避免每次轮询做全表 Seq Scan + 外排。
+CREATE INDEX IF NOT EXISTS idx_llm_usage_profile_cover ON llm_usage(profile_name)
+    INCLUDE (task_id, input_tokens, output_tokens, cache_read, cache_write);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_ts_cover ON llm_usage(ts)
+    INCLUDE (profile_name, input_tokens, output_tokens, cache_read);
 `
 
 // EnsureLLMUsageTable creates the llm_usage metering table if it does not exist.

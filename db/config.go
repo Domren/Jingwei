@@ -34,8 +34,9 @@ type LLMProfile struct {
 	// "low"/"medium"/"high"/"xhigh"/"max" = 对应强度. 见 agent.Config.NewProvider.
 	ReasoningEffort string `json:"reasoning_effort"`
 	IsDefault       bool   `json:"is_default"`
-	// Priority orders the failover chain: higher goes first. The ACTIVE profile
-	// (IsDefault) always heads the chain regardless of this value.
+	// Priority 是历史的静态排序权重，仅在质量分完全相同时作为次级排序键，
+	// 并且**不再**决定谁先被调用——动态池每次调用都按实时质量分重排。
+	// is_default 同样不参与任何判定：动态 LLM 池不设全局默认配置。
 	Priority int `json:"priority"`
 	// PoolExclude=true keeps this profile out of the failover chain — it stays
 	// usable when an agent/task binds it explicitly, it just never gets picked up
@@ -139,7 +140,12 @@ func (d *DB) openProfileKey(p *LLMProfile) {
 	p.APIKey = plain
 }
 
-// ActiveProfile returns the default (active) profile with its api key, or nil.
+// ActiveProfile returns the legacy "default" (is_default) profile with its api
+// key, or nil.
+//
+// 动态 LLM 池不设全局默认配置，这条 legacy 路径**不再**参与全局调用链的构建
+// （见 server.applyLLM / server.loadLLMConfig）。它只保留给「明确要读那个被标记
+// 为默认的配置」的旧接口用，例如激活配置的兼容端点。
 func (d *DB) ActiveProfile() (*LLMProfile, error) {
 	var p LLMProfile
 	err := scanProfile(d.QueryRow(`SELECT `+profileColsKey+` FROM llm_profiles WHERE is_default LIMIT 1`), &p.APIKey, &p)
@@ -162,15 +168,17 @@ func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
 	return &p, err
 }
 
-// PoolProfiles returns the failover chain in run order, api keys included: the
-// active profile first, then every other keyed profile that isn't excluded, by
-// priority DESC (id ASC to stay stable). Profiles without an api key can't serve
-// a request, so they never enter the chain. The ordering IS the policy — callers
-// walk the slice front to back.
+// PoolProfiles returns every keyed profile that is NOT excluded from the pool, api
+// keys included. Profiles without an api key can't serve a request, so they never
+// enter the pool.
+//
+// 动态 LLM 池不设全局默认：is_default 完全不参与「谁在池里」与「谁排前面」。
+// 真正的调用顺序由 llmpool.Pool 的质量评分器在每一次调用时实时重排（见
+// server/llm_quality.go），这里返回的顺序只用于遍历与展示，不构成策略。
 func (d *DB) PoolProfiles() ([]*LLMProfile, error) {
 	rows, err := d.Query(`SELECT ` + profileColsKey + ` FROM llm_profiles
-WHERE COALESCE(api_key,'') <> '' AND (is_default OR NOT pool_exclude)
-ORDER BY is_default DESC, priority DESC, id ASC`)
+WHERE COALESCE(api_key,'') <> '' AND NOT pool_exclude
+ORDER BY priority DESC, id ASC`)
 	if err != nil {
 		return nil, err
 	}

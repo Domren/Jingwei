@@ -253,7 +253,16 @@ func syncFindingAssetsTx(tx *sql.Tx, findingID int64, assetIDs []int64, assetURL
 			h = h[:i]
 		}
 		var primaryID int64
-		if err := tx.QueryRow(`SELECT id FROM assets WHERE (ip=$1 OR domain=$1) ORDER BY id LIMIT 1`, h).Scan(&primaryID); err == nil {
+		// 只在**本次落库的资产**（assetIDs）里找主端点。
+		//
+		// 之前这条 SQL 是 `WHERE (ip=$1 OR domain=$1) ORDER BY id LIMIT 1`——在非空资产库
+		// 上它取的是全表同 host 的**最小 id**，而不是本次绑定的那条资产。同 host 有多条
+		// 资产（同一主机的不同端口/路径）在渗透测试库里是常态，于是主端点被判成
+		// related：finding_assets 里没有 primary 行，导出/检索按主端点定位就失效。
+		// 现在把候选集限制在 assetIDs 内，用 ANY($2) 传入，并按 id 取最小（稳定、可重现）。
+		if err := tx.QueryRow(`SELECT id FROM assets
+			WHERE id = ANY($2::bigint[]) AND (ip=$1 OR domain=$1)
+			ORDER BY id LIMIT 1`, h, assetIDs).Scan(&primaryID); err == nil {
 			if containsID(assetIDs, primaryID) {
 				primary = sql.NullInt64{Int64: primaryID, Valid: true}
 			}

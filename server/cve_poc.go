@@ -583,6 +583,13 @@ func (s *Server) cvePocImportCandidate(cts *cvePocCounters, cand cvePocCandidate
 		cts.parseFail++
 		return false
 	}
+	// 模板本身带 CVE 编号（nuclei classification / xray / afrog / 脚本转换都会写），
+	// 解析缺失时用采集任务已知的编号兜底，保证 POC 库的 cve_id 列完整。
+	if strings.TrimSpace(tpl.CVEID) == "" {
+		tpl.CVEID = strings.ToUpper(strings.TrimSpace(meta.CVEID))
+	}
+	tpl.Name = cvePocName(tpl.Name, meta.CVEID)
+	tpl.Tags = cvePocCleanTags(tpl.Tags, meta.CVEID)
 	row, err := s.m.pg.CreatePOCTemplate(tpl, cvePocTemplateSource, sourceURL)
 	if err != nil {
 		return false // 重复模板
@@ -612,7 +619,7 @@ func (s *Server) cvePocImportCandidate(cts *cvePocCounters, cand cvePocCandidate
 		Category:       category,
 		Fingerprint:    fingerprint,
 		Tags:           tpl.Tags,
-		CVEID:          meta.CVEID,
+		CVEID:          strings.ToUpper(strings.TrimSpace(meta.CVEID)),
 		Severity:       tpl.Severity,
 		SourceRepo:     repo,
 		SourceURL:      sourceURL,

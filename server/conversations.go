@@ -478,11 +478,9 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 					prov, _, providerOK = s.providerForProfile(*profileID)
 				}
 				if !providerOK {
-					if active, activeErr := s.m.pg.ActiveProfile(); activeErr == nil && active != nil {
-						profileID = &active.ID
-						prov, _, providerOK = s.providerForProfile(active.ID)
-					} else if activeErr != nil {
-						log.Printf("[auto-title] conversation %d active profile lookup failed: %v", conversationID, activeErr)
+					if best := s.bestPoolProfile(); best != nil {
+						profileID = &best.ID
+						prov, _, providerOK = s.providerForProfile(best.ID)
 					}
 				}
 				if profileID == nil || !providerOK || prov == nil {

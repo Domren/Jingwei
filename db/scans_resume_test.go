@@ -419,3 +419,29 @@ func TestQueueNoteOnlyOnQueued(t *testing.T) {
 		t.Fatalf("排队候选不对：%+v", candidates)
 	}
 }
+
+func TestDashboardGroupDerivedStatus(t *testing.T) {
+	cases := []struct {
+		name                                                                         string
+		total, done, failed, canceled, running, queued, blocked, discDone, discTotal int
+		status, stage                                                                string
+	}{
+		{"empty", 0, 0, 0, 0, 0, 0, 0, 0, 0, "queued", "queued"},
+		{"done", 2, 2, 0, 0, 0, 0, 0, 1, 1, "done", "done"},
+		{"failed-not-done", 2, 1, 1, 0, 0, 0, 0, 1, 1, "failed", "failed"},
+		{"canceled-not-done", 2, 1, 0, 1, 0, 0, 0, 1, 1, "canceled", "canceled"},
+		{"running-discover", 3, 0, 1, 0, 1, 1, 0, 0, 1, "running", "discover"},
+		{"running-poc", 3, 1, 0, 0, 1, 1, 0, 1, 1, "running", "scan"},
+		{"queued-before-failed", 2, 0, 1, 0, 0, 1, 0, 0, 0, "queued", "queued"},
+		{"blocked", 1, 0, 0, 0, 0, 0, 1, 0, 0, "queued", "queued"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			item := &ScanTask{Status: "done", Stage: "done"}
+			applyGroupStatus(item, c.total, c.done, c.failed, c.canceled, c.running, c.queued, c.blocked, c.discDone, c.discTotal)
+			if item.Status != c.status || item.Stage != c.stage {
+				t.Fatalf("got %s/%s, want %s/%s", item.Status, item.Stage, c.status, c.stage)
+			}
+		})
+	}
+}

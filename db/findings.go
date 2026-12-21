@@ -848,14 +848,20 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 type FindingStats struct {
 	Distinct *FindingDistinctStats `json:"distinct,omitempty"`
 
-	Total       int                 `json:"total"`
-	Pending     int                 `json:"pending"`
-	Critical    int                 `json:"critical"`
-	High        int                 `json:"high"`
-	Medium      int                 `json:"medium"`
-	Low         int                 `json:"low"`
-	VulnClasses []string            `json:"vulnclasses"`
-	Tasks       []FindingTaskOption `json:"tasks"` // 有漏洞的任务(供「按任务」下拉)
+	Total     int `json:"total"`
+	Pending   int `json:"pending"`
+	Confirmed int `json:"confirmed"`
+	// ConfirmedBySeverity 是已确认发现按严重度的拆分，供仪表盘「确认发现」卡展示。
+	ConfirmedCritical int                 `json:"confirmed_critical"`
+	ConfirmedHigh     int                 `json:"confirmed_high"`
+	ConfirmedMedium   int                 `json:"confirmed_medium"`
+	ConfirmedLow      int                 `json:"confirmed_low"`
+	Critical          int                 `json:"critical"`
+	High              int                 `json:"high"`
+	Medium            int                 `json:"medium"`
+	Low               int                 `json:"low"`
+	VulnClasses       []string            `json:"vulnclasses"`
+	Tasks             []FindingTaskOption `json:"tasks"` // 有漏洞的任务(供「按任务」下拉)
 }
 
 // FindingTaskOption is one entry in the 发现 page's 任务 filter: a task that has at
@@ -876,11 +882,18 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 	err := d.QueryRow(`SELECT
 		COUNT(*),
 		COUNT(*) FILTER (WHERE status = 'pending'),
+		COUNT(*) FILTER (WHERE status = 'confirmed'),
+		COUNT(*) FILTER (WHERE status = 'confirmed' AND severity = 'critical'),
+		COUNT(*) FILTER (WHERE status = 'confirmed' AND severity = 'high'),
+		COUNT(*) FILTER (WHERE status = 'confirmed' AND severity = 'medium'),
+		COUNT(*) FILTER (WHERE status = 'confirmed' AND severity = 'low'),
 		COUNT(*) FILTER (WHERE severity = 'critical'),
 		COUNT(*) FILTER (WHERE severity = 'high'),
 		COUNT(*) FILTER (WHERE severity = 'medium'),
 		COUNT(*) FILTER (WHERE severity = 'low')
-		FROM findings`).Scan(&st.Total, &st.Pending, &st.Critical, &st.High, &st.Medium, &st.Low)
+		FROM findings`).Scan(&st.Total, &st.Pending, &st.Confirmed,
+		&st.ConfirmedCritical, &st.ConfirmedHigh, &st.ConfirmedMedium, &st.ConfirmedLow,
+		&st.Critical, &st.High, &st.Medium, &st.Low)
 	if err != nil {
 		return nil, err
 	}
@@ -933,6 +946,11 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 		cold := aggregate.FindingStats
 		st.Total += cold.Total
 		st.Pending += cold.Pending
+		st.Confirmed += cold.Confirmed
+		st.ConfirmedCritical += cold.ConfirmedCritical
+		st.ConfirmedHigh += cold.ConfirmedHigh
+		st.ConfirmedMedium += cold.ConfirmedMedium
+		st.ConfirmedLow += cold.ConfirmedLow
 		st.Critical += cold.Critical
 		st.High += cold.High
 		st.Medium += cold.Medium

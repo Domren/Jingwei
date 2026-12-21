@@ -59,6 +59,12 @@ func TestPutDedupesAndCounts(t *testing.T) {
 	if obj.Refs != 2 {
 		t.Fatalf("两次 Put 后引用数应为 2，实际 %d", obj.Refs)
 	}
+	// 测试 schema 在同一个测试库上跨轮复用：不清理的话下一轮同字节再 Put 两次
+	// 会把计数累到 4，断言在第二轮必挂（go test ./... 连跑两遍就能复现）。
+	t.Cleanup(func() {
+		_ = s.Release(a.Hash)
+		_ = s.Release(a.Hash)
+	})
 }
 
 func TestReleaseDeletesAtZero(t *testing.T) {

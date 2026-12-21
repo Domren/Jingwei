@@ -512,6 +512,16 @@ CREATE TABLE IF NOT EXISTS llm_profile_health (
     last_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- 动态 LLM 池：主动探测结果持久化，重启后仍参与质量排序。
+CREATE TABLE IF NOT EXISTS llm_pool_quality (
+    profile_id       BIGINT PRIMARY KEY REFERENCES llm_profiles(id) ON DELETE CASCADE,
+    probe_ok         BOOLEAN NOT NULL DEFAULT false,
+    probe_latency_ms INTEGER NOT NULL DEFAULT 0,
+    probe_error      TEXT NOT NULL DEFAULT '',
+    probed_at        TIMESTAMPTZ,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- =====================================================================
 -- D. 任务层
 -- =====================================================================

@@ -750,9 +750,17 @@ func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 // simply fails at search time (or at the settings page's 测试 button), which is
 // the same feedback every other backend gives for a bad key.
 func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model string) {
-	p, err := m.pg.ActiveProfile()
-	if err != nil || p == nil {
+	profiles, err := m.pg.PoolProfiles()
+	if err != nil || len(profiles) == 0 {
 		return "", "", ""
+	}
+	// 动态池里优先挑 Anthropic 格式（DeepSeek 服务端搜索只在该格式上可用）。
+	p := profiles[0]
+	for _, q := range profiles {
+		if strings.EqualFold(q.Format, "anthropic") {
+			p = q
+			break
+		}
 	}
 	return p.BaseURL, p.APIKey, p.Model
 }

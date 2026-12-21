@@ -165,10 +165,28 @@ func TestCvePocFromMarkdownWithoutHints(t *testing.T) {
 	}
 }
 
+func TestCvePocDisplayMetadata(t *testing.T) {
+	for _, name := range []string{"poc", "exploit", "<p align=\"center\">", "check-version"} {
+		if got := cvePocName(name, " cve-2026-12345 "); got != "CVE-2026-12345" {
+			t.Fatalf("placeholder %q became %q", name, got)
+		}
+	}
+	if got := cvePocName("Readable title", "CVE-2026-12345"); got != "CVE-2026-12345 · Readable title" {
+		t.Fatalf("readable title lost: %q", got)
+	}
+	tags := cvePocCleanTags([]string{" cve-poc ", "CVE-POC", "CVE-2026-12345", "cve202612345", "http", "HTTP", ""}, "CVE-2026-12345")
+	if strings.Join(tags, ",") != "cve-poc,http" {
+		t.Fatalf("tags were not deduplicated: %v", tags)
+	}
+}
+
 func TestCvePocIDIsASCII(t *testing.T) {
 	id := cvePocID("CVE-2026-12345", "seed")
-	if strings.ToLower(id) != id || !strings.HasPrefix(id, "cve-cve-2026-12345-") {
+	if strings.ToLower(id) != id || !strings.HasPrefix(id, "cve-2026-12345-") {
 		t.Fatalf("id 应为小写 ASCII 且带前缀: %s", id)
+	}
+	if strings.HasPrefix(id, "cve-cve-") {
+		t.Fatalf("id 不应出现双 cve 前缀: %s", id)
 	}
 }
 

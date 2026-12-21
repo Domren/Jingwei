@@ -341,11 +341,8 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			if s.m.pg.GetBool(db.SettingTaskAutoTitle, false) {
 				titleCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
-				active, activeErr := s.m.pg.ActiveProfile()
-				if activeErr != nil {
-					log.Printf("[auto-title] active profile lookup failed: %v", activeErr)
-				} else if active == nil {
-					log.Printf("[auto-title] no active profile")
+				if active := s.bestPoolProfile(); active == nil {
+					log.Printf("[auto-title] no usable profile in LLM pool")
 				} else if prov, _, providerOK := s.providerForProfile(active.ID); providerOK {
 					generated, titleErr := agent.GenerateAutoTitle(titleCtx, prov, a.Description+"\n"+a.Goal)
 					if titleErr == nil {
@@ -354,7 +351,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 						log.Printf("[auto-title] task title generation failed: %v", titleErr)
 					}
 				} else {
-					log.Printf("[auto-title] task provider unavailable for active profile %d", active.ID)
+					log.Printf("[auto-title] task provider unavailable for pool profile %d", active.ID)
 				}
 			}
 			t, err := s.m.CreateTaskWithOptions(a.Description, a.Goal, db.TaskCreateOptions{

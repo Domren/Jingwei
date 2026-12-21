@@ -45,6 +45,55 @@ func cvePocTitleFromName(base, cveID string) string {
 	return title
 }
 
+// cvePocName 把采集到的 PoC 标题规范成 POC 库里可读的名称。
+// Markdown 仓库里大量标题是 "poc"/"exploit"/"<div align=\"center\">" 这类占位或 HTML
+// 片段，直接入库会让 POC 库几乎全是同名脏条目；这类名称统一以 CVE 编号兜底。
+func cvePocName(title, cveID string) string {
+	id := strings.ToUpper(strings.TrimSpace(cveID))
+	t := strings.TrimSpace(title)
+	low := strings.ToLower(t)
+	placeholder := low == "" || low == "poc" || low == "exploit" || low == "exp" || low == "scan" ||
+		low == "test" || low == "main" || low == "ftp" || low == "setup" || low == "provision" ||
+		low == "check" || low == "check-version" || low == "test-blind" || low == "safechecker" ||
+		low == "scan-poc" || low == "poc.yaml" || strings.HasPrefix(t, "<") ||
+		strings.HasPrefix(t, "![") || strings.HasPrefix(t, "<!--") || strings.HasPrefix(t, "#")
+	if placeholder {
+		if id != "" {
+			return id
+		}
+		return t
+	}
+	// 标题里已经带 CVE 编号的保留原标题（信息量更大），否则拼上编号便于识别。
+	if id != "" && !strings.Contains(strings.ToUpper(t), id) {
+		return id + " · " + t
+	}
+	return t
+}
+
+// cvePocCleanTags 对标签做小写去重，并剔除与 CVE 编号重复的标签
+// （采集模板的 tags 里普遍写了 cve-2026-xxxx，与 cve_id 列重复展示）。
+func cvePocCleanTags(tags []string, cveID string) []string {
+	id := strings.ToLower(strings.TrimSpace(cveID))
+	seen := make(map[string]struct{}, len(tags))
+	out := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		t := strings.TrimSpace(tag)
+		if t == "" {
+			continue
+		}
+		key := strings.ToLower(t)
+		if id != "" && (key == id || key == strings.ReplaceAll(id, "-", "")) {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, t)
+	}
+	return out
+}
+
 // cvePocProtocolKeys 是 nuclei 模板的协议根键，与 pocparse.detectProtocol 保持一致。
 var cvePocProtocolKeys = []string{
 	"http", "requests", "tcp", "udp", "network", "dns", "file",
@@ -479,7 +528,7 @@ func cvePocPyBody(args string) string {
 	open := strings.Index(rest, "{")
 	if open < 0 {
 		// data="a=1&b=2" 这种直接是字符串
-		if m := regexp.MustCompile(`(?:data|json)\s*=\s*["']([^"']{1,2000})["']`).FindStringSubmatch(rest); len(m) == 2 {
+		if m := regexp.MustCompile(`(?:data|json)\s*=\s*["']([^"']{1,1000})["']`).FindStringSubmatch(rest); len(m) == 2 {
 			return m[1]
 		}
 		return ""
@@ -665,8 +714,9 @@ func cvePocBuildReqTemplate(req cvePocReq, cveID, title, format string, words []
 		ID: cvePocID(cveID, format+":"+title+req.Method+req.Path+req.Body+strings.Join(req.Raw, "\n")),
 		Info: nucInfo{
 			Name: title, Author: "cve-poc-import", Severity: "high",
-			Description: "由 " + format + " 形式的 PoC 自动转换（CVE PoC 采集）",
-			Tags:        []string{"cve-poc", strings.ToLower(cveID)},
+			Description:    "由 " + format + " 形式的 PoC 自动转换（CVE PoC 采集）",
+			Tags:           []string{"cve-poc", strings.ToLower(cveID)},
+			Classification: cvePocClass(cveID),
 		},
 		HTTP: []nucReq{nreq},
 	}

@@ -11,9 +11,10 @@ import (
 )
 
 // LLM 轮询(故障转移)的服务端接线。设计见 docs/LLM轮询设计.md：
-//   - 全局激活配置这条路径(agent 未绑定、任务未 pin)才轮询;
+//   - 全局路径(agent 未绑定、任务未 pin)走动态池：不设默认配置，每次调用按
+//     实时质量分重新排序，失败自动换下一个；
 //   - 绑定/pin 的路径默认独占该配置,失败即失败(可由 llm_pool_bind_fallback 打开兜底);
-//   - 链序 = 激活配置 → 其余按 priority DESC,排除 pool_exclude 的;
+//   - 池成员 = 所有有 key 且未 pool_exclude 的配置，is_default 不参与任何判定；
 //   - 熔断状态进程级共享(s.llmHealth),重建 pool 不清空。
 
 // newLLMHealthRegistry builds the process-wide circuit-breaker registry, mirroring
@@ -69,16 +70,25 @@ func (s *Server) poolMember(p *db.LLMProfile, rank int) *llmpool.Member {
 	}
 }
 
-// poolChain reads the failover chain from the DB. headID/headProv/headCfg describe
-// the member that must lead the chain — the globally active profile on the normal
-// path, or an explicitly bound one when bound-profile fallback is on. The head is
-// passed in (rather than resolved through the cache) so applyLLM's already-built
-// provider is reused instead of duplicated.
+// poolChain builds the dynamic LLM pool from the DB.
 //
-// Returns nil when failover is off or the chain has fewer than two usable members
-// — callers then use the bare provider, which is byte-for-byte the old behavior.
+// headID > 0 means an explicitly bound profile (bound-fallback path): it stays
+// first and the rest follow by live quality. headID == 0 is the GLOBAL path used
+// by every unbound task: NO default profile, NO fixed priority — every call is
+// re-ranked by llmQualityScore (real success rate / latency / probes / breaker),
+// with equal scores rotated so no single profile monopolizes calls.
+//
+// The GLOBAL path also honours llm_pool_auto_assign: when auto-assign is off,
+// unbound tasks must NOT be handed a model automatically (the pool deliberately
+// has no global default), so no chain is built at all.
+//
+// Returns nil when there is no usable member; callers then use the bare provider.
 func (s *Server) poolChain(headID int64, headProv llm.Provider, headCfg agent.Config) *llmpool.Pool {
 	if s.m == nil || s.m.pg == nil || !s.m.LLMPoolEnabled() {
+		return nil
+	}
+	if headID == 0 && !s.autoAssignEnabled() {
+		// 全局路径：auto_assign 关闭 → 不自动分配，不建池。
 		return nil
 	}
 	profs, err := s.m.pg.PoolProfiles()
@@ -86,48 +96,54 @@ func (s *Server) poolChain(headID int64, headProv llm.Provider, headCfg agent.Co
 		log.Printf("[llmpool] 读取轮询链失败: %v", err)
 		return nil
 	}
-	var head *db.LLMProfile
-	for _, p := range profs {
-		if p.ID == headID {
-			head = p
-			break
+	members := make([]*llmpool.Member, 0, len(profs))
+	if headID > 0 {
+		var head *db.LLMProfile
+		for _, p := range profs {
+			if p.ID == headID {
+				head = p
+				break
+			}
+		}
+		if head == nil {
+			if p, err := s.m.pg.ProfileByID(headID); err == nil && p != nil {
+				head = p
+			}
+		}
+		if head != nil {
+			members = append(members, &llmpool.Member{
+				ID: head.ID, Name: head.Name, Model: head.Model, Format: head.Format,
+				Priority: head.Priority, Active: head.IsDefault, Rank: llmpool.RankActive,
+				WindowTokens: headCfg.CompactionWindow(), Prov: headProv,
+			})
 		}
 	}
-	if head == nil { // head excluded from the chain (bound + pool_exclude) — still leads
-		if p, err := s.m.pg.ProfileByID(headID); err == nil && p != nil {
-			head = p
-		} else {
-			return nil
-		}
-	}
-	members := []*llmpool.Member{{
-		ID: head.ID, Name: head.Name, Model: head.Model, Format: head.Format,
-		Priority: head.Priority, Active: head.IsDefault, Rank: llmpool.RankActive,
-		WindowTokens: headCfg.CompactionWindow(), Prov: headProv,
-	}}
 	for _, p := range profs {
 		if p.ID == headID {
 			continue
 		}
-		// The globally active profile outranks the others when it isn't the head
-		// (bound-fallback chains), so it stays the first fallback tried.
-		rank := p.Priority
-		if p.IsDefault {
-			rank = llmpool.RankActive - 1
-		}
-		if m := s.poolMember(p, rank); m != nil {
+		if m := s.poolMember(p, s.llmQualityScore(p.ID)); m != nil {
 			members = append(members, m)
 		}
 	}
-	if len(members) < 2 {
-		return nil // nothing to fail over to
+	if len(members) == 0 {
+		return nil
 	}
-	return llmpool.New(members, s.llmHealth)
+	pool := llmpool.New(members, s.llmHealth)
+	if headID == 0 {
+		// Global path: re-rank by live quality on EVERY call.
+		pool.SetScorer(s.llmQualityScore)
+	}
+	return pool
 }
 
-// poolForActive wraps the globally-active provider in the failover chain. Returns
-// prov unchanged when failover is off or there's nothing to fall back to.
-func (s *Server) poolForActive(activeID int64, prov llm.Provider, cfg agent.Config) llm.Provider {
+// poolForGlobal wraps the global (unbound) provider in the dynamic failover
+// chain. Returns prov unchanged when the pool is off, auto-assign is off, or
+// there's nothing to fall back to.
+//
+// 命名沿用旧的 poolForActive，但语义已经变了：全局路径**没有**激活/默认配置，
+// 链序完全由实时质量分决定（见 poolChain 的 headID==0 分支）。
+func (s *Server) poolForGlobal(activeID int64, prov llm.Provider, cfg agent.Config) llm.Provider {
 	pool := s.poolChain(activeID, prov, cfg)
 	if pool == nil {
 		return prov
@@ -170,16 +186,31 @@ type LLMPoolMemberStatus struct {
 	CooldownSecs int    `json:"cooldown_secs"` // remaining cooling-off seconds; 0 = none
 	LastError    string `json:"last_error,omitempty"`
 	LastAt       string `json:"last_at,omitempty"`
+
+	// 动态质量：分数越高越先被选中；真实调用与主动探测都参与。
+	Score          int    `json:"score"`
+	ProbeOK        bool   `json:"probe_ok"`
+	ProbeLatencyMS int    `json:"probe_latency_ms"`
+	ProbeAt        string `json:"probe_at,omitempty"`
+	ProbeError     string `json:"probe_error,omitempty"`
+	Calls          int    `json:"calls"`
+	OK             int    `json:"ok"`
+	AvgLatencyMS   int    `json:"avg_latency_ms"`
 }
 
 // llmPoolStatus reports the whole picture for the LLM page: whether failover is
 // on, the resolved chain order, and each profile's breaker state. Excluded
 // profiles are listed too (flagged), so the user can see why one isn't in line.
 func (s *Server) llmPoolStatus() map[string]any {
+	cfg := s.llmPoolConfig()
 	out := map[string]any{
-		"enabled":       false,
-		"bind_fallback": false,
-		"chain":         []LLMPoolMemberStatus{},
+		"enabled":            false,
+		"bind_fallback":      false,
+		"auto_probe":         cfg.AutoProbe,
+		"auto_assign":        cfg.AutoAssign,
+		"probe_interval_sec": int(cfg.ProbeEvery / time.Second),
+		"quality_window_min": int(cfg.Window / time.Minute),
+		"chain":              []LLMPoolMemberStatus{},
 	}
 	if s.m == nil || s.m.pg == nil {
 		return out
@@ -191,10 +222,14 @@ func (s *Server) llmPoolStatus() map[string]any {
 	if err != nil {
 		return out
 	}
+	s.refreshLLMQuality()
 	health := s.llmHealth.Snapshot()
+	q := s.llmQual
+	q.mu.RLock()
+	probes, usage := q.probes, q.usage
+	q.mu.RUnlock()
 	now := time.Now()
-	// Chain order: active first, then priority DESC / id ASC — the same ordering
-	// PoolProfiles applies, recomputed here so excluded ones can be shown in place.
+	// 动态顺序：质量分从高到低；不设默认配置。被排除的仍列在末尾。
 	chain := make([]LLMPoolMemberStatus, 0, len(all))
 	for _, p := range all {
 		st := health[p.ID]
@@ -203,6 +238,14 @@ func (s *Server) llmPoolStatus() map[string]any {
 			Priority: p.Priority, Active: p.IsDefault, Excluded: p.PoolExclude,
 			State: "ok", Fails: st.Fails, Trips: st.Trips,
 			LastError: st.LastError,
+			Score:     s.llmQualityScore(p.ID),
+		}
+		if pr := probes[p.ID]; pr.ProbedAt != nil {
+			m.ProbeOK, m.ProbeLatencyMS, m.ProbeError = pr.ProbeOK, pr.ProbeLatencyMS, pr.ProbeError
+			m.ProbeAt = pr.ProbedAt.Format(time.RFC3339)
+		}
+		if u := usage[p.Name]; u.Calls > 0 {
+			m.Calls, m.OK, m.AvgLatencyMS = u.Calls, u.OK, u.AvgLatencyMS
 		}
 		if st.Open() {
 			m.State = "tripped"
@@ -220,9 +263,8 @@ func (s *Server) llmPoolStatus() map[string]any {
 	return out
 }
 
-// sortPoolStatus orders the status rows exactly like the live chain: active first,
-// then priority DESC, then id ASC (the incoming slice is already id-ordered, so a
-// stable insertion sort on the first two keys is enough).
+// sortPoolStatus keeps the UI list in the same order as the live pool:
+// highest quality score first, excluded profiles last.
 func sortPoolStatus(in []LLMPoolMemberStatus) {
 	for i := 1; i < len(in); i++ {
 		for j := i; j > 0 && poolLess(in[j], in[j-1]); j-- {
@@ -232,8 +274,14 @@ func sortPoolStatus(in []LLMPoolMemberStatus) {
 }
 
 func poolLess(a, b LLMPoolMemberStatus) bool {
-	if a.Active != b.Active {
-		return a.Active
+	if a.Excluded != b.Excluded {
+		return !a.Excluded
 	}
-	return a.Priority > b.Priority
+	if a.Score != b.Score {
+		return a.Score > b.Score
+	}
+	if a.Priority != b.Priority {
+		return a.Priority > b.Priority
+	}
+	return a.ProfileID < b.ProfileID
 }

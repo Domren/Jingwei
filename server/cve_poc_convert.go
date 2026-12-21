@@ -14,13 +14,29 @@ import (
 // CVE PoC 采集的模板转换：把 GitHub 上的 nuclei / xray / afrog / Markdown POC
 // 统一成精卫可直接执行的 nuclei YAML。
 
+type nucClass struct {
+	CVEID []string `yaml:"cve-id,omitempty"`
+	CWEID []string `yaml:"cwe-id,omitempty"`
+}
+
 type nucInfo struct {
-	Name        string   `yaml:"name"`
-	Author      string   `yaml:"author,omitempty"`
-	Severity    string   `yaml:"severity"`
-	Description string   `yaml:"description,omitempty"`
-	Reference   []string `yaml:"reference,omitempty"`
-	Tags        []string `yaml:"tags,omitempty"`
+	Name           string   `yaml:"name"`
+	Author         string   `yaml:"author,omitempty"`
+	Severity       string   `yaml:"severity"`
+	Description    string   `yaml:"description,omitempty"`
+	Reference      []string `yaml:"reference,omitempty"`
+	Tags           []string `yaml:"tags,omitempty"`
+	Classification nucClass `yaml:"classification,omitempty"`
+}
+
+// cvePocClass 返回写入 YAML 的 classification 段：把 CVE 编号写进模板本身，
+// 否则 pocparse.Parse 解析出的 cve_id 为空，POC 库只能靠标签猜编号。
+func cvePocClass(cveID string) nucClass {
+	id := strings.ToUpper(strings.TrimSpace(cveID))
+	if id == "" {
+		return nucClass{}
+	}
+	return nucClass{CVEID: []string{id}}
 }
 
 type nucMatcher struct {
@@ -74,7 +90,12 @@ var cvePocGenericWords = map[string]bool{
 
 func cvePocID(cveID, seed string) string {
 	h := sha256.Sum256([]byte(seed))
-	base := strings.ToLower(strings.ReplaceAll(cveID, "_", "-"))
+	base := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(cveID), "_", "-"))
+	// cveID 本身通常已带 "CVE-" 前缀，避免拼出 cve-cve-2026-xxxx 这种双前缀。
+	base = strings.TrimPrefix(base, "cve-")
+	if base == "" {
+		return fmt.Sprintf("cve-%s", hex.EncodeToString(h[:])[:8])
+	}
 	return fmt.Sprintf("cve-%s-%s", base, hex.EncodeToString(h[:])[:8])
 }
 
@@ -198,6 +219,7 @@ func cvePocFromXray(content []byte, cveID string) ([]byte, bool) {
 			Name: title, Author: doc.Detail.Author, Severity: "high",
 			Description: "由 xray POC 转换（CVE PoC 采集）",
 			Reference:   doc.Detail.Links, Tags: []string{"cve-poc", strings.ToLower(cveID)},
+			Classification: cvePocClass(cveID),
 		},
 		HTTP: []nucReq{{
 			Method:            []string{strings.ToUpper(orDefault(rule.Request.Method, "GET"))},
@@ -238,6 +260,7 @@ func cvePocFromAfrog(content []byte, cveID string) ([]byte, bool) {
 			Name: title, Author: doc.Info.Author, Severity: cvePocSeverity(doc.Info.Severity),
 			Description: "由 afrog POC 转换（CVE PoC 采集）",
 			Reference:   doc.Info.Reference, Tags: []string{"cve-poc", strings.ToLower(cveID)},
+			Classification: cvePocClass(cveID),
 		},
 		HTTP: []nucReq{{
 			Method:            []string{strings.ToUpper(orDefault(r.Method, "GET"))},

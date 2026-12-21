@@ -100,13 +100,14 @@ func (s *Server) pgGetPOC(w http.ResponseWriter, r *http.Request) {
 
 // attachCatalogMeta 把 poc_catalog 的厂商/指纹/分类/置信度挂到模板上，
 // 让「官方 nuclei」与「国产采集」在同一个 POC 库里一起展示。
+// CVE 采集（cve_poc）同样写 poc_catalog，一并回填，并在 cve_id 缺失时用目录里的编号补齐。
 func attachCatalogMeta(pg *db.DB, items []db.POCTemplate) {
 	if pg == nil || len(items) == 0 {
 		return
 	}
 	ids := make([]string, 0, len(items))
 	for _, it := range items {
-		if it.Source == "cn_catalog" {
+		if it.Source == "cn_catalog" || it.Source == "cve_poc" {
 			ids = append(ids, it.TemplateID)
 		}
 	}
@@ -119,10 +120,13 @@ func attachCatalogMeta(pg *db.DB, items []db.POCTemplate) {
 	}
 	for i := range items {
 		if e, ok := meta[items[i].TemplateID]; ok {
-			items[i].Vendor = e.Vendor
-			items[i].Fingerprint = e.Fingerprint
-			items[i].Category = e.Category
+			items[i].Vendor = strings.TrimSpace(e.Vendor)
+			items[i].Fingerprint = strings.TrimSpace(e.Fingerprint)
+			items[i].Category = strings.TrimSpace(e.Category)
 			items[i].Confidence = e.Confidence
+			if strings.TrimSpace(items[i].CVEID) == "" && strings.TrimSpace(e.CVEID) != "" {
+				items[i].CVEID = strings.ToUpper(strings.TrimSpace(e.CVEID))
+			}
 		}
 	}
 }

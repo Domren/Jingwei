@@ -1284,17 +1284,28 @@ WHERE id=$1 AND status IN ('failed','canceled')
 	return n > 0, nil
 }
 
+// GroupChildAgg 是父任务(is_group)下所有子任务的聚合计数。
+type GroupChildAgg struct {
+	Total, Done, Failed, Canceled, Running, Queued, Blocked int
+	DiscTotal, DiscDone, PocTotal, PocDone                  int
+	Results, Findings                                       int
+}
+
 // aggregateGroupProgress 对父任务(is_group)实时从子任务聚合状态/进度/阶段。
 // 父任务本身不入扫描队列，它的展示状态完全由派生的 discover/POC 子任务决定。
+//
+// 状态推导必须区分失败/取消：此前终态一律落到 done，导致大量实际失败的批次在
+// 全局追踪里显示为「已完成」，与子任务明细对不上。
 func (d *DB) aggregateGroupProgress(t *ScanTask) {
 	if t == nil || !t.IsGroup {
 		return
 	}
-	var total, done, failed, running, queued, blocked, discTotal, discDone, pocTotal, pocDone int
+	var total, done, failed, canceled, running, queued, blocked, discTotal, discDone, pocTotal, pocDone int
 	err := d.QueryRow(`SELECT
 		count(*),
 		count(*) FILTER (WHERE status='done'),
 		count(*) FILTER (WHERE status='failed'),
+		count(*) FILTER (WHERE status='canceled'),
 		count(*) FILTER (WHERE status='running'),
 		count(*) FILTER (WHERE status='queued'),
 		count(*) FILTER (WHERE status='blocked'),
@@ -1303,12 +1314,12 @@ func (d *DB) aggregateGroupProgress(t *ScanTask) {
 		count(*) FILTER (WHERE phase='poc'),
 		count(*) FILTER (WHERE phase='poc' AND status='done')
 	FROM scan_tasks WHERE parent_id=$1`, t.ID).Scan(
-		&total, &done, &failed, &running, &queued, &blocked,
+		&total, &done, &failed, &canceled, &running, &queued, &blocked,
 		&discTotal, &discDone, &pocTotal, &pocDone)
 	if err != nil {
 		return
 	}
-	finished := done + failed
+	finished := done + failed + canceled
 	pct := 0
 	if total > 0 {
 		pct = finished * 100 / total
@@ -1324,6 +1335,7 @@ func (d *DB) aggregateGroupProgress(t *ScanTask) {
 	t.Progress["group_total"] = total
 	t.Progress["group_done"] = done
 	t.Progress["group_failed"] = failed
+	t.Progress["group_canceled"] = canceled
 	t.Progress["group_percent"] = pct
 	t.Progress["group_stage"] = stage
 	var results, findings int
@@ -1339,7 +1351,13 @@ func (d *DB) aggregateGroupProgress(t *ScanTask) {
 	t.Summary["group_total"] = total
 	t.Summary["group_done"] = done
 	t.Summary["group_failed"] = failed
+	t.Summary["group_canceled"] = canceled
 
+	applyGroupStatus(t, total, done, failed, canceled, running, queued, blocked, discDone, discTotal)
+}
+
+// applyGroupStatus 把子任务聚合结果映射为父任务的展示状态与阶段。
+func applyGroupStatus(t *ScanTask, total, done, failed, canceled, running, queued, blocked, discDone, discTotal int) {
 	switch {
 	case total == 0:
 		t.Status, t.Stage = "queued", "queued"
@@ -1352,7 +1370,152 @@ func (d *DB) aggregateGroupProgress(t *ScanTask) {
 		}
 	case queued > 0 || blocked > 0:
 		t.Status, t.Stage = "queued", "queued"
+	case failed > 0:
+		t.Status, t.Stage = "failed", "failed"
+	case canceled > 0:
+		t.Status, t.Stage = "canceled", "canceled"
 	default:
 		t.Status, t.Stage = "done", "done"
 	}
+}
+
+// TopLevelScanGroups 返回所有顶层工作单元（含 is_group 父任务与非 prescan 的普通顶层任务），
+// 子任务聚合由一条 SQL 完成，供全局追踪页做全量状态统计（不截断、不依赖最近 200 条）。
+// 返回的每项已带 Progress/Summary 聚合值与派生 Status/Stage。
+func (d *DB) TopLevelScanGroups() ([]*ScanTask, error) {
+	rows, err := d.Query(`SELECT ` + scanTaskCols + `
+		FROM scan_tasks
+		WHERE COALESCE(parent_id,0)=0 AND COALESCE(summary->>'prescan','') <> 'true'
+		ORDER BY id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []*ScanTask{}
+	byID := map[int64]*ScanTask{}
+	for rows.Next() {
+		t, err := scanOneScanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, t)
+		byID[t.ID] = t
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return items, nil
+	}
+	// 一次查询拿到所有子任务的聚合计数，避免每个 group 两条 SQL 的 N+1。
+	arows, err := d.Query(`SELECT
+			parent_id,
+			count(*),
+			count(*) FILTER (WHERE status='done'),
+			count(*) FILTER (WHERE status='failed'),
+			count(*) FILTER (WHERE status='canceled'),
+			count(*) FILTER (WHERE status='running'),
+			count(*) FILTER (WHERE status='queued'),
+			count(*) FILTER (WHERE status='blocked'),
+			count(*) FILTER (WHERE phase='discover'),
+			count(*) FILTER (WHERE phase='discover' AND status='done'),
+			count(*) FILTER (WHERE phase='poc'),
+			count(*) FILTER (WHERE phase='poc' AND status='done'),
+			COALESCE(sum(COALESCE(summary->>'results','0')::int),0),
+			COALESCE(sum(COALESCE(summary->>'findings','0')::int),0)
+		FROM scan_tasks
+		WHERE parent_id IS NOT NULL AND parent_id > 0
+		GROUP BY parent_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer arows.Close()
+	for arows.Next() {
+		var pid int64
+		var agg GroupChildAgg
+		if err := arows.Scan(&pid, &agg.Total, &agg.Done, &agg.Failed, &agg.Canceled,
+			&agg.Running, &agg.Queued, &agg.Blocked, &agg.DiscTotal, &agg.DiscDone,
+			&agg.PocTotal, &agg.PocDone, &agg.Results, &agg.Findings); err != nil {
+			return nil, err
+		}
+		t := byID[pid]
+		if t == nil || !t.IsGroup {
+			continue
+		}
+		finished := agg.Done + agg.Failed + agg.Canceled
+		pct := 0
+		if agg.Total > 0 {
+			pct = finished * 100 / agg.Total
+		}
+		if t.Progress == nil {
+			t.Progress = map[string]any{}
+		}
+		stage := fmt.Sprintf("指纹 %d/%d · POC %d/%d", agg.DiscDone, agg.DiscTotal, agg.PocDone, agg.PocTotal)
+		if t.Mode == "recon" {
+			stage = fmt.Sprintf("测绘 %d/%d", agg.DiscDone, agg.DiscTotal)
+		}
+		t.Progress["group_total"] = agg.Total
+		t.Progress["group_done"] = agg.Done
+		t.Progress["group_failed"] = agg.Failed
+		t.Progress["group_canceled"] = agg.Canceled
+		t.Progress["group_percent"] = pct
+		t.Progress["group_stage"] = stage
+		if t.Summary == nil {
+			t.Summary = map[string]any{}
+		}
+		t.Summary["results"] = agg.Results
+		t.Summary["findings"] = agg.Findings
+		t.Summary["group_total"] = agg.Total
+		t.Summary["group_done"] = agg.Done
+		t.Summary["group_failed"] = agg.Failed
+		t.Summary["group_canceled"] = agg.Canceled
+		applyGroupStatus(t, agg.Total, agg.Done, agg.Failed, agg.Canceled,
+			agg.Running, agg.Queued, agg.Blocked, agg.DiscDone, agg.DiscTotal)
+	}
+	if err := arows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// ScanResultGlobalStats 是 scan_task_results 的全表汇总，供全局追踪展示
+// 「POC 命中」口径（此前用最近 24h 批次的 summary 累加，口径既不完整也会归零）。
+type ScanResultGlobalStats struct {
+	Total          int `json:"total"`
+	WithFinding    int `json:"with_finding"`
+	Last24h        int `json:"last_24h"`
+	Last24hFinding int `json:"last_24h_with_finding"`
+}
+
+func (d *DB) ScanResultGlobalStats() (*ScanResultGlobalStats, error) {
+	st := &ScanResultGlobalStats{}
+	err := d.QueryRow(`SELECT
+		COUNT(*),
+		COUNT(*) FILTER (WHERE finding_id IS NOT NULL),
+		COUNT(*) FILTER (WHERE created_at >= now() - interval '24 hours'),
+		COUNT(*) FILTER (WHERE finding_id IS NOT NULL AND created_at >= now() - interval '24 hours')
+		FROM scan_task_results`).Scan(&st.Total, &st.WithFinding, &st.Last24h, &st.Last24hFinding)
+	if err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+// SubdomainTaskCounts 返回子域名枚举任务的全量状态计数（不随列表截断）。
+func (d *DB) SubdomainTaskCounts() (map[string]int, error) {
+	rows, err := d.Query(`SELECT status, COUNT(*) FROM subdomain_tasks GROUP BY status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var status string
+		var n int
+		if err := rows.Scan(&status, &n); err != nil {
+			return nil, err
+		}
+		out[status] = n
+	}
+	return out, rows.Err()
 }

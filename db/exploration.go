@@ -1458,11 +1458,9 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			WHERE exploration_id=task.exploration_id AND kind='result'
 		) token_metrics ON true
 		LEFT JOIN LATERAL (
-			SELECT EXTRACT(EPOCH FROM created_at)::bigint AS created_at
+			SELECT COALESCE(EXTRACT(EPOCH FROM max(created_at)), 0)::bigint AS created_at
 			FROM activity
 			WHERE exploration_id=task.exploration_id
-			ORDER BY created_at DESC
-			LIMIT 1
 		) latest_activity ON true
 		LEFT JOIN LATERAL (
 			SELECT COUNT(*) AS total,
@@ -1624,6 +1622,57 @@ FROM activity WHERE exploration_id=$1 AND id>$2 ORDER BY id LIMIT $3`, s.expID, 
 		var a Activity
 		if err := rows.Scan(&a.ID, &a.NodeID, &a.Worker, &a.Kind, &a.Tool, &a.ToolUseID, &a.IsError, &a.Summary, &a.Metadata, &a.CreatedAt,
 			&a.InputTokens, &a.OutputTokens, &a.CacheReadTokens, &a.CacheWriteTokens, &a.MainSeg); err != nil {
+			return nil, sinceID, err
+		}
+		if a.ID > cursor {
+			cursor = a.ID
+		}
+		out = append(out, a)
+	}
+	return out, cursor, rows.Err()
+}
+
+// ActivityWithTask 是跨任务的全局活动记录：附带所属任务的 id/name/exploration_id，
+// 供仪表盘「活动流」展示全平台最新事件（不再只读当前活跃任务的最老 30 条）。
+type ActivityWithTask struct {
+	Activity
+	TaskID        int64  `json:"task_id,omitempty"`
+	TaskName      string `json:"task_name,omitempty"`
+	ExplorationID int64  `json:"exploration_id,omitempty"`
+}
+
+// GlobalActivityLatest 返回全平台最新活动（默认过滤 kind='usage' 的纯计量行），
+// 按 id 倒序取 limit 条。sinceID>0 时只取 id>sinceID 的新事件（增量轮询）。
+// 走 activity_pkey 反向扫描，过滤在扫描中完成（实测 0.17ms/50 条）。
+func (d *DB) GlobalActivityLatest(sinceID int64, limit int) ([]ActivityWithTask, int64, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	const cols = `a.id, a.exploration_id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.tool,''),
+		COALESCE(a.tool_use_id,''), a.is_error, COALESCE(a.summary,''), a.metadata, a.created_at,
+		a.input_tokens, a.output_tokens, a.cache_read_tokens, a.cache_write_tokens, a.main_seg,
+		COALESCE(t.id,0), COALESCE(t.name,'')`
+	query := `SELECT ` + cols + `
+FROM activity a
+LEFT JOIN tasks t ON t.exploration_id = a.exploration_id
+WHERE a.kind <> 'usage' AND a.id > $1
+ORDER BY a.id DESC LIMIT $2`
+	rows, err := d.Query(query, sinceID, limit)
+	if err != nil {
+		return nil, sinceID, err
+	}
+	defer rows.Close()
+	out := []ActivityWithTask{}
+	cursor := sinceID
+	for rows.Next() {
+		var a ActivityWithTask
+		if err := rows.Scan(&a.ID, &a.ExplorationID, &a.NodeID, &a.Worker, &a.Kind, &a.Tool, &a.ToolUseID,
+			&a.IsError, &a.Summary, &a.Metadata, &a.CreatedAt,
+			&a.InputTokens, &a.OutputTokens, &a.CacheReadTokens, &a.CacheWriteTokens, &a.MainSeg,
+			&a.TaskID, &a.TaskName); err != nil {
 			return nil, sinceID, err
 		}
 		if a.ID > cursor {

@@ -90,7 +90,8 @@ func profileCapacity(id int64, overrides map[int64]int, def int) int {
 // liveLLMCapacity 返回当前应允许同时运行的任务数 = Σ(每个存活配置的容量)。
 //
 // 「存活」的定义（三者同时满足）：
-//  1. 在轮询池内：有 api_key，且是激活配置或未被 pool_exclude 排除；
+//  1. 在动态池内：有 api_key，且未被 pool_exclude 排除（is_default 不参与判定——
+//     池里没有默认配置这回事）；
 //  2. 能构建出 provider（profile 配置本身可用）；
 //  3. 未处于熔断冷却中（llmpool.Registry.IsOpen=false）。
 //
