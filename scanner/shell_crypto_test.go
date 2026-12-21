@@ -311,11 +311,9 @@ func TestShellV2EndToEnd(t *testing.T) {
 	seen := map[string]bool{}
 
 	readToken := func(r *http.Request) string {
-		if strings.HasPrefix(payload.Carrier, "X-") {
-			return r.Header.Get(payload.Carrier)
-		}
-		_ = r.ParseForm()
-		return r.PostFormValue(payload.Carrier)
+		// 与壳侧一致：X- 走 header，json_ 走表单，其余（jw_）走 JSON body。
+		// 只认 header/form 的话，随机到 jw_ 载体的那一轮必 404（约一半概率）。
+		return ShellRequestTokenFromHTTP(r, payload.Carrier)
 	}
 	writeToken := func(w http.ResponseWriter, k []byte, plain string) {
 		token, err := sealShellToken(k, mode, []byte(plain), time.Now())
