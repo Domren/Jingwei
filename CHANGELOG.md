@@ -2,6 +2,14 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [未发布]
+
+### 修复
+
+- **`TestShellV2EndToEnd` 约五成概率失败**（存量问题，v2.2.3 标签同样复现）：用例桩壳只从
+  header / form 读取载体，而随机载体有一半是 `jw_`（token 走 JSON body），随机到即 404。
+  改走与壳侧一致的 `ShellRequestTokenFromHTTP`（header / form / JSON body 都认）；连跑 10 次 0 失败。
+
 ## [2.2.4] - 2026-12-21
 
 ### 新增
