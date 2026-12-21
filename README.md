@@ -15,7 +15,7 @@
 
 ---
 
-## Jingwei 2.2.3
+## Jingwei 2.2.4
 
 当前稳定版本；完整变更记录见下方版本历史。
 
@@ -23,29 +23,43 @@
 
 | 能力 | 说明 |
 | :-- | :-- |
-| 自动化漏扫 | 不配 LLM 也能跑：端口探测 + 25,136 条 FLUX 指纹 + nuclei 模板命中即出发现；SQL/XSS 由镜像内置 sqlmap / dalfox 专项复核 |
-| POC 模板库 | nuclei 模板的搜索、筛选、统计、上传、启停与批量执行；镜像内置 nuclei 3.11.1 |
-| 弱口令检测 | 31 个协议、全部有真实服务端用例；六态结论 + 逐字节原始报文，只产出事实，不自动登录、不复用 |
-| Kerberoasting | LDAP 枚举带 SPN 的服务账户 → 申请 TGS → 离线破解；支持明文口令与 NT hash 两条预认证路径，不依赖外部工具链 |
-| 固定渗透基线 | 弱口令（内置 WebCrack 引擎 + 滑块验证码求解）与 SQL/XSS 参数枚举作为必跑步骤，不依赖 nuclei 命中 |
-| 深度利用 | exploit / verify / waf-bypass / webshell / resources / intranet 六个子页；请求重发、跨任务凭据库、内网拓扑 |
-| WebShell 与内存马 | 加密 v2 协议（AEAD + 防重放 + 载荷多态）、大马文件管理、Java 五类内存马、PHP 半持久化、Shell 工作台（终端 / 文件 / 系统信息） |
-| 内网渗透 | 内网横向、SSH 承载会话、SOCKS5 / 端口转发隧道、凭据台账、可撤销落地物台账，按台账逆序撤离 |
-| 长跑可靠性 | 断点续扫（布局不符拒绝续扫）、隔离容器重建性能基线、隧道并发预算（超限排队） |
-| 判定口径 | XSS 由镜像内 Chromium 真执行（跑不起来判「待复核」）；WAF 自适应重试（预算封顶，绕过强制人工复核） |
-| 侦察扩展 | 子域名业界流水线（CT 三源容错 / 1000 高频字典 / DNS 验证 / 排列组合 / 递归 / AXFR）、资产测绘旁路（只测绘不跑 POC）、应用层发现（路径字典 / robots / SPA 路由）、终端防护识别与补丁基线 |
-| 全链自动化 | planner / worker / main-agent 协作；先探测后渗透；探索图 + 资产图双图驱动任务推进 |
-| 可复现证据 | 结构化复现过程 + 原始报文链；非 HTTP 协议按协议出字节；Chromium 无头渲染取证截图 |
-| 客户交付 | 客户授权清单（范围管控失败关闭）、客户交付版报告（中英双语 / 只含已确认项）、增量对比与复测 |
-| 安全边界 | Guard 统一做目标范围与出站限制；签名密钥与 API 密钥密封入库；会话加固；维持痕迹矩阵与密钥轮换补救 |
-| 完整工作台 | 任务与计划任务、发现与报告（DOCX/HTML 导出）、资产、流量录制、工具执行、LLM 记录 |
-| 人在环路 | 拦截规则、审批记录、旁路问答与通知推送 |
-| Docker 分发 | linux/amd64 与 linux/arm64 双架构镜像，Compose 一键部署，升级只换镜像 |
+| 自动化漏扫 | 不配 LLM 也能跑：端口探测 + 指纹 + nuclei 模板命中即出发现 |
+| POC 模板库 | nuclei 模板搜索、筛选、上传、启停与批量执行，内置 nuclei 3.11.1 |
+| 弱口令检测 | 31 个协议、六态结论 + 原始报文，只产出事实，不自动登录 |
+| Kerberoasting | LDAP 枚举 SPN → 申请 TGS → 离线破解（明文 / NT hash） |
+| 固定渗透基线 | 弱口令与 SQL/XSS 参数枚举必跑，不依赖 nuclei 命中 |
+| 深度利用 | exploit / verify / waf-bypass / webshell / resources / intranet 六个子页 |
+| WebShell 与内存马 | 加密 v2 协议、大马管理、Java 五类内存马、PHP 半持久化、Shell 工作台 |
+| 内网渗透 | 横向、SSH 承载会话、SOCKS5 / 端口转发、凭据与落地物台账 |
+| 长跑与判定 | 断点续扫、隧道并发预算；XSS 由 Chromium 真执行，WAF 自适应重试 |
+| 侦察与测绘 | 子域名流水线、资产测绘旁路、应用层发现、终端防护识别与补丁基线 |
+| 全链自动化 | planner / worker / main-agent 协作，探索图 + 资产图双图驱动 |
+| 可复现证据 | 结构化复现过程 + 原始报文链；Chromium 无头渲染取证截图 |
+| 客户交付 | 客户授权清单（范围管控失败关闭）、中英双语交付报告、增量对比与复测 |
+| 安全边界 | Guard 统一做范围管控与出站限制；密钥密封入库；会话加固 |
+| 完整工作台 | 任务、发现与报告、资产、流量录制、工具执行、LLM 记录；人在环路 |
+| Docker 分发 | amd64 / arm64 双架构镜像，Compose 一键部署 |
 
 > 未配置 LLM 时，POC 库、资产、流量、发现/报告查看、系统管理等仍可使用；
 > 对话、任务执行与 Agent 自动规划需要先在「系统 → LLM」配置模型。
 
 ## 版本历史
+
+### 2.2.4 — 2026-12-21
+
+- **动态 LLM 池全自动化**：取消全局「默认 / 激活」配置，池成员 = 有 API Key 且未排除的配置；
+  每次调用按实时质量分（真实调用成功率 / 延迟 / 主动探测 / 熔断状态）重新排序，同分轮转；
+  后台周期主动探测并落库，探测成功自动解除熔断。新增自动探测、任务自动分配、探测周期、
+  质量窗口四个全局设置；关闭自动分配时明确拆除全局 provider，未绑定任务明确报错。
+- **仪表盘与总览口径修复**：漏扫统计只聚合顶层工作单元（不再被 prescan 叶子行淹没），
+  派生状态区分失败 / 已取消；发现统计改为全表聚合（新增已确认发现及分严重度）；活动流改为
+  跨任务最新事件；新增扫描结果全局统计；Token 统计只保留 `llm_usage` 口径并按 profile 分栏。
+- **性能**：`llm_usage` 新增覆盖索引；API 响应禁止缓存；前端轮询加超时与防重入；
+  任务列表只下发截断后的描述 / 目标。
+- **PoC 元数据清洗**：CVE 采集条目以 CVE 编号为主名（占位标题不再入库），标签大小写去重并
+  剔除与编号重复的标签；`cve-cve-` 双前缀修正；xray / afrog 转换写入 `classification.cve-id`。
+- **finding_assets 主端点修复**：主端点只在本次绑定的资产内查找，不再取全表最小 id；
+  附 `tools/primary_backfill.sh` 存量回填脚本。
 
 ### 2.2.3 — 2026-12-20
 
@@ -576,7 +590,7 @@
 ### 方式一：使用仓库内 Compose（推荐）
 
 ```bash
-git clone --depth 1 --branch v2.2.3 https://github.com/Domren/Jingwei.git
+git clone --depth 1 --branch v2.2.4 https://github.com/Domren/Jingwei.git
 cd Jingwei/deploy
 cp .env.example .env
 # 编辑 .env：至少修改 POSTGRES_PASSWORD
@@ -588,8 +602,8 @@ docker compose up -d
 
 ```bash
 mkdir jingwei && cd jingwei
-curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v2.2.3/docker-compose.yml
-curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v2.2.3/deploy/.env.example
+curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v2.2.4/docker-compose.yml
+curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v2.2.4/deploy/.env.example
 # 编辑 .env 后启动
 docker compose pull
 docker compose up -d
@@ -603,7 +617,7 @@ docker compose up -d
 镜像发布在 GitHub Container Registry：
 
 ```bash
-docker pull ghcr.io/domren/jingwei:2.2.3
+docker pull ghcr.io/domren/jingwei:2.2.4
 ```
 
 仓库维护者将 Package 设为公开后可直接拉取。若镜像仍为私有，请使用具备
@@ -621,7 +635,7 @@ echo "$GHCR_TOKEN" | docker login ghcr.io -u Domren --password-stdin
 | --- | :---: | --- |
 | `POSTGRES_PASSWORD` | 是 | 数据库密码，建议使用字母数字强随机值 |
 | `POSTGRES_USER` / `POSTGRES_DB` | 否 | 默认均为 `jingwei` |
-| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:2.2.3` |
+| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:2.2.4` |
 | `JINGWEI_WEB_PORT` | 否 | Web/API 宿主端口，默认 `9790` |
 | `JINGWEI_PROXY_PORT` | 否 | 流量代理宿主端口，默认 `9791`，仅绑定 `127.0.0.1` |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 否 | 也可启动后在 UI 配置 |
@@ -696,11 +710,11 @@ cd web && npm ci && npm run build:static && cd ..
 # 2. 嵌入前端并编译 Linux 二进制
 rm -rf server/webui/dist && cp -r web/out server/webui/dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags embedui -trimpath \
-  -ldflags "-s -w -X main.version=2.2.3" -o dist/amd64/jingwei ./cmd/jingwei
+  -ldflags "-s -w -X main.version=2.2.4" -o dist/amd64/jingwei ./cmd/jingwei
 
 # 3. 构建运行镜像
 docker build --network=host --build-arg TARGETARCH=amd64 \
-  -t jingwei:2.2.3 .
+  -t jingwei:2.2.4 .
 ```
 
 本地开发运行后端与前端的方法见 [DEPLOY.md](DEPLOY.md#从源码开发)。

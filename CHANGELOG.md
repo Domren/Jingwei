@@ -2,6 +2,93 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [2.2.4] - 2026-12-21
+
+### 新增
+
+- **动态 LLM 池（全自动质量调度）**：
+  - 不设全局默认配置：`is_default` 退出池成员与调用顺序判定；池成员 = `api_key` 非空且
+    `pool_exclude=false` 的配置（`db.PoolProfiles`）。
+  - 每次调用按实时质量分重新排序（`llmpool.Pool.SetScorer`）：质量分 0–1000，由 `llm_usage`
+    滚动窗口的真实调用（成功率 55% / 延迟 30% / 样本量 15%）、后台主动探测（成功 +20、
+    失败 -180）与熔断状态（连续失败 / 累计熔断扣分，冷却中归零）合成；同分轮转打头。
+  - 后台双轨：质量刷新（10s 节拍、5s TTL 复用）与主动探测（默认 120s，以上一轮结束为起点，
+    绝不重叠；最小 16 token，不写 `llm_usage`，复用该配置的限流器）。探测成功自动解除熔断；
+    探测失败不熔断、只降分，并在 `llm_pool_quality` 留痕（含可读原因）。
+  - 新增全局设置：`llm_pool_auto_probe`（默认 true）、`llm_pool_auto_assign`（默认 true）、
+    `llm_pool_probe_interval_sec`（15–3600，默认 120）、`llm_pool_quality_window_min`
+    （5–1440，默认 60）；判定统一走 `autoAssignEnabled()`。
+  - 关闭动态池或自动分配时明确拆除全局 provider（`resetGlobalLLM`），未绑定任务明确报错，
+    不再沿用旧配置；设置保存对池相关改动统一走 `reapplyActiveProfile()`。
+  - 新增表 `llm_pool_quality`（迁移 `0009_llm_pool_quality.sql`）；`/api/llm/pool` 返回每个配置的
+    质量分、真实调用 ok/calls、平均延迟与探测结果；LLM 设置页展示并支持开关 / 周期 / 窗口。
+  - 自动标题、旁路问答、Web 搜索、拦截复核、任务角色解析等全局路径统一取 `bestPoolProfile()`。
+- **活动流全局接口** `GET /api/exploration/activity/latest`：跨任务最新事件（过滤 `usage`），
+  附带任务 id / 名称，走 `activity_pkey` 反向扫描，仪表盘活动流改用它。
+- **仪表盘 / 总览全局统计**：`/api/overview` 新增 `findings`（全表 total / pending / confirmed /
+  confirmed_* 分严重度 / 各严重度 / distinct_total）、`scan_results`（total / with_finding /
+  last_24h / last_24h_with_finding）、`scans.total`；`/api/exploration/findings/stats` 新增
+  `confirmed` 与 `confirmed_critical/high/medium/low`。
+- **扫描顶层分组聚合** `TopLevelScanGroups()`：一条 SQL 聚合全部顶层工作单元及子任务，
+  派生状态区分 `failed` 与 `canceled`；新增 `SubdomainTaskCounts()`。
+- **存量回填脚本** `tools/primary_backfill.sh`（dry / apply）：按修复后的口径回填
+  `finding_assets.primary`。
+- **`llm_usage` 覆盖索引**：`idx_llm_usage_ts`、`idx_llm_usage_profile_cover`、
+  `idx_llm_usage_ts_cover`，仪表盘 Token 聚合走 index-only scan。
+
+### 变更
+
+- 仪表盘 Token 统计去掉「旧版 / 新版」数据源开关，只保留 `llm_usage` 口径，按 `profile_name`
+  分栏（不依赖 `is_default`）；每日输入改为未命中缓存口径；去掉任务表格，活跃任务直达详情。
+- 全部 API 响应加 `Cache-Control: no-store`；前端 `fetch` 加 `cache: "no-store"`，
+  轮询接口默认 12s 超时，任务页 8s 超时 + 防重入。
+- 任务列表 / 总览的描述与目标截断到 120 字符（原先置空，现在保留可读摘要）。
+- 前端任务状态新增 `canceled` 映射。
+
+### 修复
+
+- **漏扫统计被 prescan 叶子行淹没**：总览原先取最新 200 条 `scan_tasks`，全是 prescan 叶子行
+  （done），全局漏扫计数永远只有「完成 200」。改为只聚合顶层工作单元（is_group 父任务 +
+  非 prescan 普通顶层任务）。
+- **扫描分组派生状态忽略 canceled**：`aggregateGroupProgress` / `applyGroupStatus` 增加
+  canceled 统计，failed > 0 判 failed，否则 canceled > 0 判 canceled；总览排序把 canceled 归入
+  失败档。补 `TestDashboardGroupDerivedStatus`（8 个 case）。
+- **确认发现口径错误**：仪表盘「确认发现」原先直接取 `findings` 数组长度；任务详情把全部
+  发现当确认发现。改为 `FindingStats` 全表聚合（含归档任务累加），任务详情只数 `confirmed`。
+- **`finding_assets` 主端点资产被标成 `related`**：`syncFindingAssetsTx` 找主端点的 SQL 在
+  全表取同 host 最小 id，而不是本次绑定的资产；候选集改为 `id = ANY($2::bigint[])`
+  （`assetIDs`）。补 `TestRecordFindingSyncsFindingAssetsIsolated`。
+- **PoC 元数据脏数据**：
+  - 占位标题（`poc` / `exploit` / HTML 片段等）统一以 CVE 编号兜底，可读标题拼成
+    `CVE-XXXX · 标题`（`cvePocName`）；
+  - 标签大小写不敏感去重并剔除与 `cve_id` 重复的标签（`cvePocCleanTags`、`pocparse.cleanList`）；
+  - `cvePocID` 去掉 `cve-cve-` 双前缀；`cvePocPyBody` 字符串字面量上限 2000 → 1000；
+  - xray / afrog 转换写入 `classification.cve-id`；导入时 `cve_id` 缺失用目录元数据补齐；
+  - `poc_catalog` 元数据回填扩展到 `cve_poc` 并去除厂商 / 指纹首尾空白；
+  - POC 页对 CVE 采集以 CVE 编号为主名、原始名作副标题，标签清洗后展示。
+- **`TaskListMetricsAll` 最近活动时间**：相关子查询改为 `max(created_at)` 聚合，避免逐任务
+  `ORDER BY ... LIMIT 1`。
+- **`/api/overview` 错误处理**：漏扫 / 子域名 / 发现统计查询失败时返回 503 与中文提示
+  （原先静默返回空列表）。
+
+### 验证
+
+- `go build ./...`、`go vet ./...` 通过；`gofmt` 对本次改动文件干净。
+- 新增专项测试：`llmpool/dynamic_test.go`（每次调用重排）、`server/llm_quality_test.go`（质量分、
+  空 Key、开关判定、缓存失效、探测调度 / 失败留痕 / 不重叠、关闭自动分配拆除全局 provider）、
+  `server/llm_pool_switch_test.go`（设置 API 开关生效）、`db/scans_resume_test.go`
+  （分组派生状态）、`db/finding_assets_isolated_test.go`（主端点隔离）、`server/cve_poc_test.go`
+  （展示元数据、ID 前缀）、`server/cve_poc_sources_test.go`（Python 字面量请求体）。
+- 线上实例实测：总览 / 发现统计 / 活动流 / Token 账本 / 任务 / POC 七项口径与数据库 SQL
+  对照一致。
+- 未新增 `tools/e2e/` 项。
+
+### 升级
+
+镜像：`ghcr.io/domren/jingwei:2.2.4`。启动时自动执行 `0009_llm_pool_quality` 迁移。
+动态池默认关闭（`llm_pool_enabled=false`）；如需自动调度，在「系统 → LLM → 动态 LLM 池」
+开启并确认至少两个可用配置。存量 `finding_assets` 主端点可用 `tools/primary_backfill.sh apply` 回填。
+
 ## [2.2.3] - 2026-12-20
 
 ### 修复
