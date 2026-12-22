@@ -27,6 +27,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
@@ -97,6 +98,9 @@ function hintCount(task: CredTask, key: string): number {
 export default function CredscanPage() {
   const [tasks, setTasks] = React.useState<CredTask[]>([]);
   const [loading, setLoading] = React.useState(true);
+  // 批量删除：勾选任务行，只删任务；弱口令结果已沉淀为发现，发现数据保留。
+  const [selTasks, setSelTasks] = React.useState<Set<number>>(new Set());
+  const [deletingBatch, setDeletingBatch] = React.useState(false);
   const [protocols, setProtocols] = React.useState<CredProtocolInfo[]>([]);
   const [dictionaries, setDictionaries] = React.useState<string[]>(["builtin"]);
   const [dicts, setDicts] = React.useState<CredDict[]>([]);
@@ -323,6 +327,31 @@ export default function CredscanPage() {
     }
   }
 
+  // 批量删除选中任务（跳过运行中）。只删任务，发现数据保留。
+  async function removeSelected() {
+    if (selTasks.size === 0) return;
+    const deletable = tasks.filter((t) => selTasks.has(t.id) && t.status !== "running");
+    if (deletable.length === 0) {
+      toast.error("选中的任务都在运行中，请先停止再删除");
+      return;
+    }
+    const skipRunning = selTasks.size - deletable.length;
+    const msg = `删除 ${deletable.length} 个弱口令检测任务？${skipRunning > 0 ? `（${skipRunning} 个运行中的任务跳过）` : ""}已确认的发现会保留。`;
+    if (!window.confirm(msg)) return;
+    setDeletingBatch(true);
+    try {
+      const r = await api.deleteCredTasks(deletable.map((t) => t.id));
+      toast.success(`已删除 ${r.deleted} 个任务`);
+      setSelTasks(new Set());
+      if (deletable.some((t) => t.id === detailId)) setDetailId(null);
+      await loadTasks();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "删除失败");
+    } finally {
+      setDeletingBatch(false);
+    }
+  }
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
       <div className="flex items-center justify-between gap-4">
@@ -338,6 +367,20 @@ export default function CredscanPage() {
           )}
         </div>
         <div className="flex items-center gap-2">
+          {selTasks.size > 0 && (
+            <>
+              <span className="text-xs text-muted-foreground">已选 {selTasks.size} 个</span>
+              <Button
+                size="sm"
+                variant="destructive"
+                disabled={deletingBatch}
+                onClick={() => void removeSelected()}
+              >
+                <Trash2Icon className="size-4" />
+                {deletingBatch ? "删除中…" : "批量删除"}
+              </Button>
+            </>
+          )}
           <Button size="sm" variant="outline" onClick={() => setDictOpen(true)}>
             字典
           </Button>
@@ -362,6 +405,15 @@ export default function CredscanPage() {
         <Table>
           <TableHeader className="sticky top-0 z-10 bg-background">
             <TableRow>
+              <TableHead className="w-10">
+                <Checkbox
+                  checked={tasks.length > 0 && tasks.every((t) => selTasks.has(t.id))}
+                  onCheckedChange={(v) =>
+                    setSelTasks(v ? new Set(tasks.map((t) => t.id)) : new Set<number>())
+                  }
+                  aria-label="全选"
+                />
+              </TableHead>
               <TableHead>任务</TableHead>
               <TableHead className="w-40">协议</TableHead>
               <TableHead className="w-28">状态</TableHead>
@@ -375,13 +427,13 @@ export default function CredscanPage() {
           <TableBody>
             {loading && tasks.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={8} className="h-32 text-center text-muted-foreground">
+                <TableCell colSpan={9} className="h-32 text-center text-muted-foreground">
                   <Loader2Icon className="mx-auto size-5 animate-spin" />
                 </TableCell>
               </TableRow>
             ) : tasks.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={8} className="h-32 text-center text-muted-foreground">
+                <TableCell colSpan={9} className="h-32 text-center text-muted-foreground">
                   暂无弱口令检测任务，点击「新建检测」开始。
                 </TableCell>
               </TableRow>
@@ -392,6 +444,21 @@ export default function CredscanPage() {
                 const done = hintCount(task, "deny") + hintCount(task, "unreachable") + hintCount(task, "inconclusive");
                 return (
                   <TableRow key={task.id}>
+                    <TableCell>
+                      <Checkbox
+                        checked={selTasks.has(task.id)}
+                        disabled={task.status === "running"}
+                        onCheckedChange={(v) => {
+                          setSelTasks((prev) => {
+                            const next = new Set(prev);
+                            if (v) next.add(task.id);
+                            else next.delete(task.id);
+                            return next;
+                          });
+                        }}
+                        aria-label={`选择 ${task.name || `任务 #${task.id}`}`}
+                      />
+                    </TableCell>
                     <TableCell>
                       <button
                         type="button"
@@ -456,8 +523,13 @@ export default function CredscanPage() {
                             )}
                           </>
                         )}
-                        {task.status !== "running" && task.status !== "queued" && task.status !== "paused" && (
-                          <Button size="sm" variant="ghost" onClick={() => void removeTask(task.id)}>
+                        {task.status !== "running" && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => void removeTask(task.id)}
+                            title="删除（运行中需先停止）"
+                          >
                             <Trash2Icon className="size-4" />
                           </Button>
                         )}

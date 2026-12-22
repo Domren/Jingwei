@@ -1658,6 +1658,7 @@ export const api = {
       input,
     ),
   deleteScan: (id: number) => del<{ deleted: number }>(`/scans/${id}`),
+  deleteScans: (ids: number[]) => post<{ deleted: number }>("/scans/delete/batch", { ids }),
   scanAssets: (id: number) => get<{ assets: ScanAsset[] }>(`/scans/${id}/assets`),
   scanResults: (id: number) => get<{ results: ScanResult[] }>(`/scans/${id}/results`),
   scanAuto: (id: number) => get<ScanAutoResult>(`/scans/${id}/auto`),

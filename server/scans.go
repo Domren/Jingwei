@@ -3458,8 +3458,37 @@ func (s *Server) deleteScanTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !deleted {
-		writeErr(w, 409, "任务不存在或仍在运行，无法删除")
+		// 区分「不存在」与「正在运行不可删」：后者给用户可操作提示。
+		if running, rerr := pg.IsScanTaskRunning(id); rerr == nil && running {
+			writeErr(w, 409, "任务正在运行，请先停止再删除")
+			return
+		}
+		writeErr(w, 409, "任务不存在或无法删除")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"deleted": 1})
+}
+
+// deleteScanTasksBatch 批量删除漏扫任务。与单删同一状态口径：queued/paused/blocked
+// 及全部终态可删，running 拒绝（请先停止）。只删任务及其结果/分片明细，
+// 资产（assets）与发现（findings）数据独立存储，不受影响。
+func (s *Server) deleteScanTasksBatch(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req struct {
+		IDs []int64 `json:"ids"`
+	}
+	if err := decode(r, &req); err != nil || len(req.IDs) == 0 {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	n, err := pg.DeleteScanTasks(req.IDs)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"deleted": n})
 }

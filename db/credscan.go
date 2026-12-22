@@ -304,7 +304,9 @@ WHERE status='running'`)
 	return res.RowsAffected()
 }
 
-// DeleteCredTasks 批量删除已结束的任务与其结果（外键级联）。运行中的任务不删。
+// DeleteCredTasks 批量删除未在运行的任务（queued/paused/blocked 及全部终态）。
+// 运行中的任务不删。只删任务行（结果明细随外键级联），
+// 弱口令结果沉淀进 findings/资产的发现数据独立存储，不受影响。
 func (d *DB) DeleteCredTasks(ids []int64) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
@@ -312,7 +314,7 @@ func (d *DB) DeleteCredTasks(ids []int64) (int64, error) {
 	b, _ := json.Marshal(ids)
 	res, err := d.Exec(`DELETE FROM cred_tasks
 WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb)::bigint)
-  AND status IN ('done','failed','canceled')`, string(b))
+  AND status IN ('queued','paused','blocked','done','failed','canceled')`, string(b))
 	if err != nil {
 		return 0, err
 	}

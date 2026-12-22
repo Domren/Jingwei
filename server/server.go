@@ -1088,6 +1088,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/scans", s.createScanTask)
 	mux.HandleFunc("GET /api/scans/{id}", s.getScanTask)
 	mux.HandleFunc("DELETE /api/scans/{id}", s.deleteScanTask)
+	mux.HandleFunc("POST /api/scans/delete/batch", s.deleteScanTasksBatch)
 	mux.HandleFunc("POST /api/scans/{id}/cancel", s.cancelScanTask)
 	mux.HandleFunc("POST /api/scans/{id}/rerun", s.rerunScanTask)
 	mux.HandleFunc("POST /api/scans/{id}/resume", s.resumeScanTask)

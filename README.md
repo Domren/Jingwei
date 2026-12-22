@@ -15,7 +15,7 @@
 
 ---
 
-## Jingwei 2.2.4
+## Jingwei 2.2.5
 
 当前稳定版本；完整变更记录见下方版本历史。
 
@@ -44,6 +44,17 @@
 > 对话、任务执行与 Agent 自动规划需要先在「系统 → LLM」配置模型。
 
 ## 版本历史
+
+### 2.2.5 — 2026-12-22
+
+- **弱口令内置字典扩充**：按 SecLists 固定提交 `3075205c4515516f99ce22eddb2271a2ff4dd609`
+  精选默认凭据，总量由 38 组增至 **64 组**（core 33、vendor 31），字典版本更新为 `2026.12`；
+  保留 core → vendor 顺序及账号拒绝止损。
+- **弱口令结果可靠性修复**：PostgreSQL 写库前清洗文本 NUL / 非法 UTF-8 与 JSONB NUL 转义，
+  避免单条结果导致批次写入失败（SQLSTATE 22021 / 22P05）；真实协议确认状态随认证结果传递，
+  每条结果 `attempts` 记录该凭据实际认证次数，不再重复累计端点序号。
+- **真实靶场回归**：Ubuntu MariaDB 完整任务终态 `done`、64 条结果全部落库无 NUL 错误；
+  隔离 SSH 靶场命中 `tomcat/tomcat` 且结果成功落库（临时账号与端口已清理）。
 
 ### 2.2.4 — 2026-12-21
 
@@ -590,7 +601,7 @@
 ### 方式一：使用仓库内 Compose（推荐）
 
 ```bash
-git clone --depth 1 --branch v2.2.4 https://github.com/Domren/Jingwei.git
+git clone --depth 1 --branch v2.2.5 https://github.com/Domren/Jingwei.git
 cd Jingwei/deploy
 cp .env.example .env
 # 编辑 .env：至少修改 POSTGRES_PASSWORD
@@ -602,8 +613,8 @@ docker compose up -d
 
 ```bash
 mkdir jingwei && cd jingwei
-curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v2.2.4/docker-compose.yml
-curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v2.2.4/deploy/.env.example
+curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v2.2.5/docker-compose.yml
+curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v2.2.5/deploy/.env.example
 # 编辑 .env 后启动
 docker compose pull
 docker compose up -d
@@ -617,7 +628,7 @@ docker compose up -d
 镜像发布在 GitHub Container Registry：
 
 ```bash
-docker pull ghcr.io/domren/jingwei:2.2.4
+docker pull ghcr.io/domren/jingwei:2.2.5
 ```
 
 仓库维护者将 Package 设为公开后可直接拉取。若镜像仍为私有，请使用具备
@@ -635,7 +646,7 @@ echo "$GHCR_TOKEN" | docker login ghcr.io -u Domren --password-stdin
 | --- | :---: | --- |
 | `POSTGRES_PASSWORD` | 是 | 数据库密码，建议使用字母数字强随机值 |
 | `POSTGRES_USER` / `POSTGRES_DB` | 否 | 默认均为 `jingwei` |
-| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:2.2.4` |
+| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:2.2.5` |
 | `JINGWEI_WEB_PORT` | 否 | Web/API 宿主端口，默认 `9790` |
 | `JINGWEI_PROXY_PORT` | 否 | 流量代理宿主端口，默认 `9791`，仅绑定 `127.0.0.1` |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 否 | 也可启动后在 UI 配置 |
@@ -710,11 +721,11 @@ cd web && npm ci && npm run build:static && cd ..
 # 2. 嵌入前端并编译 Linux 二进制
 rm -rf server/webui/dist && cp -r web/out server/webui/dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags embedui -trimpath \
-  -ldflags "-s -w -X main.version=2.2.4" -o dist/amd64/jingwei ./cmd/jingwei
+  -ldflags "-s -w -X main.version=2.2.5" -o dist/amd64/jingwei ./cmd/jingwei
 
 # 3. 构建运行镜像
 docker build --network=host --build-arg TARGETARCH=amd64 \
-  -t jingwei:2.2.4 .
+  -t jingwei:2.2.5 .
 ```
 
 本地开发运行后端与前端的方法见 [DEPLOY.md](DEPLOY.md#从源码开发)。

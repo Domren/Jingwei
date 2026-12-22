@@ -190,6 +190,9 @@ export default function ScansPage() {
   const [keyword, setKeyword] = React.useState("");
   const [busyId, setBusyId] = React.useState<number | null>(null);
   const [exportingId, setExportingId] = React.useState<number | null>(null);
+  // 批量删除：多选任务行，只删任务本身；资产/发现数据独立保留。
+  const [selectedIds, setSelectedIds] = React.useState<Set<number>>(new Set());
+  const [deletingBatch, setDeletingBatch] = React.useState(false);
 
   const [createOpen, setCreateOpen] = React.useState(false);
   const [submitting, setSubmitting] = React.useState(false);
@@ -531,6 +534,31 @@ export default function ScansPage() {
     }
   }
 
+  // 批量删除选中任务（跳过运行中）。只删任务，资产/发现不动。
+  async function removeSelected() {
+    if (selectedIds.size === 0) return;
+    const deletable = scans.filter((s) => selectedIds.has(s.id) && s.status !== "running");
+    if (deletable.length === 0) {
+      toast.error("选中的任务都在运行中，请先停止再删除");
+      return;
+    }
+    const skipRunning = selectedIds.size - deletable.length;
+    const msg = `删除 ${deletable.length} 个扫描任务？${skipRunning > 0 ? `（${skipRunning} 个运行中的任务跳过）` : ""}发现的漏洞会保留。`;
+    if (!window.confirm(msg)) return;
+    setDeletingBatch(true);
+    try {
+      const r = await api.deleteScans(deletable.map((s) => s.id));
+      toast.success(`已删除 ${r.deleted} 个任务`);
+      setSelectedIds(new Set());
+      if (deletable.some((s) => s.id === detailId)) setDetailId(null);
+      setRefreshKey((k) => k + 1);
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setDeletingBatch(false);
+    }
+  }
+
   // 导出本漏扫任务命中的全部漏洞(去重后),DOCX 同时落一份到工作区 reports/。
   async function exportReport(task: ScanTask) {
     setExportingId(task.id);
@@ -604,6 +632,20 @@ export default function ScansPage() {
           )}
         </div>
         <div className="flex items-center gap-2">
+          {selectedIds.size > 0 && (
+            <>
+              <span className="text-xs text-muted-foreground">已选 {selectedIds.size} 个</span>
+              <Button
+                size="sm"
+                variant="destructive"
+                disabled={deletingBatch}
+                onClick={() => void removeSelected()}
+              >
+                <Trash2Icon className="size-4" />
+                {deletingBatch ? "删除中…" : "批量删除"}
+              </Button>
+            </>
+          )}
           <Input
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
@@ -639,6 +681,17 @@ export default function ScansPage() {
         <Table>
           <TableHeader className="sticky top-0 z-10 bg-background">
             <TableRow>
+              <TableHead className="w-10">
+                <Checkbox
+                  checked={scans.length > 0 && scans.every((s) => selectedIds.has(s.id))}
+                  onCheckedChange={(v) => {
+                    setSelectedIds(
+                      v ? new Set(scans.map((s) => s.id)) : new Set<number>(),
+                    );
+                  }}
+                  aria-label="全选"
+                />
+              </TableHead>
               <TableHead>任务</TableHead>
               <TableHead className="w-32">模式</TableHead>
               <TableHead>目标</TableHead>
@@ -651,13 +704,13 @@ export default function ScansPage() {
           <TableBody>
             {loading && scans.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={7} className="h-32 text-center text-muted-foreground">
+                <TableCell colSpan={8} className="h-32 text-center text-muted-foreground">
                   <Loader2Icon className="mx-auto size-5 animate-spin" />
                 </TableCell>
               </TableRow>
             ) : scans.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={7} className="h-32 text-center text-muted-foreground">
+                <TableCell colSpan={8} className="h-32 text-center text-muted-foreground">
                   暂无扫描任务，点击「新建扫描」开始。
                 </TableCell>
               </TableRow>
@@ -670,6 +723,21 @@ export default function ScansPage() {
                   | undefined;
                 return (
                   <TableRow key={task.id}>
+                    <TableCell>
+                      <Checkbox
+                        checked={selectedIds.has(task.id)}
+                        disabled={task.status === "running"}
+                        onCheckedChange={(v) => {
+                          setSelectedIds((prev) => {
+                            const next = new Set(prev);
+                            if (v) next.add(task.id);
+                            else next.delete(task.id);
+                            return next;
+                          });
+                        }}
+                        aria-label={`选择 ${task.name || `#${task.id}`}`}
+                      />
+                    </TableCell>
                     <TableCell>
                       <button
                         type="button"
@@ -816,9 +884,9 @@ export default function ScansPage() {
                           variant="ghost"
                           size="icon"
                           className="size-7 text-destructive"
-                          disabled={busyId === task.id || active}
+                          disabled={busyId === task.id || task.status === "running"}
                           onClick={() => removeTask(task)}
-                          title="删除"
+                          title="删除（仅运行中需先停止）"
                         >
                           <Trash2Icon className="size-3.5" />
                         </Button>

@@ -248,7 +248,9 @@ WHERE status='running'`)
 	return res.RowsAffected()
 }
 
-// DeleteSubdomainTasks 批量删除已结束的任务（结果随外键级联删除）。运行中的任务不删。
+// DeleteSubdomainTasks 批量删除未在运行的任务（queued/paused/blocked 及全部终态）。
+// 运行中的任务不删。只删任务行（结果明细随外键级联），
+// 子域名枚举沉淀进 assets 的资产数据独立存储，不受影响。
 func (d *DB) DeleteSubdomainTasks(ids []int64) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
@@ -256,7 +258,7 @@ func (d *DB) DeleteSubdomainTasks(ids []int64) (int64, error) {
 	b, _ := json.Marshal(ids)
 	res, err := d.Exec(`DELETE FROM subdomain_tasks
 WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb)::bigint)
-  AND status IN ('done','failed','canceled')`, string(b))
+  AND status IN ('queued','paused','blocked','done','failed','canceled')`, string(b))
 	if err != nil {
 		return 0, err
 	}

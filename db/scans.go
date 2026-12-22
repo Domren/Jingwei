@@ -677,14 +677,82 @@ WHERE status='running'`)
 	return res.RowsAffected()
 }
 
-// DeleteScanTask removes a finished task and its results/links.
+// DeleteScanTask removes a scan task that is not currently executing, along with
+// its results/assets/shards (child rows cascade via FK).
+//
+// 可删状态：queued（排队未跑）、paused（已暂停）、blocked（依赖阻塞）、以及全部终态
+// （done/failed/canceled）。running 拒绝删除——执行器正在写它的子表，删行会让收尾
+// 阶段的外键写入失败；请先「停止」再删。
+//
+// queued 删除存在竞态：执行器可能刚通过 QueuedScanProxiesByClass 取走这行正要开跑。
+// 因此先对目标行加 FOR UPDATE 行锁，锁定后再次确认状态仍可删，避免删掉一个
+// 正在被认领的任务。子表（scan_task_results/assets/shards、deep_tasks）靠外键
+// ON DELETE CASCADE 级联清理；intranet_credentials 外键为 SET NULL，自动断开。
 func (d *DB) DeleteScanTask(id int64) (bool, error) {
-	res, err := d.Exec(`DELETE FROM scan_tasks WHERE id=$1 AND status IN ('done','failed','canceled')`, id)
+	tx, err := d.Begin()
 	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var status string
+	err = tx.QueryRow(`SELECT status FROM scan_tasks WHERE id=$1 FOR UPDATE`, id).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	switch status {
+	case "queued", "paused", "blocked", "done", "failed", "canceled":
+		// deletable
+	default:
+		// running（或未知状态）：拒绝，避免与执行器收尾竞态。
+		return false, nil
+	}
+	res, err := tx.Exec(`DELETE FROM scan_tasks WHERE id=$1`, id)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
 		return false, err
 	}
 	n, _ := res.RowsAffected()
 	return n > 0, nil
+}
+
+// IsScanTaskRunning 报告任务是否处于 running（含执行器正在认领/收尾的窗口）。
+// deleteScanTask 用它区分「任务不存在」与「运行中不可删」，给用户可操作提示。
+func (d *DB) IsScanTaskRunning(id int64) (bool, error) {
+	var running bool
+	err := d.QueryRow(`SELECT status='running' FROM scan_tasks WHERE id=$1`, id).Scan(&running)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return running, nil
+}
+
+// DeleteScanTasks 批量删除可删状态的漏扫任务（含其级联子表）。
+//
+// 与 DeleteScanTask 同一状态口径：queued/paused/blocked/done/failed/canceled 可删，
+// running 拒绝。批量场景无法对每条加 FOR UPDATE（执行器按类取队列，窗口极小），
+// 状态过滤本身已保证 running 不删；真遇到执行器刚认领的竞态，靠唯一键/外键
+// 约束兜底（删行后执行器写入子表会因父行缺失失败并走收尾重试）。
+// 只删 scan_tasks 及其级联子表，assets / findings 等资产与发现数据不受影响。
+func (d *DB) DeleteScanTasks(ids []int64) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	b, _ := json.Marshal(ids)
+	res, err := d.Exec(`DELETE FROM scan_tasks
+WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb)::bigint)
+  AND status IN ('queued','paused','blocked','done','failed','canceled')`, string(b))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // QueueScanTask resets a finished task for another run. The row is locked and
