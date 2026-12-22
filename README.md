@@ -15,7 +15,7 @@
 
 ---
 
-## Jingwei 2.2.6
+## Jingwei 2.2.7
 
 当前稳定版本；完整变更记录见下方版本历史。
 
@@ -44,6 +44,11 @@
 > 对话、任务执行与 Agent 自动规划需要先在「系统 → LLM」配置模型。
 
 ## 版本历史
+
+### 2.2.7 — 2026-12-22
+
+- **子域名枚举任务全选删除**：任务列表表头新增全选 checkbox（全选当前页非运行中任务），
+  与漏扫、弱口令列表一致；运行中任务禁选并置灰。
 
 ### 2.2.6 — 2026-12-22
 
@@ -609,7 +614,7 @@
 ### 方式一：使用仓库内 Compose（推荐）
 
 ```bash
-git clone --depth 1 --branch v2.2.6 https://github.com/Domren/Jingwei.git
+git clone --depth 1 --branch v2.2.7 https://github.com/Domren/Jingwei.git
 cd Jingwei/deploy
 cp .env.example .env
 # 编辑 .env：至少修改 POSTGRES_PASSWORD
@@ -621,8 +626,8 @@ docker compose up -d
 
 ```bash
 mkdir jingwei && cd jingwei
-curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v2.2.6/docker-compose.yml
-curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v2.2.6/deploy/.env.example
+curl -fsSLO https://github.com/Domren/Jingwei/releases/download/v2.2.7/docker-compose.yml
+curl -fsSLo .env https://raw.githubusercontent.com/Domren/Jingwei/v2.2.7/deploy/.env.example
 # 编辑 .env 后启动
 docker compose pull
 docker compose up -d
@@ -636,7 +641,7 @@ docker compose up -d
 镜像发布在 GitHub Container Registry：
 
 ```bash
-docker pull ghcr.io/domren/jingwei:2.2.6
+docker pull ghcr.io/domren/jingwei:2.2.7
 ```
 
 仓库维护者将 Package 设为公开后可直接拉取。若镜像仍为私有，请使用具备
@@ -654,7 +659,7 @@ echo "$GHCR_TOKEN" | docker login ghcr.io -u Domren --password-stdin
 | --- | :---: | --- |
 | `POSTGRES_PASSWORD` | 是 | 数据库密码，建议使用字母数字强随机值 |
 | `POSTGRES_USER` / `POSTGRES_DB` | 否 | 默认均为 `jingwei` |
-| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:2.2.6` |
+| `JINGWEI_IMAGE` | 否 | 默认 `ghcr.io/domren/jingwei:2.2.7` |
 | `JINGWEI_WEB_PORT` | 否 | Web/API 宿主端口，默认 `9790` |
 | `JINGWEI_PROXY_PORT` | 否 | 流量代理宿主端口，默认 `9791`，仅绑定 `127.0.0.1` |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 否 | 也可启动后在 UI 配置 |
@@ -729,11 +734,11 @@ cd web && npm ci && npm run build:static && cd ..
 # 2. 嵌入前端并编译 Linux 二进制
 rm -rf server/webui/dist && cp -r web/out server/webui/dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags embedui -trimpath \
-  -ldflags "-s -w -X main.version=2.2.6" -o dist/amd64/jingwei ./cmd/jingwei
+  -ldflags "-s -w -X main.version=2.2.7" -o dist/amd64/jingwei ./cmd/jingwei
 
 # 3. 构建运行镜像
 docker build --network=host --build-arg TARGETARCH=amd64 \
-  -t jingwei:2.2.6 .
+  -t jingwei:2.2.7 .
 ```
 
 本地开发运行后端与前端的方法见 [DEPLOY.md](DEPLOY.md#从源码开发)。
