@@ -230,6 +230,21 @@ export default function SubdomainPage() {
     });
   };
 
+  // 全选当前页非运行中的任务；再次点击取消全选。
+  const selectable = tasks.filter((t) => t.status !== "running");
+  const allPicked = selectable.length > 0 && selectable.every((t) => picked.has(t.id));
+  const toggleAll = () => {
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (allPicked) {
+        for (const t of selectable) next.delete(t.id);
+      } else {
+        for (const t of selectable) next.add(t.id);
+      }
+      return next;
+    });
+  };
+
   // 删除只认勾选：一个「删除已结束」的按钮会替用户决定删掉哪些历史任务，
   // 而台账删掉就问不回来（资产留着，但没人知道这些名字是哪一轮、用什么方式得到的）。
   const remove = async () => {
@@ -314,7 +329,15 @@ export default function SubdomainPage() {
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead className="w-8" />
+            <TableHead className="w-8">
+              <input
+                type="checkbox"
+                checked={allPicked}
+                onChange={toggleAll}
+                aria-label="全选当前页任务"
+                title={selectable.length > 0 ? `全选当前页 ${selectable.length} 个任务（运行中除外）` : "没有可勾选的任务"}
+              />
+            </TableHead>
             <TableHead>任务</TableHead>
             <TableHead>目标</TableHead>
             <TableHead>状态</TableHead>
@@ -343,8 +366,10 @@ export default function SubdomainPage() {
                   <input
                     type="checkbox"
                     checked={picked.has(t.id)}
+                    disabled={t.status === "running"}
                     onChange={() => togglePick(t.id)}
                     aria-label={`选择任务 ${t.id}`}
+                    title={t.status === "running" ? "运行中的任务不可删除" : undefined}
                   />
                 </TableCell>
                 <TableCell>
