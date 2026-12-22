@@ -93,6 +93,37 @@ func TestCredTaskLifecycle(t *testing.T) {
 	}
 }
 
+func TestCredResultsStripNULFromPostgresText(t *testing.T) {
+	d := credTestDB(t)
+	task, err := d.CreateCredTask(CredTaskInput{Name: "NUL result", Targets: []string{"127.0.0.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := CredResult{
+		Host: "127.0.0.1", Port: 3306, Protocol: "mysql", ProtocolSource: "explicit",
+		ProtocolConfirmed: true, Username: "us\x00er", Password: "pa\x00ss", Outcome: "deny",
+		Banner: "My\x00SQL", Evidence: "REQ\x00RESP", Reason: "bad\x00credential", Attempts: 1,
+		Params: map[string]string{"database": "db\x00name"},
+	}
+	if err := d.InsertCredResults(task.ID, []CredResult{want}); err != nil {
+		t.Fatalf("NUL 字节不得导致整条结果入库失败: %v", err)
+	}
+	got, total, err := d.ListCredResults(task.ID, CredResultFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 || len(got) != 1 {
+		t.Fatalf("结果行数 total=%d len=%d", total, len(got))
+	}
+	row := got[0]
+	if row.Username != "user" || row.Password != "pass" || row.Banner != "MySQL" || row.Evidence != "REQRESP" || row.Reason != "badcredential" {
+		t.Fatalf("文本 NUL 未被安全清理: %+v", row)
+	}
+	if row.Params["database"] != "dbname" {
+		t.Fatalf("JSONB 参数 NUL 未被清理: %+v", row.Params)
+	}
+}
+
 func TestCredResultsBatchFilterAndCounts(t *testing.T) {
 	d := credTestDB(t)
 	task, err := d.CreateCredTask(CredTaskInput{Name: "结果批次", Targets: []string{"10.1.0.1"}})

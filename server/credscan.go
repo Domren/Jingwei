@@ -407,7 +407,7 @@ func (p *credProgress) emit(a scanner.CredAttempt, eps map[string]scanner.CredEn
 	ep := eps[credEndpointKey(a.Host, a.Port, a.Protocol)]
 	row := db.CredResult{
 		Host: a.Host, Port: a.Port, Protocol: a.Protocol,
-		ProtocolSource: ep.ProtocolSource, ProtocolConfirmed: ep.ProtocolConfirmed,
+		ProtocolSource: ep.ProtocolSource, ProtocolConfirmed: a.ProtocolConfirmed,
 		Params:   ep.Params,
 		Username: a.Cred.Username, Password: a.Cred.Password,
 		Outcome: string(a.Outcome), Banner: a.Banner, Evidence: a.Evidence(),

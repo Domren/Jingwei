@@ -153,12 +153,13 @@ func CredUnsupportedReason(protocol string) string {
 
 // CredAttempt 是一次尝试的完整记录，含证据字节。
 type CredAttempt struct {
-	Host     string      `json:"host"`
-	Port     int         `json:"port"`
-	Protocol string      `json:"protocol"`
-	Cred     Credential  `json:"cred"`
-	Outcome  CredOutcome `json:"outcome"`
-	Banner   string      `json:"banner,omitempty"`
+	ProtocolConfirmed bool        `json:"protocol_confirmed"`
+	Host              string      `json:"host"`
+	Port              int         `json:"port"`
+	Protocol          string      `json:"protocol"`
+	Cred              Credential  `json:"cred"`
+	Outcome           CredOutcome `json:"outcome"`
+	Banner            string      `json:"banner,omitempty"`
 	// TLS 为真时上面的字节是 TLS 通道内的明文。不标出来，复现命令就会写成一条裸 socket
 	// ——照着发必然拿不到同样的响应。
 	TLS     bool   `json:"tls,omitempty"`
@@ -530,7 +531,13 @@ type credEndpointState struct {
 // 写成「任务已取消」，读者分不清是自己停的手还是时间用完了。
 func runCredEndpoint(ctx, runCtx context.Context, endpoint CredEndpoint, creds []Credential,
 	opts CredOptions, rate <-chan time.Time, state *credEndpointState, emit func(CredAttempt)) {
-	attemptNo := 0
+	// 每行 Attempts 记录实际认证调用次数，而非端点内的累计序号。
+	// 让协议确认状态随结果传出，避免持久层读取扫描前的端点副本。
+	emitResult := emit
+	emit = func(a CredAttempt) {
+		a.ProtocolConfirmed = endpoint.ProtocolConfirmed
+		emitResult(a)
+	}
 	stopReason := func() string {
 		switch {
 		case ctx.Err() != nil:
@@ -581,10 +588,9 @@ func runCredEndpoint(ctx, runCtx context.Context, endpoint CredEndpoint, creds [
 				reason = "协议识别失败：" + err.Error()
 			}
 			for _, c := range creds {
-				attemptNo++
 				emit(CredAttempt{Host: endpoint.Host, Port: endpoint.Port, Protocol: endpoint.Protocol,
 					Cred: c, Outcome: CredInconclusive, Banner: strings.TrimSpace(banner),
-					Attempts: attemptNo, Reason: reason})
+					Attempts: 0, Reason: reason})
 			}
 			return
 		}
@@ -626,13 +632,12 @@ func runCredEndpoint(ctx, runCtx context.Context, endpoint CredEndpoint, creds [
 		if rate != nil {
 			waitCredRate(runCtx, rate)
 		}
-		attemptNo++
 		start := time.Now()
 		tctx, tcancel := context.WithTimeout(runCtx, credAttemptTimeout)
 		res, err := adapter.Try(tctx, endpoint, cred)
 		tcancel()
 		res.Host, res.Port, res.Protocol, res.Cred = endpoint.Host, endpoint.Port, endpoint.Protocol, cred
-		res.Attempts = attemptNo
+		res.Attempts = 1
 		res.Elapsed = time.Since(start).Truncate(time.Millisecond)
 		if res.Outcome == "" {
 			// 适配器没给态就是没测出来，绝不能默认 deny（deny 在报告里等于「这组口令被明确拒绝」）。

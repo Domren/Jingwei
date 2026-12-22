@@ -28,7 +28,7 @@ type CredDictionary struct {
 // 决定因素，调档不能悄悄改顺序。版本号随内容变动，格式 YYYY.MM（同一月内多次调整加 .1）。
 const (
 	CredBuiltinDictProfile = "builtin"
-	CredBuiltinDictVersion = "2026.11"
+	CredBuiltinDictVersion = "2026.12"
 	CredDictTierCore       = "core"
 	CredDictTierVendor     = "vendor"
 )
@@ -67,6 +67,12 @@ var credBuiltinCore = []Credential{
 	{Username: "tomcat", Password: "tomcat"},
 	{Username: "www", Password: "www"},
 	{Username: "elastic", Password: "elastic"},
+	// SecLists postgres-betterdefaultpasslist.txt，固定来源见 vendor 档下方注释。
+	// 这些是审计候选，并不表示 PostgreSQL 出厂自带这些口令。
+	{Username: "postgres", Password: "password"},
+	{Username: "postgres", Password: "admin"},
+	{Username: "postgres", Password: "amber"},
+	{Username: "postgres", Password: "123"},
 }
 
 // credBuiltinVendor 是厂商/设备档：只在对应协议上有意义，但对那些协议必须靠前。
@@ -84,6 +90,32 @@ var credBuiltinVendor = []Credential{
 	{Password: "public"},
 	{Password: "private"},
 	{Password: "community"},
+	// 审计候选来源：danielmiessler/SecLists，固定提交
+	// 3075205c4515516f99ce22eddb2271a2ff4dd609，Passwords/Default-Credentials/。
+	// 文件分别为 mssql/mysql/postgres/tomcat/ssh/ftp-betterdefaultpasslist.txt。
+	// 收录不代表产品出厂配置；保留每账号连续拒绝止损，不能为覆盖率放宽锁定保护。
+	{Username: "sa", Password: "password"},
+	{Username: "sa", Password: "admin"},
+	{Username: "dbuser", Password: "123"},
+	{Username: "asteriskuser", Password: "amp109"},
+	{Username: "mcUser", Password: "medocheck123"},
+	{Username: "dcmadmin", Password: "passw0rd"},
+	{Username: "tomcat", Password: "s3cret"},
+	{Username: "tomcat", Password: "changethis"},
+	{Username: "tomcat", Password: "password"},
+	{Username: "tomcat", Password: "admin"},
+	{Username: "manager", Password: "manager"},
+	{Username: "manager", Password: "admin"},
+	{Username: "role1", Password: "role1"},
+	{Username: "role1", Password: "tomcat"},
+	{Username: "j2deployer", Password: "j2deployer"},
+	{Username: "xampp", Password: "xampp"},
+	{Username: "cloudera", Password: "cloudera"},
+	{Username: "localadmin", Password: "localadmin"},
+	{Username: "cisco", Password: "cisco"},
+	{Username: "apc", Password: "apc"},
+	{Username: "ubnt", Password: "ubnt"},
+	{Username: "ftp_boot", Password: "ftp_boot"},
 }
 
 var credBuiltin = CredDictionary{

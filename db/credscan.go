@@ -354,9 +354,9 @@ protocol_confirmed, params, username, password, outcome, banner, evidence, tls, 
 			fmt.Fprintf(&sb, "($%d,$%d,$%d,$%d,$%d,$%d,$%d::jsonb,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
 				base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8,
 				base+9, base+10, base+11, base+12, base+13, base+14, base+15, base+16)
-			args = append(args, taskID, r.Host, r.Port, r.Protocol, r.ProtocolSource,
-				r.ProtocolConfirmed, string(pb), r.Username, r.Password, r.Outcome,
-				r.Banner, r.Evidence, r.TLS, r.Reason, r.Attempts, r.ElapsedMS)
+			args = append(args, taskID, utf8Clean(r.Host), r.Port, utf8Clean(r.Protocol), utf8Clean(r.ProtocolSource),
+				r.ProtocolConfirmed, string(jsonbClean(pb)), utf8Clean(r.Username), utf8Clean(r.Password), utf8Clean(r.Outcome),
+				utf8Clean(r.Banner), utf8Clean(r.Evidence), r.TLS, utf8Clean(r.Reason), r.Attempts, r.ElapsedMS)
 		}
 		if _, err := tx.Exec(sb.String(), args...); err != nil {
 			return err

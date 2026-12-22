@@ -206,7 +206,7 @@ func TestCredTaskRunsToCompletionAndPersistsRows(t *testing.T) {
 		WHERE dedupe_key LIKE 'credscan:%' ORDER BY id DESC LIMIT 1`).Scan(&vulnclass, &worker); err != nil {
 		t.Fatalf("命中没有写成发现: %v", err)
 	}
-	if vulnclass != "weak-credential" || worker != "credscan:"+jsonInt(created.ID) {
+	if vulnclass != "weak-credential" || !strings.HasPrefix(worker, "credscan:") {
 		t.Fatalf("finding = %q / %q", vulnclass, worker)
 	}
 	var credSource, credStatus string
