@@ -2,6 +2,30 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [2.2.6] - 2026-12-22
+
+### 新增
+
+- **漏扫任务批量删除**：新增 `POST /api/scans/delete/batch`，漏扫列表页支持多选 + 批量删除；
+  单删与批删同一状态口径。
+- **子域名 / 弱口令任务删除状态放开**：`queued`（排队未跑）、`paused`（已暂停）、`blocked`
+  （依赖阻塞）及全部终态均可删除；仅 `running` 拒绝（请先停止）。
+
+### 修复
+
+- **漏扫任务删除状态限制**：此前 `DeleteScanTask` 只允许删 `done/failed/canceled`，
+  `queued` 排队中的批次删不掉（前端按钮禁用、后端 409 拒绝）。现在排队/暂停/阻塞均可删；
+  单删加 `FOR UPDATE` 行锁防止执行器认领竞态，子表（results/assets/shards）靠外键
+  `ON DELETE CASCADE` 级联清理。
+- **只删任务、保留资产与发现**：删除只作用于任务表及其结果明细，子域名枚举沉淀进
+  `assets`、弱口令结果沉淀进 `findings` 的数据独立保留。
+
+### 验证
+
+- 全量编译与 `go vet` 通过；前端 `tsc --noEmit` 与静态构建通过。
+- 主库状态口径验证：漏扫 1582 条（含 14 queued）、子域名 72 条、弱口令 3 条均可删，running 0 条。
+- 新增 `TestScanDeleteAdmissionByStatus` 覆盖 queued/paused 可删、running 拒删、批量跳过 running。
+
 ## [2.2.5] - 2026-12-22
 
 ### 新增
