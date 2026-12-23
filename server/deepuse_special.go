@@ -1651,6 +1651,12 @@ func (r *deepRun) applyProbeArtifacts(id int64, rec db.ExploitRecord, exchanges 
 	if err != nil || f == nil {
 		return
 	}
+	pocDesc := ""
+	if rec.TemplateID != "" {
+		if tpls, err := r.pg.POCTemplatesByTemplateIDs([]string{rec.TemplateID}); err == nil && len(tpls) > 0 {
+			pocDesc = tpls[0].Description
+		}
+	}
 	auto := report.BuildFindingReport(report.FindingReportInput{
 		FindingID:       id,
 		Name:            displayOr(f.Name, rec.Name),
@@ -1668,6 +1674,7 @@ func (r *deepRun) applyProbeArtifacts(id int64, rec db.ExploitRecord, exchanges 
 		Extracted:       rec.Extracted,
 		HTTPRequest:     rec.Request,
 		HTTPResponse:    rec.Response,
+		POCDescription:  pocDesc,
 		GeneratedAt:     time.Now(),
 	})
 	if err := r.pg.SetFindingHTTPArtifactsAndAutoReport(id, rec.Request, rec.Response, auto); err != nil {

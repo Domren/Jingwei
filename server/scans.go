@@ -2590,6 +2590,28 @@ func (r *scanRun) persistResultsCtx(ctx context.Context, results []scanner.Nucle
 	findingIDs := map[string]int64{}
 	seen := map[string]bool{}
 	var persistErr error
+	// 批量查 POC 模板自带的 description，用于报告的影响与危害段落（比关键词匹配更精确）。
+	pocDescMap := map[string]string{}
+	{
+		tidSet := map[string]bool{}
+		for _, res := range results {
+			tid := strings.TrimSpace(res.TemplateID)
+			if tid != "" {
+				tidSet[tid] = true
+			}
+		}
+		if len(tidSet) > 0 {
+			tids := make([]string, 0, len(tidSet))
+			for tid := range tidSet {
+				tids = append(tids, tid)
+			}
+			if tpls, err := r.pg.POCTemplatesByTemplateIDs(tids); err == nil {
+				for _, t := range tpls {
+					pocDescMap[t.TemplateID] = t.Description
+				}
+			}
+		}
+	}
 	// B3：nuclei 的 -jsonl 里带真实收发，先按任务窗口落一份——候选反查与证据
 	// 提升才能看见「代理没记到的那些请求」。
 	r.s.importToolTraffic(r.task.ID, results)
@@ -2649,6 +2671,7 @@ func (r *scanRun) persistResultsCtx(ctx context.Context, results []scanner.Nucle
 					Extracted:       res.Extracted,
 					HTTPRequest:     httpReq,
 					HTTPResponse:    httpResp,
+					POCDescription:  pocDescMap[res.TemplateID],
 					GeneratedAt:     time.Now(),
 				})
 				if err := r.pg.SetFindingHTTPArtifactsAndAutoReport(id, httpReq, httpResp, autoReport); err != nil {

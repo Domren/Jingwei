@@ -40,7 +40,10 @@ type FindingReportInput struct {
 	// Confidence 为该 finding 的执行结果置信度（observed/inferred/failed），空值按
 	// observed 处理以兼容老数据。非 observed 的回显证据不进正式报告正文。
 	Confidence  string
-	GeneratedAt time.Time
+	// POCDescription 是 POC 模板自带的 description 字段（nuclei YAML info.description）。
+	// 有值时优先用它作为影响与危害的描述，比 guidanceFor 的关键词匹配更精确。
+	POCDescription string
+	GeneratedAt    time.Time
 }
 
 type requestParam struct {
@@ -67,6 +70,11 @@ func BuildFindingReport(in FindingReportInput) string {
 	name := nz(in.Name, nz(in.VulnClass, "未命名漏洞"))
 	target := findingTarget(in)
 	guidance := guidanceFor(in.VulnClass + " " + in.Name)
+	// POC 模板自带 description 时优先用它作为影响与危害描述，比关键词匹配更精确。
+	pocImpact := strings.TrimSpace(in.POCDescription)
+	if pocImpact == "" {
+		pocImpact = guidance.Impact
+	}
 	// 置信度闸门：只有 observed 的回显证据进入正文；inferred/failed 的证据在正文里
 	// 一律不引用（附录仅标注级别），避免 WAF 改写后的回显被当成漏洞证明。
 	observed := observedEvidence(in)
@@ -125,7 +133,7 @@ func BuildFindingReport(in FindingReportInput) string {
 	b.WriteString("\n\n")
 
 	b.WriteString("## 影响与危害\n\n")
-	b.WriteString(guidance.Impact)
+	b.WriteString(pocImpact)
 	fmt.Fprintf(&b, "\n\n当前评级为 **%s**，建议结合业务数据敏感度与暴露面复核。\n\n", severityLabel(in.Severity))
 
 	b.WriteString("## 受影响范围\n\n")

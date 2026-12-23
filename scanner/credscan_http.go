@@ -149,9 +149,21 @@ func httpProof(protocol string, status int, hdr map[string]string, body []byte) 
 		}
 		return ""
 	default:
-		// http-basic 就是「这个端口说 HTTP」；没有比这更强的证据，也不需要。
-		if status == 401 || status == 403 || status == 200 || status == 301 || status == 302 {
-			return fmt.Sprintf("HTTP %d", status)
+		// http-basic 需要「这个端口说 HTTP 且有 Basic 认证」的证据才确认：
+		// 200/301/302 没有任何认证挑战，确认成 http-basic 等于把普通 Web 服务
+		// 也算进来，后续对无认证服务跑字典全是「未启用认证」的无效结论。
+		// 401（认证被拒）或带 WWW-Authenticate: Basic 头的 200 才算。
+		if status == 401 {
+			return fmt.Sprintf("HTTP %d（需认证）", status)
+		}
+		if status == 403 {
+			return fmt.Sprintf("HTTP %d（可能需认证）", status)
+		}
+		if status == 200 || status == 301 || status == 302 {
+			if realm := hdr["www-authenticate"]; realm != "" &&
+				strings.Contains(strings.ToLower(realm), "basic") {
+				return fmt.Sprintf("HTTP %d · WWW-Authenticate: Basic", status)
+			}
 		}
 		return ""
 	}

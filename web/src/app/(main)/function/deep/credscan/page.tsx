@@ -40,6 +40,12 @@ import { fmtTime } from "../_components/deep-ui";
 // 弱口令检测：只测出并记下「某资产的某协议存在某组可用凭据」这条事实。
 // 页面刻意不提供任何「一键登录 / 自动复用」入口——用不用这组凭据由人决定。
 
+// truncateList 显示前 max 个，超出部分用 "…N more" 省略，避免长列表撑破单元格。
+function truncateList(items: string[], max = 3): string {
+  if (items.length <= max) return items.join(", ");
+  return `${items.slice(0, max).join(", ")} …${items.length - max} more`;
+}
+
 const OUTCOME_META: Record<string, { label: string; className: string }> = {
   hit: { label: "命中", className: "border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400" },
   deny: { label: "拒绝", className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400" },
@@ -472,7 +478,7 @@ export default function CredscanPage() {
                         <div className="mt-1 max-w-64 truncate text-[11px] text-destructive">{task.error}</div>
                       )}
                     </TableCell>
-                    <TableCell className="font-mono text-xs">{task.protocols.join(", ")}</TableCell>
+                    <TableCell className="font-mono text-xs max-w-40 truncate">{truncateList(task.protocols)}</TableCell>
                     <TableCell>
                       <Badge variant="outline" className={cn("gap-1", meta.className)}>
                         {task.status === "running" && <Loader2Icon className="size-3 animate-spin" />}
@@ -763,7 +769,21 @@ export default function CredscanPage() {
             </DialogTitle>
             <DialogDescription>
               {detail
-                ? `${detail.task.targets.join("、")} · ${detail.task.protocols.join(", ")} · 字典 ${detail.task.dict_profile || "builtin"}`
+                ? (
+                  <div className="space-y-1">
+                    <div className="text-xs text-muted-foreground">
+                      <span className="font-medium">资产：</span>
+                      {detail.task.targets.length > 4
+                        ? `${detail.task.targets.slice(0, 4).join("、")} …${detail.task.targets.length - 4} more`
+                        : detail.task.targets.join("、")}
+                    </div>
+                    <div className="text-xs text-muted-foreground">
+                      <span className="font-medium">协议：</span>
+                      {truncateList(detail.task.protocols, 5)}
+                      <span className="ml-2">· 字典 {detail.task.dict_profile || "builtin"}</span>
+                    </div>
+                  </div>
+                )
                 : "加载中…"}
             </DialogDescription>
           </DialogHeader>

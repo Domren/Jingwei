@@ -983,6 +983,13 @@ func (r *deepRun) writeFinding(rec db.ExploitRecord) int64 {
 			r.logf("exploit", "关联扫描结果失败 %s: %v", rec.TemplateID, err)
 		}
 	}
+	// 查 POC 模板自带 description，用于报告影响与危害段落。
+	pocDesc := ""
+	if rec.TemplateID != "" {
+		if tpls, err := r.pg.POCTemplatesByTemplateIDs([]string{rec.TemplateID}); err == nil && len(tpls) > 0 {
+			pocDesc = tpls[0].Description
+		}
+	}
 	autoReport := report.BuildFindingReport(report.FindingReportInput{
 		FindingID:       id,
 		Name:            rec.Name,
@@ -1001,6 +1008,7 @@ func (r *deepRun) writeFinding(rec db.ExploitRecord) int64 {
 		Extracted:       rec.Extracted,
 		HTTPRequest:     req,
 		HTTPResponse:    resp,
+		POCDescription:  pocDesc,
 		GeneratedAt:     time.Now(),
 	})
 	if err := r.pg.SetFindingHTTPArtifactsAndAutoReport(id, req, resp, autoReport); err != nil {
