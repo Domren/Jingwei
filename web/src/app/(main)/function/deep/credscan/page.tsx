@@ -107,6 +107,7 @@ export default function CredscanPage() {
   // 批量删除：勾选任务行，只删任务；弱口令结果已沉淀为发现，发现数据保留。
   const [selTasks, setSelTasks] = React.useState<Set<number>>(new Set());
   const [deletingBatch, setDeletingBatch] = React.useState(false);
+  const [search, setSearch] = React.useState("");
   const [protocols, setProtocols] = React.useState<CredProtocolInfo[]>([]);
   const [dictionaries, setDictionaries] = React.useState<string[]>(["builtin"]);
   const [dicts, setDicts] = React.useState<CredDict[]>([]);
@@ -166,6 +167,19 @@ export default function CredscanPage() {
   }, [loadTasks, loadProtocols]);
 
   const anyActive = tasks.some((t) => t.status === "running" || t.status === "queued");
+
+  // 客户端过滤：按任务名 / 目标 / 协议搜，配合 2.5s 轮询不打断刷新。
+  const filteredTasks = React.useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return tasks;
+    return tasks.filter(
+      (t) =>
+        (t.name ?? "").toLowerCase().includes(q) ||
+        t.targets.some((x) => x.toLowerCase().includes(q)) ||
+        t.protocols.some((x) => x.toLowerCase().includes(q)) ||
+        String(t.id).includes(q),
+    );
+  }, [tasks, search]);
   React.useEffect(() => {
     if (!anyActive) return;
     const timer = window.setInterval(() => void loadTasks(), 2500);
@@ -373,6 +387,12 @@ export default function CredscanPage() {
           )}
         </div>
         <div className="flex items-center gap-2">
+          <Input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="搜任务名 / 目标 / 协议"
+            className="h-8 w-48"
+          />
           {selTasks.size > 0 && (
             <>
               <span className="text-xs text-muted-foreground">已选 {selTasks.size} 个</span>
@@ -413,9 +433,9 @@ export default function CredscanPage() {
             <TableRow>
               <TableHead className="w-10">
                 <Checkbox
-                  checked={tasks.length > 0 && tasks.every((t) => selTasks.has(t.id))}
+                  checked={filteredTasks.length > 0 && filteredTasks.every((t) => selTasks.has(t.id))}
                   onCheckedChange={(v) =>
-                    setSelTasks(v ? new Set(tasks.map((t) => t.id)) : new Set<number>())
+                    setSelTasks(v ? new Set(filteredTasks.map((t) => t.id)) : new Set<number>())
                   }
                   aria-label="全选"
                 />
@@ -437,14 +457,14 @@ export default function CredscanPage() {
                   <Loader2Icon className="mx-auto size-5 animate-spin" />
                 </TableCell>
               </TableRow>
-            ) : tasks.length === 0 ? (
+            ) : filteredTasks.length === 0 ? (
               <TableRow>
                 <TableCell colSpan={9} className="h-32 text-center text-muted-foreground">
-                  暂无弱口令检测任务，点击「新建检测」开始。
+                  {search.trim() ? "没有匹配的任务" : "暂无弱口令检测任务，点击「新建检测」开始。"}
                 </TableCell>
               </TableRow>
             ) : (
-              tasks.map((task) => {
+              filteredTasks.map((task) => {
                 const meta = statusMeta(task);
                 const hit = hintCount(task, "hit");
                 const done = hintCount(task, "deny") + hintCount(task, "unreachable") + hintCount(task, "inconclusive");
