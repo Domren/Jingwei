@@ -197,3 +197,43 @@ func TestLogicProbeNoFalsePositiveOnLoginEndpoint(t *testing.T) {
 		}
 	}
 }
+
+// TestLogicProbeBrokenAuth 认证端点无凭据即签发会话 → 判未授权令牌获取。
+func TestLogicProbeBrokenAuth(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 不校验密码，直接发会话（任意用户登录）
+		http.SetCookie(w, &http.Cookie{Name: "SESSION", Value: "sess-admin"})
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"ok":true,"id":3,"username":"admin","role":"admin","token":"eyJhbGciOiJIUzI1NiJ9.abc"}`))
+	}))
+	defer srv.Close()
+	fs := LogicProbe(context.Background(), []LogicEndpoint{
+		{URL: srv.URL + "/login", Method: "GET"},
+	}, LogicOptions{Timeout: 5 * time.Second})
+	found := false
+	for _, f := range fs {
+		if f.Kind == LogicBrokenAuth {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("应判定未授权令牌获取，实际=%+v", fs)
+	}
+}
+
+// TestLogicProbeNormalLoginNotBroken 正常登录（需密码、无凭据拒绝）不应误判未授权令牌。
+func TestLogicProbeNormalLoginNotBroken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(401)
+		w.Write([]byte(`{"error":"invalid credentials","msg":"密码错误"}`))
+	}))
+	defer srv.Close()
+	fs := LogicProbe(context.Background(), []LogicEndpoint{
+		{URL: srv.URL + "/login", Method: "POST"},
+	}, LogicOptions{Timeout: 5 * time.Second})
+	for _, f := range fs {
+		if f.Kind == LogicBrokenAuth {
+			t.Fatalf("正常登录不应判未授权令牌：%+v", f)
+		}
+	}
+}

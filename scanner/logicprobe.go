@@ -72,6 +72,7 @@ const (
 	LogicVertical     = "vertical_privilege"  // 垂直越权
 	LogicAuthBypass   = "auth_bypass"         // 认证绕过
 	LogicUpload       = "unauthorized_upload" // 未授权文件上传
+	LogicBrokenAuth   = "broken_auth"         // 未授权令牌获取 / 任意用户登录
 )
 
 // LogicFinding 是一条已证明存在性的逻辑漏洞（附原始报文，可复现）。
@@ -99,6 +100,9 @@ var logicLoginMarkers = regexp.MustCompile(`(?i)(login|signin|sign-in|登录|登
 
 // 认证类端点：本就公开（登录/注册/发令牌），不算未授权访问漏洞。
 var logicAuthPath = regexp.MustCompile(`(?i)(/login|/signin|/sign-in|/register|/signup|/auth|/oauth|/sso|/token|/captcha|/verify-code|/send-code|/logout|登录|注册|验证码)`)
+
+// 令牌/会话签发特征：认证端点无凭据即返回这些，说明可未授权拿到令牌/会话（任意用户登录）。
+var logicTokenMarkers = regexp.MustCompile(`(?i)("(token|access_token|accessToken|refresh_token|jwt|session|sessionId|sessionid|ticket|credential)"\s*:|eyJ[A-Za-z0-9_-]{10,}\.|set-cookie|"(ok|success|login|authenticated)"\s*:\s*true)`)
 
 // 写端点/高危动作：命中即整条跳过，绝不发包（delete/remove 等内置拦截）。
 var logicDangerousPath = regexp.MustCompile(`(?i)(delete|remove|drop|destroy|clear|wipe|flush|purge|truncate|reset|shutdown|reboot|exec|cmd|command|eval|install|uninstall|format|kill|terminate|erase|del\b|rm\b|批量删除|清空|销毁|重置)`)
@@ -225,6 +229,11 @@ func probeLogicEndpoint(ctx context.Context, client *DeepClient, ep LogicEndpoin
 		out = append(out, f)
 	}
 
+	// 1b) 未授权令牌/任意用户登录：认证端点无凭据即签发令牌/会话 → 命中。
+	if f, ok := probeBrokenAuth(ctx, client, ep, method, opts); ok {
+		out = append(out, f)
+	}
+
 	// 2) 认证绕过：路径归一化变形（仅对疑似受保护端点）。
 	if f, ok := probeAuthBypass(ctx, client, ep, method, base, opts); ok {
 		out = append(out, f)
@@ -314,6 +323,50 @@ func probeUnauthorized(ctx context.Context, client *DeepClient, ep LogicEndpoint
 		Method:     method,
 		Title:      "未授权访问",
 		Detail:     "不带任何凭据即可访问该接口并获取受保护数据（响应回显数据字段/列表），存在未授权访问漏洞。",
+		Severity:   "high",
+		StatusCode: resp.StatusCode,
+		Request:    formatLogicRequest(req),
+		Response:   formatLogicResponse(resp),
+	}, true
+}
+
+// probeBrokenAuth 检测未授权令牌获取 / 任意用户登录：认证类端点（login/token/auth）
+// 不带任何凭据即签发令牌/会话，或可指定任意用户/角色登录。这是真实逻辑漏洞——
+// 正常登录必须校验密码，无凭据就能拿到会话等于认证失效。
+func probeBrokenAuth(ctx context.Context, client *DeepClient, ep LogicEndpoint, method string, opts LogicOptions) (LogicFinding, bool) {
+	if !logicAuthPath.MatchString(ep.URL) {
+		return LogicFinding{}, false
+	}
+	// 排除登出/验证码这类不签发令牌的端点
+	if regexp.MustCompile(`(?i)(logout|captcha|verify-code|send-code)`).MatchString(ep.URL) {
+		return LogicFinding{}, false
+	}
+	// 无凭据请求（GET 或 POST 空体）
+	req := DeepRequest{Method: method, URL: ep.URL, Timeout: opts.Timeout}
+	resp := client.Do(ctx, req)
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return LogicFinding{}, false
+	}
+	// 响应需含令牌/会话签发特征
+	hasToken := logicTokenMarkers.MatchString(resp.Body)
+	hasCookie := resp.Headers.Get("Set-Cookie") != ""
+	if !hasToken && !hasCookie {
+		return LogicFinding{}, false
+	}
+	// 若响应明确要求密码/凭据错误，则不是未授权签发
+	if regexp.MustCompile(`(?i)(password (required|incorrect|wrong)|密码错误|凭据无效|invalid credentials|missing password)`).MatchString(resp.Body) {
+		return LogicFinding{}, false
+	}
+	detail := "认证端点不带任何凭据即签发会话/令牌，存在未授权令牌获取（任意用户登录）漏洞。"
+	if hasCookie {
+		detail += " 响应直接下发会话 Cookie。"
+	}
+	return LogicFinding{
+		Kind:       LogicBrokenAuth,
+		URL:        ep.URL,
+		Method:     method,
+		Title:      "未授权令牌获取 / 任意用户登录",
+		Detail:     detail,
 		Severity:   "high",
 		StatusCode: resp.StatusCode,
 		Request:    formatLogicRequest(req),

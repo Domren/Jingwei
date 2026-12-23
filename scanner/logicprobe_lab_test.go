@@ -72,6 +72,8 @@ func TestLogicProbeLab(t *testing.T) {
 	// 未授权上传：mall / cms upload
 	endpoints = append(endpoints, LogicEndpoint{URL: base + "/mall/api/upload", Method: "POST", Source: "lab"})
 	endpoints = append(endpoints, LogicEndpoint{URL: base + "/cms/api/upload", Method: "POST", Source: "lab"})
+	// 未授权令牌/任意用户登录：/login 无凭据即发会话
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/login", Method: "GET", Source: "lab"})
 
 	findings := LogicProbe(context.Background(), endpoints, LogicOptions{
 		Timeout: 10 * time.Second, MaxEndpoints: 200, Concurrency: 6,
@@ -85,7 +87,7 @@ func TestLogicProbeLab(t *testing.T) {
 	}
 	t.Logf("检出逻辑漏洞统计：%v（共 %d 条）", kinds, len(findings))
 
-	for _, want := range []string{LogicUnauthorized, LogicIDOR, LogicVertical, LogicAuthBypass, LogicUpload} {
+	for _, want := range []string{LogicUnauthorized, LogicIDOR, LogicVertical, LogicAuthBypass, LogicUpload, LogicBrokenAuth} {
 		if kinds[want] == 0 {
 			t.Errorf("未能检出 %s 类逻辑漏洞", want)
 		}
