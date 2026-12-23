@@ -105,6 +105,7 @@ export default function SubdomainPage() {
   const [busy, setBusy] = React.useState(false);
   const [picked, setPicked] = React.useState<Set<number>>(new Set());
   const [open, setOpen] = React.useState(false);
+  const [search, setSearch] = React.useState("");
   const [creating, setCreating] = React.useState(false);
 
   const [name, setName] = React.useState("");
@@ -127,7 +128,7 @@ export default function SubdomainPage() {
   const loadTasks = React.useCallback(async () => {
     setBusy(true);
     try {
-      const [list, info] = await Promise.all([api.subdomainTasks(50), api.subdomainOptions()]);
+      const [list, info] = await Promise.all([api.subdomainTasks(50, search), api.subdomainOptions()]);
       setTasks(list.tasks ?? []);
       setMeta(info ?? {});
     } catch (e) {
@@ -135,7 +136,7 @@ export default function SubdomainPage() {
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [search]);
 
   const loadDetail = React.useCallback(async (id: number) => {
     try {
@@ -326,6 +327,15 @@ export default function SubdomainPage() {
         </ul>
       </div>
 
+      <div className="flex justify-end">
+        <Input
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="搜域名 / 任务名"
+          className="w-56"
+        />
+      </div>
+
       <Table>
         <TableHeader>
           <TableRow>
@@ -459,7 +469,7 @@ export default function SubdomainPage() {
               : ""}
           </div>
 
-          <Table>
+      <Table>
             <TableHeader>
               <TableRow>
                 <TableHead>子域名</TableHead>

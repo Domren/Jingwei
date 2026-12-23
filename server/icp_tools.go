@@ -504,7 +504,7 @@ func (s *Server) icpQueriesHandler(w http.ResponseWriter, r *http.Request) {
 			pageSize = n
 		}
 	}
-	items, total, err := s.m.PG().ListICPQueriesPage(page, pageSize, strings.TrimSpace(q.Get("result")))
+	items, total, err := s.m.PG().ListICPQueriesPage(page, pageSize, strings.TrimSpace(q.Get("result")), strings.TrimSpace(q.Get("search")))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -532,7 +532,7 @@ func (s *Server) icpExportHandler(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	recs, err := s.m.PG().ListICPQueriesAll(strings.TrimSpace(q.Get("result")), strings.TrimSpace(q.Get("company")), limit)
+	recs, err := s.m.PG().ListICPQueriesAll(strings.TrimSpace(q.Get("result")), strings.TrimSpace(q.Get("search")), limit)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

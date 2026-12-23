@@ -1715,9 +1715,9 @@ export const api = {
   // 单次实测 8~50s（取决于滑块要试几次），批量请串行并留间隔。
   icpQuery: (company: string) => post<ICPQueryResult>("/icp/query", { company }),
   // 历史查询回放（分页）：ICP 页进页面先把"查过谁、查到什么"铺出来（库内留痕，不是浏览器内存）
-  icpQueries: (page = 1, pageSize = 50, result = "record") =>
+  icpQueries: (page = 1, pageSize = 50, result = "record", search = "") =>
     get<{ items: ICPQueryHistory[]; total: number; page: number; page_size: number }>(
-      `/icp/queries?page=${page}&page_size=${pageSize}&result=${result}`,
+      `/icp/queries?page=${page}&page_size=${pageSize}&result=${result}${search ? `&search=${encodeURIComponent(search)}` : ""}`,
     ).then((r) => ({ items: arr(r.items), total: r.total ?? 0, page: r.page ?? page })),
   // 3 并发（独立会话）批量查询：每条请求内部拆 3 个浏览器进程并发跑
   icpQueryBatch: (companies: string[], concurrency = 3) =>
@@ -1728,7 +1728,7 @@ export const api = {
 
   // ---- 子域名枚举（C3）----
   subdomainOptions: () => get<SubdomainOptionsInfo>("/subdomain/options"),
-  subdomainTasks: (limit = 50) => get<{ tasks?: SubdomainTask[] }>(`/subdomain/tasks?limit=${limit}`),
+  subdomainTasks: (limit = 50, search = "") => get<{ tasks?: SubdomainTask[] }>(`/subdomain/tasks?limit=${limit}${search ? `&search=${encodeURIComponent(search)}` : ""}`),
   subdomainTask: (id: number) => get<{ task: SubdomainTask; result_count?: number }>(`/subdomain/tasks/${id}`),
   createSubdomainTask: (input: SubdomainTaskInput) => post<SubdomainTask>("/subdomain/tasks", input),
   cancelSubdomainTask: (id: number) => post<{ canceled: boolean }>(`/subdomain/tasks/${id}/cancel`, {}),

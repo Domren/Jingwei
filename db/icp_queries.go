@@ -12,6 +12,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -104,7 +105,8 @@ func icpResultWhere(result string) string {
 }
 
 // ListICPQueriesPage 按页回放历史（每企业取最新一条），返回该页与总条数。
-func (d *DB) ListICPQueriesPage(page, pageSize int, result string) ([]ICPQueryRecord, int, error) {
+// search 非空时按企业名 / 规范名 / 域名数组模糊匹配。
+func (d *DB) ListICPQueriesPage(page, pageSize int, result, search string) ([]ICPQueryRecord, int, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -112,11 +114,29 @@ func (d *DB) ListICPQueriesPage(page, pageSize int, result string) ([]ICPQueryRe
 		pageSize = 50
 	}
 	where := icpResultWhere(result)
+	var args []any
+	if s := strings.TrimSpace(search); s != "" {
+		if where == "" {
+			where = " WHERE "
+		} else {
+			where += " AND "
+		}
+		args = append(args, "%"+s+"%")
+		// company / query_name 直接 ILIKE；domains 是数组，用 EXISTS unnest
+		where += fmt.Sprintf("(company ILIKE $%d OR query_name ILIKE $%d OR EXISTS (SELECT 1 FROM unnest(domains) d WHERE d ILIKE $%d))",
+			len(args), len(args), len(args))
+	}
+	// COUNT 复用同一 WHERE 与参数
+	countQ := "SELECT COUNT(*) FROM (" + icpQueryBase + where + ") t"
 	var total int
-	if err := d.QueryRow(`SELECT COUNT(*) FROM (` + icpQueryBase + where + `) t`).Scan(&total); err != nil {
+	if err := d.QueryRow(countQ, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := d.Query(icpQueryBase+where+" ORDER BY created_at DESC LIMIT $1 OFFSET $2", pageSize, (page-1)*pageSize)
+	// 分页查询追加 LIMIT/OFFSET 参数
+	args = append(args, pageSize, (page-1)*pageSize)
+	limitIdx := strconv.Itoa(len(args) - 1)
+	offsetIdx := strconv.Itoa(len(args))
+	rows, err := d.Query(icpQueryBase+where+" ORDER BY created_at DESC LIMIT $"+limitIdx+" OFFSET $"+offsetIdx, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -126,21 +146,22 @@ func (d *DB) ListICPQueriesPage(page, pageSize int, result string) ([]ICPQueryRe
 }
 
 // ListICPQueriesAll 导出用：不分页，返回筛选后的全部记录（每企业最新一条）。
-// result 口径同 icpResultWhere；company 非空时按企业名模糊匹配。
-func (d *DB) ListICPQueriesAll(result, company string, limit int) ([]ICPQueryRecord, error) {
+// result 口径同 icpResultWhere；search 非空时按企业名/规范名/域名模糊匹配。
+func (d *DB) ListICPQueriesAll(result, search string, limit int) ([]ICPQueryRecord, error) {
 	if limit <= 0 || limit > 50000 {
 		limit = 20000
 	}
 	where := icpResultWhere(result)
 	var args []any
-	if c := strings.TrimSpace(company); c != "" {
+	if s := strings.TrimSpace(search); s != "" {
 		if where == "" {
 			where = " WHERE "
 		} else {
 			where += " AND "
 		}
-		args = append(args, "%"+c+"%")
-		where += "company ILIKE $1"
+		args = append(args, "%"+s+"%")
+		where += fmt.Sprintf("(company ILIKE $%d OR query_name ILIKE $%d OR EXISTS (SELECT 1 FROM unnest(domains) d WHERE d ILIKE $%d))",
+			len(args), len(args), len(args))
 	}
 	args = append(args, limit)
 	q := icpQueryBase + where + " ORDER BY created_at DESC LIMIT $" + strconv.Itoa(len(args))

@@ -122,7 +122,7 @@ func (s *Server) overviewHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 子域名枚举任务：列表取最近 100 条，计数用全量 SQL 聚合。
-	subs, subErr := pg.ListSubdomainTasks(100)
+	subs, subErr := pg.ListSubdomainTasks(100, "")
 	if subErr != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "子域名任务暂时不可用"})
 		return

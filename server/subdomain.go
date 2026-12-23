@@ -516,7 +516,7 @@ func (s *Server) listSubdomainTasks(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	list, err := pg.ListSubdomainTasks(atoiDefault(r.URL.Query().Get("limit"), 50))
+	list, err := pg.ListSubdomainTasks(atoiDefault(r.URL.Query().Get("limit"), 50), strings.TrimSpace(r.URL.Query().Get("search")))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

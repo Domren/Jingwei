@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { TablePagination } from "@/components/table-pagination";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import Link from "next/link";
 
@@ -112,12 +113,13 @@ export default function ICPQueryPage() {
   // 结果筛选：批量在跑时库里新增的几乎都是「无备案」，按时间倒序第一页会被刷满，
   // 所以默认只看「有备案」，需要看流水再切「全部」。
   const [histResult, setHistResult] = React.useState("record");
+  const [histSearch, setHistSearch] = React.useState("");
 
   React.useEffect(() => {
     let alive = true;
     setHistLoading(true);
     api
-      .icpQueries(histPage, histPageSize, histResult)
+      .icpQueries(histPage, histPageSize, histResult, histSearch)
       .then((r) => {
         if (!alive) return;
         setHistItems(r.items);
@@ -132,7 +134,7 @@ export default function ICPQueryPage() {
     return () => {
       alive = false;
     };
-  }, [histPage, histPageSize, histVersion, histResult]);
+  }, [histPage, histPageSize, histVersion, histResult, histSearch]);
 
   // 任务面板：页面上直接看到「这家企业有没有在跑的任务」，不必再切去任务页找。
   // 15 秒轮询一次，跑动中的状态与漏洞数是活的。
@@ -304,7 +306,7 @@ export default function ICPQueryPage() {
   // 不受本页内存 rows 影响，刷新后照样能导。
   const exportHistory = () => {
     const a = document.createElement("a");
-    a.href = `/api/icp/export?result=${histResult === "all" ? "" : histResult}`;
+    a.href = `/api/icp/export?result=${histResult === "all" ? "" : histResult}${histSearch ? `&search=${encodeURIComponent(histSearch)}` : ""}`;
     a.click();
   };
 
@@ -568,6 +570,12 @@ export default function ICPQueryPage() {
         <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
           <div className="flex items-center gap-2">
             <div className="font-medium text-sm">历史查询（共 {histTotal} 家）</div>
+            <Input
+              value={histSearch}
+              onChange={(e) => { setHistSearch(e.target.value); setHistPage(1); }}
+              placeholder="搜企业名 / 域名"
+              className="h-7 w-40"
+            />
             <Select
               value={histResult}
               onValueChange={(v) => {

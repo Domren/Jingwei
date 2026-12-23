@@ -129,11 +129,20 @@ func (d *DB) GetSubdomainTask(id int64) (*SubdomainTask, error) {
 	return oneSubdomainTask(d.QueryRow(`SELECT `+subdomainTaskCols+` FROM subdomain_tasks WHERE id=$1`, id))
 }
 
-func (d *DB) ListSubdomainTasks(limit int) ([]*SubdomainTask, error) {
+func (d *DB) ListSubdomainTasks(limit int, search string) ([]*SubdomainTask, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := d.Query(`SELECT `+subdomainTaskCols+` FROM subdomain_tasks ORDER BY id DESC LIMIT $1`, limit)
+	args := []any{limit}
+	where := ""
+	if s := strings.TrimSpace(search); s != "" {
+		// 支持按目标域名、任务名、以及结果里的子域名/IP 搜（IP 来自 subdomain_results.ips）。
+		where = " WHERE targets::text ILIKE $2 OR name ILIKE $2" +
+			" OR EXISTS (SELECT 1 FROM subdomain_results r WHERE r.task_id = subdomain_tasks.id" +
+			" AND (r.name ILIKE $2 OR r.ips::text ILIKE $2))"
+		args = append(args, "%"+s+"%")
+	}
+	rows, err := d.Query(`SELECT `+subdomainTaskCols+` FROM subdomain_tasks`+where+` ORDER BY id DESC LIMIT $1`, args...)
 	if err != nil {
 		return nil, err
 	}
