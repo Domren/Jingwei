@@ -205,8 +205,52 @@ func LogicProbe(ctx context.Context, endpoints []LogicEndpoint, opts LogicOption
 		}(e)
 	}
 	wg.Wait()
+
+	// 按 origin 做敏感信息泄露扫描（敏感文件 / API 文档 / 账号枚举），每站点一次。
+	origins := map[string]bool{}
+	loginURLs := map[string]bool{}
+	for _, e := range clean {
+		if o := probeOriginOf(e.URL); o != "" {
+			origins[o] = true
+		}
+		if logicAuthPath.MatchString(e.URL) {
+			loginURLs[e.URL] = true
+		}
+	}
+	for o := range origins {
+		if ctx.Err() != nil {
+			break
+		}
+		sf := ProbeSensitiveFiles(ctx, client, o, opts)
+		ad := ProbeAPIDocs(ctx, client, o, opts)
+		mu.Lock()
+		findings = append(findings, sf...)
+		findings = append(findings, ad...)
+		mu.Unlock()
+	}
+	// 账号枚举：对登录端点做错误差分
+	for lu := range loginURLs {
+		if ctx.Err() != nil {
+			break
+		}
+		if f, ok := ProbeUserEnum(ctx, client, lu, opts); ok {
+			mu.Lock()
+			findings = append(findings, f)
+			mu.Unlock()
+		}
+	}
+
 	logf("逻辑漏洞：探测完成，证明存在 %d 条逻辑漏洞", len(findings))
 	return findings
+}
+
+// probeOriginOf 取 URL 的 scheme://host:port。
+func probeOriginOf(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // probeLogicEndpoint 对单个端点跑各类逻辑探测。
@@ -255,7 +299,80 @@ func probeLogicEndpoint(ctx context.Context, client *DeepClient, ep LogicEndpoin
 			out = append(out, f)
 		}
 	}
+
+	// 6) 敏感信息泄露：调试页/报错堆栈/phpinfo/源码（对基线响应判定）。
+	if reason, ok := DetectInfoLeak(base); ok {
+		out = append(out, LogicFinding{
+			Kind: LogicInfoLeak, URL: ep.URL, Method: method,
+			Title: "敏感信息泄露", Detail: reason,
+			Severity: "medium", StatusCode: base.StatusCode,
+			Request: formatLogicRequest(baseReq), Response: formatLogicResponse(base),
+		})
+	}
+
+	// 7) 凭据明文泄露 → 登录接管链。
+	if field, val, ok := DetectCredLeak(base); ok {
+		out = append(out, LogicFinding{
+			Kind: LogicCredLeak, URL: ep.URL, Method: method,
+			Title: "凭据明文泄露", Detail: "接口明文回显 " + field + " 字段（值 " + maskSecret(val) + "），泄露可复用凭据。",
+			Severity: "high", StatusCode: base.StatusCode,
+			Request: formatLogicRequest(baseReq), Response: formatLogicResponse(base),
+		})
+		// 用泄露凭据尝试登录接管（只取会话，不做破坏操作）
+		username := extractUsername(base.Body)
+		if username != "" {
+			for _, loginURL := range logicLoginCandidates(ep.URL) {
+				if f, ok := ProbeCredLogin(ctx, client, loginURL, username, val, opts); ok {
+					out = append(out, f)
+					break
+				}
+			}
+		}
+	}
+
+	// 8) 验证码缺陷：验证码答案明文下发（对验证码类端点）。
+	if regexp.MustCompile(`(?i)(captcha|verifycode|imagecode|checkcode|validatecode|yzm|验证码)`).MatchString(ep.URL) {
+		if reason, ok := DetectCaptchaWeak(base); ok {
+			out = append(out, LogicFinding{
+				Kind: LogicCaptchaWeak, URL: ep.URL, Method: method,
+				Title: "验证码缺陷", Detail: reason,
+				Severity: "medium", StatusCode: base.StatusCode,
+				Request: formatLogicRequest(baseReq), Response: formatLogicResponse(base),
+			})
+		}
+	}
+
+	// 9) 硬编码密钥：JS/文本响应里的云凭据/私钥/API Key。
+	if secret, ok := DetectHardcodedSecret(base.Body); ok {
+		out = append(out, LogicFinding{
+			Kind: LogicHardcodedSecret, URL: ep.URL, Method: method,
+			Title: "硬编码密钥/凭据", Detail: "响应/JS 中发现硬编码 " + secret + "，可被直接利用。",
+			Severity: "high", StatusCode: base.StatusCode,
+			Request: formatLogicRequest(baseReq), Response: formatLogicResponse(base),
+		})
+	}
 	return out
+}
+
+// extractUsername 从响应里提取用户名字段（用于凭据登录链）。
+func extractUsername(body string) string {
+	m := regexp.MustCompile(`(?i)"(username|user_name|userName|account|login|user|admin_name|name)"\s*:\s*"([^"]{2,40})"`).FindStringSubmatch(body)
+	if m != nil {
+		return m[2]
+	}
+	return ""
+}
+
+// logicLoginCandidates 由端点 URL 推导常见登录入口（凭据登录链用）。
+func logicLoginCandidates(rawURL string) []string {
+	o := probeOriginOf(rawURL)
+	if o == "" {
+		return nil
+	}
+	return []string{
+		o + "/login", o + "/admin/login", o + "/api/login",
+		o + "/admin/loginvalidate.php", o + "/api/auth/login", o + "/user/login",
+	}
 }
 
 // looksLikeData 判断响应是否回显了受保护数据（而非登录页/拒绝页/前端脚手架）。
@@ -267,7 +384,7 @@ func looksLikeData(resp DeepResponse) bool {
 	if isFrontendHTML(resp) {
 		return false
 	}
-	body := resp.Body
+	body := decodeUnicode(resp.Body)
 	if logicLoginMarkers.MatchString(body) && !logicDataMarkers.MatchString(body) {
 		return false
 	}
@@ -299,7 +416,8 @@ func looksLikeLoginOrDeny(resp DeepResponse) bool {
 			return true
 		}
 	}
-	return logicLoginMarkers.MatchString(resp.Body) && !logicDataMarkers.MatchString(resp.Body)
+	body := decodeUnicode(resp.Body)
+	return logicLoginMarkers.MatchString(body) && !logicDataMarkers.MatchString(body)
 }
 
 func probeUnauthorized(ctx context.Context, client *DeepClient, ep LogicEndpoint, method string, base DeepResponse, opts LogicOptions) (LogicFinding, bool) {

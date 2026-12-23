@@ -28,6 +28,10 @@ const (
 )
 
 // runLogicVulnBaseline 收集 Web 接口（含 JS 提取）并排队逻辑漏洞专项任务，返回任务数。
+//
+// 与资产指纹/POC 匹配完全无关：输入 services/apps 来自资产测绘阶段（Discover+AppDiscover），
+// 只要是探测到的 Web 系统就纳入，不依赖任何指纹命中或 POC 模板匹配。逻辑漏洞（未授权/越权/
+// 凭据泄露/信息泄露等）是业务层缺陷，指纹库认不认出这个 CMS 都不影响检测。
 func (r *scanRun) runLogicVulnBaseline(services []scanner.WebService, apps []scanner.AppSystem, summary map[string]any) int {
 	if r.s.deepMgr == nil {
 		r.logf("logic", "深度任务执行器不可用，跳过逻辑漏洞基线")
@@ -81,6 +85,8 @@ func (r *scanRun) runLogicVulnBaseline(services []scanner.WebService, apps []sca
 				for _, ep := range scanner.ExtractJSEndpoints(resp.Body, origin) {
 					endpoints = append(endpoints, scanner.LogicEndpoint{URL: ep, Method: "GET", Source: "js"})
 				}
+				// JS 文件本身也作为端点，供硬编码密钥检测
+				endpoints = append(endpoints, scanner.LogicEndpoint{URL: jsURL, Method: "GET", Source: "js"})
 			}
 		}
 	}

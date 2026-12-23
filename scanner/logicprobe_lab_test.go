@@ -75,6 +75,15 @@ func TestLogicProbeLab(t *testing.T) {
 	// 未授权令牌/任意用户登录：/login 无凭据即发会话
 	endpoints = append(endpoints, LogicEndpoint{URL: base + "/login", Method: "GET", Source: "lab"})
 
+	// 综合场景（参考云端真实发现）
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/mall/api/admin/users", Method: "GET", Source: "lab"}) // 凭据明文泄露→登录链
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/debug/trace", Method: "GET", Source: "lab"})           // 调试信息泄露
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/phpinfo.php", Method: "GET", Source: "lab"})           // phpinfo
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/static/config.js", Method: "GET", Source: "lab"})      // 硬编码密钥
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/captcha.php", Method: "GET", Source: "lab"})           // 验证码缺陷
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/auth/login", Method: "POST", Source: "lab"})       // 账号枚举
+	// 敏感文件 / API 文档由 LogicProbe 按 origin 自动扫描（.git/.env/backup.sql/v2/api-docs）
+
 	findings := LogicProbe(context.Background(), endpoints, LogicOptions{
 		Timeout: 10 * time.Second, MaxEndpoints: 200, Concurrency: 6,
 		LowPrivCookie: lowpriv, AllowUpload: true,
@@ -87,7 +96,11 @@ func TestLogicProbeLab(t *testing.T) {
 	}
 	t.Logf("检出逻辑漏洞统计：%v（共 %d 条）", kinds, len(findings))
 
-	for _, want := range []string{LogicUnauthorized, LogicIDOR, LogicVertical, LogicAuthBypass, LogicUpload, LogicBrokenAuth} {
+	for _, want := range []string{
+		LogicUnauthorized, LogicIDOR, LogicVertical, LogicAuthBypass, LogicUpload, LogicBrokenAuth,
+		LogicCredLeak, LogicCredLogin, LogicInfoLeak, LogicSensitiveFile, LogicHardcodedSecret,
+		LogicAPIDocs, LogicUserEnum, LogicCaptchaWeak,
+	} {
 		if kinds[want] == 0 {
 			t.Errorf("未能检出 %s 类逻辑漏洞", want)
 		}
