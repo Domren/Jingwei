@@ -161,3 +161,39 @@ func TestLogicSafeMethod(t *testing.T) {
 		}
 	}
 }
+
+// TestLogicProbeNoFalsePositiveOnHTMLPage 前端 HTML 首页（JS 描述含「用户信息」）不应误判未授权。
+func TestLogicProbeNoFalsePositiveOnHTMLPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write([]byte(`<!DOCTYPE html><html><body><h1>电商系统</h1><script>
+		  const endpoints=[{path:"/user/info",desc:"用户信息"},{path:"/order/list",desc:"订单列表"}];
+		</script></body></html>`))
+	}))
+	defer srv.Close()
+	fs := LogicProbe(context.Background(), []LogicEndpoint{
+		{URL: srv.URL + "/mall/", Method: "GET"},
+	}, LogicOptions{Timeout: 5 * time.Second})
+	for _, f := range fs {
+		if f.Kind == LogicUnauthorized {
+			t.Fatalf("前端 HTML 首页不应判未授权访问：%+v", f)
+		}
+	}
+}
+
+// TestLogicProbeNoFalsePositiveOnLoginEndpoint 登录接口（公开、返回 username）不应误判未授权。
+func TestLogicProbeNoFalsePositiveOnLoginEndpoint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"ok":true,"id":1,"username":"alice","role":"user"}`))
+	}))
+	defer srv.Close()
+	fs := LogicProbe(context.Background(), []LogicEndpoint{
+		{URL: srv.URL + "/login", Method: "GET"},
+	}, LogicOptions{Timeout: 5 * time.Second})
+	for _, f := range fs {
+		if f.Kind == LogicUnauthorized {
+			t.Fatalf("登录接口不应判未授权访问：%+v", f)
+		}
+	}
+}

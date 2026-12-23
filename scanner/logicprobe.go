@@ -90,10 +90,15 @@ type LogicFinding struct {
 }
 
 // 受保护数据回显特征：拿到这些才算「访问到了数据」，而不是登录页/403 页。
-var logicDataMarkers = regexp.MustCompile(`(?i)("(id|user|userId|username|name|email|phone|mobile|token|account|password|order|orderId|amount|balance|realname|身份证|手机号)"\s*:|<table|数据列表|用户信息|用户列表|订单列表|订单信息|余额|个人信息|会员信息|管理后台|后台管理)`)
+// 只用结构化特征（JSON 字段键、数据表格、明确的数据列表），不用「用户信息/管理后台」
+// 这类裸词——它们会命中前端页面的导航/JS 描述文案，把 HTML 脚手架误判成数据泄露。
+var logicDataMarkers = regexp.MustCompile(`(?i)("(id|user|userId|username|name|email|phone|mobile|token|account|password|order|orderId|amount|balance|realname|身份证|手机号)"\s*:|<table|数据列表|用户列表|订单列表|订单信息|会员列表)`)
 
 // 登录页/拒绝页特征：命中这些说明没拿到数据，不能判未授权。
 var logicLoginMarkers = regexp.MustCompile(`(?i)(login|signin|sign-in|登录|登陆|用户名|密码|password|<form[^>]+login|access denied|forbidden|未授权|请先登录|会话失效|token (expired|invalid)|unauthorized)`)
+
+// 认证类端点：本就公开（登录/注册/发令牌），不算未授权访问漏洞。
+var logicAuthPath = regexp.MustCompile(`(?i)(/login|/signin|/sign-in|/register|/signup|/auth|/oauth|/sso|/token|/captcha|/verify-code|/send-code|/logout|登录|注册|验证码)`)
 
 // 写端点/高危动作：命中即整条跳过，绝不发包（delete/remove 等内置拦截）。
 var logicDangerousPath = regexp.MustCompile(`(?i)(delete|remove|drop|destroy|clear|wipe|flush|purge|truncate|reset|shutdown|reboot|exec|cmd|command|eval|install|uninstall|format|kill|terminate|erase|del\b|rm\b|批量删除|清空|销毁|重置)`)
@@ -244,9 +249,13 @@ func probeLogicEndpoint(ctx context.Context, client *DeepClient, ep LogicEndpoin
 	return out
 }
 
-// looksLikeData 判断响应是否回显了受保护数据（而非登录页/拒绝页）。
+// looksLikeData 判断响应是否回显了受保护数据（而非登录页/拒绝页/前端脚手架）。
 func looksLikeData(resp DeepResponse) bool {
 	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	// 前端 HTML 页面（带脚本、无数据表格）不是数据接口，排除以免把首页误判成泄露。
+	if isFrontendHTML(resp) {
 		return false
 	}
 	body := resp.Body
@@ -254,6 +263,20 @@ func looksLikeData(resp DeepResponse) bool {
 		return false
 	}
 	return logicDataMarkers.MatchString(body)
+}
+
+// isFrontendHTML 判断响应是否是前端 HTML 页面（含 <html>/<!DOCTYPE 且有 <script>、无 <table>）。
+// 这类页面是应用脚手架，其 JS 描述文案里的「用户信息」等词不构成数据泄露证据。
+func isFrontendHTML(resp DeepResponse) bool {
+	ct := strings.ToLower(resp.Headers.Get("Content-Type"))
+	body := resp.Body
+	lower := strings.ToLower(body)
+	isHTML := strings.Contains(ct, "text/html") || strings.HasPrefix(strings.TrimSpace(lower), "<!doctype html") || strings.Contains(lower, "<html")
+	if !isHTML {
+		return false
+	}
+	// 有数据表格的 HTML 仍可能是数据泄露，保留；纯脚手架（有脚本无表格）排除。
+	return strings.Contains(lower, "<script") && !strings.Contains(lower, "<table")
 }
 
 // looksLikeLoginOrDeny 判断响应是否是登录页/拒绝页（说明端点受保护）。
@@ -271,6 +294,10 @@ func looksLikeLoginOrDeny(resp DeepResponse) bool {
 }
 
 func probeUnauthorized(ctx context.Context, client *DeepClient, ep LogicEndpoint, method string, base DeepResponse, opts LogicOptions) (LogicFinding, bool) {
+	// 认证类端点（登录/注册/发令牌）本就公开，不算未授权访问。
+	if logicAuthPath.MatchString(ep.URL) {
+		return LogicFinding{}, false
+	}
 	// 无凭据请求
 	req := DeepRequest{Method: method, URL: ep.URL, Timeout: opts.Timeout}
 	resp := client.Do(ctx, req)

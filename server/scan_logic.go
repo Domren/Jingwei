@@ -64,14 +64,23 @@ func (r *scanRun) runLogicVulnBaseline(services []scanner.WebService, apps []sca
 				endpoints = append(endpoints, scanner.LogicEndpoint{URL: u.URL, Method: "GET", Source: u.Source})
 			}
 		}
-		// 拼接感知：抓页面引用的 JS 文件，还原 baseURL + 相对路径 / 字符串拼接的接口。
-		for _, jsURL := range logicCollectJSURLs(r.ctx, client, svc.URL) {
-			resp := client.Do(r.ctx, scanner.DeepRequest{Method: "GET", URL: jsURL, Timeout: 10 * time.Second})
-			if resp.Error != "" || resp.Body == "" {
-				continue
-			}
-			for _, ep := range scanner.ExtractJSEndpoints(resp.Body, probeOrigin(svc.URL)) {
+		// 拼接感知：抓页面 HTML（含内联 JS）与外部 JS 文件，还原 baseURL + 相对路径 / 字符串拼接的接口。
+		origin := probeOrigin(svc.URL)
+		pageResp := client.Do(r.ctx, scanner.DeepRequest{Method: "GET", URL: svc.URL, Timeout: 10 * time.Second})
+		if pageResp.Error == "" && pageResp.Body != "" {
+			// 内联 JS：直接对页面 HTML 跑拼接提取
+			for _, ep := range scanner.ExtractJSEndpoints(pageResp.Body, origin) {
 				endpoints = append(endpoints, scanner.LogicEndpoint{URL: ep, Method: "GET", Source: "js"})
+			}
+			// 外部 JS：从页面提取 <script src> 再逐个抓取
+			for _, jsURL := range logicScriptURLsFromBody(pageResp.Body, svc.URL) {
+				resp := client.Do(r.ctx, scanner.DeepRequest{Method: "GET", URL: jsURL, Timeout: 10 * time.Second})
+				if resp.Error != "" || resp.Body == "" {
+					continue
+				}
+				for _, ep := range scanner.ExtractJSEndpoints(resp.Body, origin) {
+					endpoints = append(endpoints, scanner.LogicEndpoint{URL: ep, Method: "GET", Source: "js"})
+				}
 			}
 		}
 	}
@@ -197,12 +206,8 @@ func logicSeedEndpoints(services []scanner.WebService, apps []scanner.AppSystem)
 
 var logicScriptSrc = regexp.MustCompile(`(?i)<script[^>]+src\s*=\s*["']([^"']+)["']`)
 
-// logicCollectJSURLs 抓页面 HTML，提取同源 <script src> 的 JS 文件 URL（最多 25 个）。
-func logicCollectJSURLs(ctx context.Context, client *scanner.DeepClient, pageURL string) []string {
-	resp := client.Do(ctx, scanner.DeepRequest{Method: "GET", URL: pageURL, Timeout: 10 * time.Second})
-	if resp.Error != "" || resp.Body == "" {
-		return nil
-	}
+// logicScriptURLsFromBody 从页面 HTML 提取同源 <script src> 的 JS 文件 URL（最多 25 个）。
+func logicScriptURLsFromBody(body, pageURL string) []string {
 	origin := probeOrigin(pageURL)
 	pu, err := url.Parse(pageURL)
 	if err != nil {
@@ -210,7 +215,7 @@ func logicCollectJSURLs(ctx context.Context, client *scanner.DeepClient, pageURL
 	}
 	seen := map[string]bool{}
 	out := []string{}
-	for _, m := range logicScriptSrc.FindAllStringSubmatch(resp.Body, -1) {
+	for _, m := range logicScriptSrc.FindAllStringSubmatch(body, -1) {
 		src := strings.TrimSpace(m[1])
 		if src == "" || strings.HasPrefix(src, "data:") {
 			continue
