@@ -356,8 +356,8 @@ func expandCIDR(cidr string) ([]string, error) {
 		return nil, err
 	}
 	ones, bits := ipnet.Mask.Size()
-	if bits != 32 || ones < 24 {
-		return nil, fmt.Errorf("CIDR 最多支持 /24: %s", cidr)
+	if bits != 32 || ones < 16 {
+		return nil, fmt.Errorf("CIDR 最多支持 /16（单段 ≤65536 地址）: %s", cidr)
 	}
 	base := ipnet.IP.To4()
 	if base == nil {

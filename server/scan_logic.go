@@ -1,0 +1,242 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Domren/jingwei/db"
+	"github.com/Domren/jingwei/scanner"
+)
+
+// 逻辑漏洞检测固定基线：默认内置在自动化漏扫的收尾阶段（postProcess），与 SQL/XSS
+// 注入基线并列。资产测绘完成后，自动读取 JS 文件、拼接 Web 接口，按站点分组排队
+// logic_probe 专项任务，做未授权访问/水平越权/垂直越权/认证绕过/未授权上传的全自动判定。
+//
+// 安全闸在 scanner.LogicProbe 层硬约束：只读方法、跳过 delete/remove 等写端点、
+// 上传仅无害 .txt 标记。这里只负责端点收集、分组与排队。
+
+const (
+	maxLogicProbeHosts   = 6   // 最多探测的站点数
+	maxLogicPointsPerHost = 120 // 每站点端点上限
+	logicJSExtractHosts  = 4   // 做 JS 深入提取的站点数
+	logicBudgetSec       = 600 // 每个 logic_probe 任务的墙钟预算
+)
+
+// runLogicVulnBaseline 收集 Web 接口（含 JS 提取）并排队逻辑漏洞专项任务，返回任务数。
+func (r *scanRun) runLogicVulnBaseline(services []scanner.WebService, apps []scanner.AppSystem, summary map[string]any) int {
+	if r.s.deepMgr == nil {
+		r.logf("logic", "深度任务执行器不可用，跳过逻辑漏洞基线")
+		return 0
+	}
+	// 1) 资产测绘已发现的系统/服务作为种子端点。
+	endpoints := logicSeedEndpoints(services, apps)
+
+	// 2) 自动读取 JS 文件、拼接 Web 接口（对前几个 Web 服务做深入提取）。
+	client := scanner.NewDeepClientWithProxy(10*time.Second, r.task.Proxy)
+	fetch := func(ctx context.Context, rawURL string) (int, []byte, error) {
+		resp := client.Do(ctx, scanner.DeepRequest{Method: "GET", URL: rawURL, Timeout: 10 * time.Second})
+		if resp.Error != "" {
+			return resp.StatusCode, nil, fmt.Errorf("%s", resp.Error)
+		}
+		return resp.StatusCode, []byte(resp.Body), nil
+	}
+	jsHosts := 0
+	for _, svc := range services {
+		if jsHosts >= logicJSExtractHosts || r.ctx.Err() != nil {
+			break
+		}
+		if svc.URL == "" {
+			continue
+		}
+		jsHosts++
+		extracted := scanner.FindURLs(r.ctx, svc.URL, scanner.URLFinderOptions{
+			Deep: true, MaxDepth: 2, MaxPages: 20, MaxJSFiles: 25, MaxResults: 300,
+			SameHost: true, Fetch: fetch,
+			Logf: func(format string, args ...any) { r.logf("logic", format, args...) },
+		})
+		for _, u := range extracted {
+			if u.Kind == "api" || u.Kind == "page" {
+				endpoints = append(endpoints, scanner.LogicEndpoint{URL: u.URL, Method: "GET", Source: u.Source})
+			}
+		}
+		// 拼接感知：抓页面引用的 JS 文件，还原 baseURL + 相对路径 / 字符串拼接的接口。
+		for _, jsURL := range logicCollectJSURLs(r.ctx, client, svc.URL) {
+			resp := client.Do(r.ctx, scanner.DeepRequest{Method: "GET", URL: jsURL, Timeout: 10 * time.Second})
+			if resp.Error != "" || resp.Body == "" {
+				continue
+			}
+			for _, ep := range scanner.ExtractJSEndpoints(resp.Body, probeOrigin(svc.URL)) {
+				endpoints = append(endpoints, scanner.LogicEndpoint{URL: ep, Method: "GET", Source: "js"})
+			}
+		}
+	}
+
+	// 3) 按 origin 分组、去重、安全过滤、截断。
+	byOrigin := map[string][]scanner.LogicEndpoint{}
+	seen := map[string]bool{}
+	for _, e := range endpoints {
+		e.URL = strings.TrimSpace(e.URL)
+		origin := probeOrigin(e.URL)
+		if origin == "" {
+			continue
+		}
+		u, err := url.Parse(e.URL)
+		if err != nil {
+			continue
+		}
+		// 跳过写端点（与 scanner 层一致，提前在排队前过滤）
+		if scanner.LogicPathDangerous(e.URL) {
+			continue
+		}
+		key := strings.ToUpper(e.Method) + " " + u.Path
+		if seen[origin+"|"+key] {
+			continue
+		}
+		seen[origin+"|"+key] = true
+		if e.Method == "" {
+			e.Method = "GET"
+		}
+		byOrigin[origin] = append(byOrigin[origin], e)
+	}
+	if len(byOrigin) == 0 {
+		summary["logic_endpoints"] = 0
+		return 0
+	}
+
+	// 4) 按端点数排序，保留前 N 个站点。
+	type og struct {
+		origin string
+		pts    []scanner.LogicEndpoint
+	}
+	ranked := make([]og, 0, len(byOrigin))
+	for o, pts := range byOrigin {
+		if len(pts) > maxLogicPointsPerHost {
+			pts = pts[:maxLogicPointsPerHost]
+		}
+		ranked = append(ranked, og{origin: o, pts: pts})
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if len(ranked[i].pts) != len(ranked[j].pts) {
+			return len(ranked[i].pts) > len(ranked[j].pts)
+		}
+		return ranked[i].origin < ranked[j].origin
+	})
+	if len(ranked) > maxLogicProbeHosts {
+		ranked = ranked[:maxLogicProbeHosts]
+	}
+
+	// 5) 每站点排一个 logic_probe 任务。
+	scanID := r.task.ID
+	tasks, totalPts := 0, 0
+	for _, g := range ranked {
+		if r.ctx.Err() != nil {
+			break
+		}
+		points := make([]map[string]any, 0, len(g.pts))
+		for _, p := range g.pts {
+			points = append(points, map[string]any{
+				"url": p.URL, "method": p.Method, "params": p.Params,
+				"cookie": p.Cookie, "source": p.Source,
+			})
+		}
+		params := map[string]any{
+			"points":       points,
+			"max_points":   len(points),
+			"wall_seconds": logicBudgetSec,
+			"concurrency":  6,
+			"allow_upload": true,
+			"source":       "baseline",
+			"proxy":        r.task.Proxy,
+			"write_finding": r.task.CreateFindings,
+		}
+		task, err := r.pg.CreateDeepTask(db.DeepTaskInput{
+			Name:       "逻辑漏洞专项探测 · " + g.origin,
+			Kind:       db.DeepTaskLogicProbe,
+			Target:     g.origin,
+			Params:     params,
+			ScanTaskID: &scanID,
+			AutoRun:    true,
+		})
+		if err != nil {
+			r.logf("logic", "创建逻辑漏洞任务失败 %s: %v", g.origin, err)
+			continue
+		}
+		tasks++
+		totalPts += len(points)
+		r.logf("logic", "逻辑漏洞基线：%s 排队 %d 个端点（任务 #%d）", g.origin, len(points), task.ID)
+	}
+	summary["logic_endpoints"] = totalPts
+	summary["logic_tasks"] = tasks
+	if tasks > 0 {
+		r.s.deepMgr.wakeup()
+	}
+	r.logf("logic", "逻辑漏洞基线排队完成：%d 个站点、%d 个端点、%d 个专项任务", len(ranked), totalPts, tasks)
+	return tasks
+}
+
+// logicSeedEndpoints 把资产测绘发现的服务与系统转成逻辑探测端点。
+func logicSeedEndpoints(services []scanner.WebService, apps []scanner.AppSystem) []scanner.LogicEndpoint {
+	out := []scanner.LogicEndpoint{}
+	for _, svc := range services {
+		if svc.URL != "" {
+			out = append(out, scanner.LogicEndpoint{URL: svc.URL, Method: "GET", Source: "service"})
+		}
+	}
+	for _, app := range apps {
+		if app.URL != "" {
+			out = append(out, scanner.LogicEndpoint{URL: app.URL, Method: "GET", Source: app.Source})
+		}
+	}
+	return out
+}
+
+var logicScriptSrc = regexp.MustCompile(`(?i)<script[^>]+src\s*=\s*["']([^"']+)["']`)
+
+// logicCollectJSURLs 抓页面 HTML，提取同源 <script src> 的 JS 文件 URL（最多 25 个）。
+func logicCollectJSURLs(ctx context.Context, client *scanner.DeepClient, pageURL string) []string {
+	resp := client.Do(ctx, scanner.DeepRequest{Method: "GET", URL: pageURL, Timeout: 10 * time.Second})
+	if resp.Error != "" || resp.Body == "" {
+		return nil
+	}
+	origin := probeOrigin(pageURL)
+	pu, err := url.Parse(pageURL)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := []string{}
+	for _, m := range logicScriptSrc.FindAllStringSubmatch(resp.Body, -1) {
+		src := strings.TrimSpace(m[1])
+		if src == "" || strings.HasPrefix(src, "data:") {
+			continue
+		}
+		var abs string
+		if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
+			abs = src
+		} else if strings.HasPrefix(src, "//") {
+			abs = pu.Scheme + ":" + src
+		} else if strings.HasPrefix(src, "/") {
+			abs = origin + src
+		} else {
+			abs = origin + "/" + src
+		}
+		au, err := url.Parse(abs)
+		if err != nil || au.Host != pu.Host {
+			continue // 只抓同源 JS，不引第三方 CDN
+		}
+		if seen[abs] {
+			continue
+		}
+		seen[abs] = true
+		out = append(out, abs)
+		if len(out) >= 25 {
+			break
+		}
+	}
+	return out
+}

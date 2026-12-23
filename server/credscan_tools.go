@@ -67,9 +67,6 @@ func (s *Server) toolCredscanStart() actool.CoreTool {
 			if len(targets) == 0 {
 				return actool.Errorf("至少需要一个目标"), nil
 			}
-			if len(targets) > credMaxTargets {
-				return actool.Errorf(fmt.Sprintf("目标过多（%d），单次最多 %d 个", len(targets), credMaxTargets)), nil
-			}
 			if len(a.Protocols) == 0 {
 				return actool.Errorf("至少指定一个协议"), nil
 			}

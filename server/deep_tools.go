@@ -25,6 +25,7 @@ func (s *Server) deepTools() []actool.CoreTool {
 		s.toolExploitVulnerability(),
 		s.toolVerifySQLI(),
 		s.toolVerifyXSS(),
+		s.toolVerifyLogic(),
 		s.toolWAFBypass(),
 		s.toolVerifyRCE(),
 		s.toolInjectWebshell(),
@@ -60,6 +61,11 @@ type deepToolInput struct {
 	RateLimit  int               `json:"rate_limit"`
 	Stored     bool              `json:"stored"`
 	StoredURL  string            `json:"stored_url"`
+	// 逻辑漏洞探测参数
+	LowPrivCookie  string `json:"low_priv_cookie"`
+	HighPrivCookie string `json:"high_priv_cookie"`
+	AllowUpload    *bool  `json:"allow_upload"`
+	Concurrency    int    `json:"concurrency"`
 	Points     []struct {
 		URL        string   `json:"url"`
 		Method     string   `json:"method"`
@@ -180,6 +186,30 @@ func (s *Server) toolVerifyXSS() actool.CoreTool {
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			return s.runDeepTool(ctx, in, db.DeepTaskXSSProbe)
+		})
+}
+
+// toolVerifyLogic 暴露确定性逻辑漏洞探测：未授权访问/水平越权/垂直越权/认证绕过/未授权上传。
+// 与 AI 手工越权测试同一判定标准，但内置成不依赖 LLM 的固定基线。安全闸在 scanner 层硬约束：
+// 只读方法、跳过 delete/remove 等写端点、上传仅无害 .txt 标记，只证明存在性。
+func (s *Server) toolVerifyLogic() actool.CoreTool {
+	return wrTool("verify_logic",
+		"对已授权 Web 目标做逻辑漏洞专项探测（确定性、全自动、只证明存在性）：未授权访问（去凭据仍拿到受保护数据）、水平越权 IDOR（改 id 拿他人数据）、垂直越权（低权会话访问管理端点）、认证绕过（路径归一化变形）、未授权文件上传（仅上传无害 .txt 检测标记，绝不上传可执行载体）。传入接口 URL 列表或 points；登录站点传 cookie，垂直越权另传 low_priv_cookie。内置高危拦截：DELETE/PUT/PATCH 与 delete/remove/drop/destroy 等写端点一律跳过，一个包都不发。",
+		objSchema(map[string]any{
+			"urls":            strArrayParam("待测接口完整 URL 列表，例如 http://host/api/user/info"),
+			"points":          probePointSchema(),
+			"target":          strParam("任务归属目标 URL（可选，默认取第一个接口）"),
+			"cookie":          strParam("会话 Cookie（登录站点必填，用于越权对照）"),
+			"low_priv_cookie": strParam("低权限会话 Cookie（垂直越权用，可选）"),
+			"high_priv_cookie": strParam("高权限会话 Cookie（对照基线用，可选）"),
+			"allow_upload":    map[string]any{"type": "boolean", "description": "是否做未授权上传探测（仅无害 .txt），默认 true"},
+			"max_points":      intArgSchema("最多探测的接口数，默认 200"),
+			"concurrency":     intArgSchema("并发 1-16，默认 6"),
+			"wait_seconds":    intArgSchema("等待任务完成的秒数，默认 300，最大 600"),
+			"queue_only":      map[string]any{"type": "boolean", "description": "true=只排队不等结果（默认省略=等待）"},
+		}),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			return s.runDeepTool(ctx, in, db.DeepTaskLogicProbe)
 		})
 }
 
@@ -591,6 +621,44 @@ func (s *Server) runDeepTool(ctx context.Context, in json.RawMessage, kind strin
 			if u := strings.TrimSpace(a.StoredURL); u != "" {
 				params["stored_url"] = u
 			}
+		}
+	case db.DeepTaskLogicProbe:
+		if a.WaitSeconds <= 0 {
+			wait = 300
+		}
+		pts := a.probePoints()
+		if target == "" && len(pts) > 0 {
+			target = stringFromMap(pts[0], "url")
+		}
+		if target == "" {
+			return actool.Errorf("请提供 urls、points 或 target"), nil
+		}
+		// 逐点带上会话 Cookie（越权对照需要）
+		if c := strings.TrimSpace(a.Cookie); c != "" {
+			for _, p := range pts {
+				p["cookie"] = c
+			}
+			params["cookie"] = c
+		}
+		if len(pts) > 0 {
+			params["points"] = pts
+		}
+		if c := strings.TrimSpace(a.LowPrivCookie); c != "" {
+			params["low_priv_cookie"] = c
+		}
+		if c := strings.TrimSpace(a.HighPrivCookie); c != "" {
+			params["high_priv_cookie"] = c
+		}
+		allowUpload := true
+		if a.AllowUpload != nil {
+			allowUpload = *a.AllowUpload
+		}
+		params["allow_upload"] = allowUpload
+		if n := clampToolInt(a.Concurrency, 1, 16); n > 0 {
+			params["concurrency"] = n
+		}
+		if n := clampToolInt(a.MaxPoint, 1, 200); n > 0 {
+			params["max_points"] = n
 		}
 	case db.DeepTaskWAFBypass:
 		if target == "" {

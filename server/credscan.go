@@ -24,24 +24,65 @@ import (
 // 执行器只做编排——端口决策、握手、六态判定都在 scanner 里，两边不各写一套。
 
 const (
-	credMaxTargets     = 100
+	// 目标数不设上限：没轮到名额的任务排队，由并发闸控制同时在跑的任务数。
 	credMaxBudgetSec   = 2 * 60 * 60
 	credMinBudgetSec   = 30
 	credDefaultBudget  = 600
 	credProgressPeriod = 2 * time.Second
 	credFlushBatch     = 50
+	// defaultCredConcurrency 是弱口令任务级默认并发（可在设置 credscan_concurrency_limit 调，1..32）。
+	defaultCredConcurrency = 8
+	settingCredConcurrency = "credscan_concurrency_limit"
 )
 
 type credManager struct {
 	s    *Server
 	wake chan struct{}
+	// parallelSem 是任务级并发总闸；active 计当前在跑任务数，按设置上限放行。
+	parallelSem chan struct{}
 
 	mu     sync.Mutex
 	cancel map[int64]context.CancelFunc
+	active int
 }
 
 func newCredManager(s *Server) *credManager {
-	return &credManager{s: s, wake: make(chan struct{}, 1), cancel: map[int64]context.CancelFunc{}}
+	return &credManager{
+		s: s, wake: make(chan struct{}, 1), parallelSem: make(chan struct{}, 32),
+		cancel: map[int64]context.CancelFunc{},
+	}
+}
+
+// credConcurrencyLimit 返回弱口令任务级并发上限（默认 8，设置可调 1..32）。
+func (m *credManager) credConcurrencyLimit() int {
+	limit := defaultCredConcurrency
+	if m == nil || m.s == nil || m.s.m == nil || m.s.m.pg == nil {
+		return limit
+	}
+	if v, ok, _ := m.s.m.pg.GetSetting(settingCredConcurrency); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 1 && n <= 32 {
+			limit = n
+		}
+	}
+	return limit
+}
+
+func (m *credManager) acquireSlot(limit int) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.active >= limit {
+		return false
+	}
+	m.active++
+	return true
+}
+
+func (m *credManager) releaseSlot() {
+	m.mu.Lock()
+	if m.active > 0 {
+		m.active--
+	}
+	m.mu.Unlock()
 }
 
 func (m *credManager) start(ctx context.Context) {
@@ -70,16 +111,37 @@ func (m *credManager) loop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		// 目标数不设上限：把队列里能认领的任务全部并发发出，同时最多 credConcurrencyLimit
+		// 个在跑，其余排队等名额。ClaimNextCredTask 用 FOR UPDATE SKIP LOCKED，并发安全。
 		for {
-			task, err := m.s.m.pg.ClaimNextCredTask()
-			if err != nil {
-				log.Printf("[credscan] claim queued task: %v", err)
+			claimed := 0
+			limit := m.credConcurrencyLimit()
+			for {
+				if !m.acquireSlot(limit) {
+					break
+				}
+				task, err := m.s.m.pg.ClaimNextCredTask()
+				if err != nil {
+					m.releaseSlot()
+					log.Printf("[credscan] claim queued task: %v", err)
+					break
+				}
+				if task == nil {
+					m.releaseSlot()
+					break
+				}
+				claimed++
+				m.parallelSem <- struct{}{}
+				go func(t *db.CredTask) {
+					defer func() { <-m.parallelSem }()
+					defer m.releaseSlot()
+					m.run(ctx, t)
+					m.wakeup() // 跑完腾出名额，唤醒调度认领下一个排队任务
+				}(task)
+			}
+			if claimed == 0 {
 				break
 			}
-			if task == nil {
-				break
-			}
-			m.run(ctx, task)
 		}
 		select {
 		case <-ctx.Done():
@@ -650,10 +712,6 @@ func (s *Server) createCredTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(targets) == 0 {
 		writeErr(w, 400, "至少需要一个目标")
-		return
-	}
-	if len(targets) > credMaxTargets {
-		writeErr(w, 400, fmt.Sprintf("目标过多（%d），单次最多 %d 个", len(targets), credMaxTargets))
 		return
 	}
 	if len(req.Protocols) == 0 {

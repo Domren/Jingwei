@@ -30,7 +30,6 @@ const (
 	// maxParallelScans 是扫描任务的并行上限：批量漏扫（上百个批次）靠它把总时长
 	// 从串行的几十小时压到几小时。每批内部仍有自己的探测/nuclei 并发，这里控制的是批次级。
 	maxParallelScans     = 8
-	maxScanTargets       = 100
 	maxScanPOCs          = 2000
 	maxAutoTemplates     = 1000
 	maxFullTemplates     = 10000
@@ -1007,6 +1006,8 @@ func (r *scanRun) postProcess(p scanPlan, summary map[string]any) error {
 	covered := r.autoExploit(hits, findingIDs, summary)
 	// 固定基线：SQL/XSS 参数位置由页面枚举得出，nuclei 有没有命中都要交给工具判定。
 	r.runInjectionBaseline(p.Services, p.Apps, summary, covered)
+	// 逻辑漏洞基线：自动读 JS、拼接接口，做未授权/越权/认证绕过/无害上传的全自动判定。
+	r.runLogicVulnBaseline(p.Services, p.Apps, summary)
 	if err := r.pg.SetScanPlanPhase(r.task.ID, scanPhaseDone); err != nil {
 		return fmt.Errorf("收尾阶段写回扫描计划失败: %w", err)
 	}
@@ -1444,7 +1445,7 @@ func cidrIPs(raw string) ([]string, error) {
 	out := []string{}
 	for cur := append(net.IP(nil), base...); ipnet.Contains(cur); incIP(cur) {
 		out = append(out, cur.String())
-		if len(out) > 256 {
+		if len(out) > 65536 {
 			break
 		}
 	}

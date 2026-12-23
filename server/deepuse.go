@@ -274,6 +274,8 @@ func (r *deepRun) execute() (status, stage, errMsg string, summary map[string]an
 		return r.runSQLiProbe(summary)
 	case db.DeepTaskXSSProbe:
 		return r.runXSSProbe(summary)
+	case db.DeepTaskLogicProbe:
+		return r.runLogicProbe(summary)
 	case db.DeepTaskRCE:
 		return r.runVerifyRCE(summary)
 	default:

@@ -1124,7 +1124,7 @@ export default function ScansPage() {
                 className="min-h-24 font-mono text-xs"
               />
               <p className="text-xs text-muted-foreground">
-                支持 IPv4、CIDR（最大 /24）、域名和 http/https URL；单任务最多 256 个 IP。
+                支持 IPv4、CIDR、域名和 http/https URL；目标数量不设上限，按并发调度排队执行。
               </p>
             </div>
 
