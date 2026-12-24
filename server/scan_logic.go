@@ -42,10 +42,36 @@ func (r *scanRun) runLogicVulnBaseline(services []scanner.WebService, apps []sca
 
 	// 2) 自动读取 JS 文件、拼接 Web 接口（对前几个 Web 服务做深入提取）。
 	client := scanner.NewDeepClientWithProxy(10*time.Second, r.task.Proxy)
+	// 累积 JS 提取的鉴权参数名与硬编码值（按 origin），供「传空/传硬编码」认证绕过。
+	jsAuthParams := map[string]map[string]bool{}
+	jsHardcoded := map[string]map[string]string{}
+	collectJSAuth := func(origin, jsBody string) {
+		if origin == "" {
+			return
+		}
+		if jsAuthParams[origin] == nil {
+			jsAuthParams[origin] = map[string]bool{}
+		}
+		for _, p := range scanner.ExtractJSAuthParams(jsBody) {
+			jsAuthParams[origin][p] = true
+		}
+		if jsHardcoded[origin] == nil {
+			jsHardcoded[origin] = map[string]string{}
+		}
+		for k, v := range scanner.ExtractJSHardcodedAuth(jsBody) {
+			if _, ok := jsHardcoded[origin][k]; !ok {
+				jsHardcoded[origin][k] = v
+			}
+		}
+	}
 	fetch := func(ctx context.Context, rawURL string) (int, []byte, error) {
 		resp := client.Do(ctx, scanner.DeepRequest{Method: "GET", URL: rawURL, Timeout: 10 * time.Second})
 		if resp.Error != "" {
 			return resp.StatusCode, nil, fmt.Errorf("%s", resp.Error)
+		}
+		// 爬虫抓到的 JS/HTML 也提取鉴权参数（覆盖 FindURLs 深入抓取的资源）
+		if strings.Contains(strings.ToLower(rawURL), ".js") || strings.Contains(resp.Headers.Get("Content-Type"), "javascript") || strings.Contains(resp.Headers.Get("Content-Type"), "html") {
+			collectJSAuth(probeOrigin(rawURL), resp.Body)
 		}
 		return resp.StatusCode, []byte(resp.Body), nil
 	}
@@ -76,6 +102,7 @@ func (r *scanRun) runLogicVulnBaseline(services []scanner.WebService, apps []sca
 			for _, ep := range scanner.ExtractJSEndpoints(pageResp.Body, origin) {
 				endpoints = append(endpoints, scanner.LogicEndpoint{URL: ep, Method: "GET", Source: "js"})
 			}
+			collectJSAuth(origin, pageResp.Body)
 			// 外部 JS：从页面提取 <script src> 再逐个抓取
 			for _, jsURL := range logicScriptURLsFromBody(pageResp.Body, svc.URL) {
 				resp := client.Do(r.ctx, scanner.DeepRequest{Method: "GET", URL: jsURL, Timeout: 10 * time.Second})
@@ -85,6 +112,7 @@ func (r *scanRun) runLogicVulnBaseline(services []scanner.WebService, apps []sca
 				for _, ep := range scanner.ExtractJSEndpoints(resp.Body, origin) {
 					endpoints = append(endpoints, scanner.LogicEndpoint{URL: ep, Method: "GET", Source: "js"})
 				}
+				collectJSAuth(origin, resp.Body)
 				// JS 文件本身也作为端点，供硬编码密钥检测
 				endpoints = append(endpoints, scanner.LogicEndpoint{URL: jsURL, Method: "GET", Source: "js"})
 			}
@@ -168,6 +196,17 @@ func (r *scanRun) runLogicVulnBaseline(services []scanner.WebService, apps []sca
 			"source":       "baseline",
 			"proxy":        r.task.Proxy,
 			"write_finding": r.task.CreateFindings,
+		}
+		// JS 提取的鉴权参数与硬编码值（传空/传硬编码认证绕过用）
+		if ap := jsAuthParams[g.origin]; len(ap) > 0 {
+			list := make([]string, 0, len(ap))
+			for p := range ap {
+				list = append(list, p)
+			}
+			params["js_auth_params"] = list
+		}
+		if hc := jsHardcoded[g.origin]; len(hc) > 0 {
+			params["js_hardcoded_auth"] = hc
 		}
 		task, err := r.pg.CreateDeepTask(db.DeepTaskInput{
 			Name:       "逻辑漏洞专项探测 · " + g.origin,

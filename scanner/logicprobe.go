@@ -46,6 +46,9 @@ type LogicOptions struct {
 	LowPrivCookie string // 低权会话（垂直越权用）
 	HighPrivCookie string // 高权会话（对照基线用）
 	AllowUpload   bool   // 是否做未授权上传探测（默认开，仅无害文件）
+	// JS 提取的鉴权参数名与硬编码值，用于「传空/传硬编码」认证绕过探测。
+	AuthParams    []string          // JS 里的鉴权参数名（sign/token/authCode/key/salt...）
+	HardcodedAuth map[string]string // JS 里硬编码的鉴权值（参数名→值）
 	Logf          func(format string, args ...any)
 }
 
@@ -383,6 +386,9 @@ func probeLogicEndpoint(ctx context.Context, client *DeepClient, ep LogicEndpoin
 	if f, ok := ProbeSignBypass(ctx, client, ep, base, opts); ok {
 		out = append(out, f)
 	}
+
+	// 14) JS 传参认证绕过：用 JS 提取的鉴权参数传空值/硬编码值尝试绕过。
+	out = append(out, probeParamAuthBypass(ctx, client, ep, base, opts)...)
 	return out
 }
 

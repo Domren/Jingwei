@@ -36,7 +36,23 @@ func (r *deepRun) runLogicProbe(summary map[string]any) (string, string, string,
 		AllowUpload:    boolParamDefault(r.task.Params, "allow_upload", true),
 		Logf:           func(format string, args ...any) { r.logf(stage, format, args...) },
 	}
-	r.logf(stage, "开始逻辑漏洞探测：%d 个端点（未授权/越权/认证绕过/无害上传）", len(endpoints))
+	// JS 提取的鉴权参数与硬编码值（传空/传硬编码认证绕过）
+	if aps, ok := r.task.Params["js_auth_params"].([]any); ok {
+		for _, p := range aps {
+			if s, ok := p.(string); ok && s != "" {
+				opts.AuthParams = append(opts.AuthParams, s)
+			}
+		}
+	}
+	if hc, ok := r.task.Params["js_hardcoded_auth"].(map[string]any); ok {
+		opts.HardcodedAuth = map[string]string{}
+		for k, v := range hc {
+			if s, ok := v.(string); ok {
+				opts.HardcodedAuth[k] = s
+			}
+		}
+	}
+	r.logf(stage, "开始逻辑漏洞探测：%d 个端点（未授权/越权/认证绕过/无害上传/JS传参绕过），JS鉴权参数 %d 个", len(endpoints), len(opts.AuthParams))
 
 	findings := scanner.LogicProbe(r.ctx, endpoints, opts)
 	summary["proved"] = len(findings)

@@ -304,3 +304,71 @@ func TestRule_SignBypass(t *testing.T) {
 		t.Fatalf("签名绕过规则未检出：%+v", fs)
 	}
 }
+
+// JS 传参认证绕过：传空值（后端只校验参数存在不校验有效性）
+func TestRule_JSParamBypassEmpty(t *testing.T) {
+	fs := runProbe(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// 无 sign → 401；sign 存在（哪怕空）→ 200 返回数据
+		if _, ok := r.URL.Query()["sign"]; !ok {
+			w.WriteHeader(401)
+			w.Write([]byte(`{"error":"unauthorized"}`))
+			return
+		}
+		w.Write([]byte(`{"id":1,"username":"admin","email":"a@b.com","data":"机密"}`))
+	}, []LogicEndpoint{{URL: "BASE/api/lowcode/data", Method: "GET"}},
+		LogicOptions{AuthParams: []string{"sign", "authCode"}})
+	if !hasKind(fs, LogicAuthBypass) {
+		t.Fatalf("JS传空值绕过规则未检出：%+v", fs)
+	}
+}
+
+// JS 传参认证绕过：传 JS 硬编码值伪造
+func TestRule_JSParamBypassHardcoded(t *testing.T) {
+	fs := runProbe(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("authCode") == "hardcoded-secret-123" {
+			w.Write([]byte(`{"id":1,"username":"admin","token":"forged","data":"机密"}`))
+			return
+		}
+		w.WriteHeader(403)
+		w.Write([]byte(`{"error":"forbidden"}`))
+	}, []LogicEndpoint{{URL: "BASE/api/lowcode/data", Method: "GET"}},
+		LogicOptions{HardcodedAuth: map[string]string{"authCode": "hardcoded-secret-123"}})
+	if !hasKind(fs, LogicAuthBypass) {
+		t.Fatalf("JS传硬编码值绕过规则未检出：%+v", fs)
+	}
+}
+
+// JS 鉴权参数提取
+func TestExtractJSAuthParams(t *testing.T) {
+	js := `axios.get("/api/data", {params:{sign:s, authCode:code, appId:"101323587"}}); var salt="fixedsalt";`
+	params := ExtractJSAuthParams(js)
+	want := map[string]bool{"sign": true, "authcode": true, "appid": true, "salt": true}
+	for w := range want {
+		found := false
+		for _, p := range params {
+			if p == w {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("未提取到鉴权参数 %s，实际=%v", w, params)
+		}
+	}
+}
+
+// JS 硬编码鉴权值提取
+func TestExtractJSHardcodedAuth(t *testing.T) {
+	js := `var salt="fixedsalt123"; var appId="101323587"; var secret="topsecret"; var x="${dynamic}";`
+	hc := ExtractJSHardcodedAuth(js)
+	if hc["salt"] != "fixedsalt123" {
+		t.Fatalf("salt 硬编码提取失败：%v", hc)
+	}
+	if hc["appid"] != "101323587" {
+		t.Fatalf("appId 硬编码提取失败：%v", hc)
+	}
+	if _, ok := hc["x"]; ok {
+		t.Fatalf("动态变量不应被当硬编码：%v", hc)
+	}
+}
