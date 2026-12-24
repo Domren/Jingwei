@@ -238,6 +238,18 @@ func LogicProbe(ctx context.Context, endpoints []LogicEndpoint, opts LogicOption
 			findings = append(findings, f)
 			mu.Unlock()
 		}
+		// 默认/弱口令登录接管（critical）
+		if f, ok := ProbeDefaultCred(ctx, client, lu, opts); ok {
+			mu.Lock()
+			findings = append(findings, f)
+			mu.Unlock()
+		}
+		// 验证码空值/缺字段绕过
+		if f, ok := ProbeCaptchaBypass(ctx, client, lu, opts); ok {
+			mu.Lock()
+			findings = append(findings, f)
+			mu.Unlock()
+		}
 	}
 
 	logf("逻辑漏洞：探测完成，证明存在 %d 条逻辑漏洞", len(findings))
@@ -350,6 +362,26 @@ func probeLogicEndpoint(ctx context.Context, client *DeepClient, ep LogicEndpoin
 			Severity: "high", StatusCode: base.StatusCode,
 			Request: formatLogicRequest(baseReq), Response: formatLogicResponse(base),
 		})
+	}
+
+	// 10) CORS 配置错误（反射任意 Origin 且允许凭据）。
+	if f, ok := ProbeCORS(ctx, client, ep, opts); ok {
+		out = append(out, f)
+	}
+
+	// 11) X-Forwarded-For 伪造绕过 IP 门禁（对 403/401 端点）。
+	if f, ok := ProbeXFFBypass(ctx, client, ep, base, opts); ok {
+		out = append(out, f)
+	}
+
+	// 12) 路径穿越未授权读敏感文件（对文件读取类端点）。
+	if f, ok := ProbeFileRead(ctx, client, ep, opts); ok {
+		out = append(out, f)
+	}
+
+	// 13) 签名校验绕过（对带 sign 参数且基线报签名错误的端点）。
+	if f, ok := ProbeSignBypass(ctx, client, ep, base, opts); ok {
+		out = append(out, f)
 	}
 	return out
 }

@@ -82,6 +82,13 @@ func TestLogicProbeLab(t *testing.T) {
 	endpoints = append(endpoints, LogicEndpoint{URL: base + "/static/config.js", Method: "GET", Source: "lab"})      // 硬编码密钥
 	endpoints = append(endpoints, LogicEndpoint{URL: base + "/captcha.php", Method: "GET", Source: "lab"})           // 验证码缺陷
 	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/auth/login", Method: "POST", Source: "lab"})       // 账号枚举
+	// 访问控制/认证 weakness 扩展场景
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/admin/login", Method: "POST", Source: "lab"})          // 默认口令接管
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/cors/data", Method: "GET", Source: "lab"})         // CORS 错误配置
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/internal/roster", Method: "GET", Source: "lab"})       // XFF 绕过
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/file/download?filename=report.txt", Method: "GET", Source: "lab"}) // 路径穿越
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/login/captcha", Method: "POST", Source: "lab"})    // 验证码绕过
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/notify?sign=realsign123", Method: "GET", Source: "lab"}) // 签名绕过
 	// 敏感文件 / API 文档由 LogicProbe 按 origin 自动扫描（.git/.env/backup.sql/v2/api-docs）
 
 	findings := LogicProbe(context.Background(), endpoints, LogicOptions{
@@ -100,6 +107,7 @@ func TestLogicProbeLab(t *testing.T) {
 		LogicUnauthorized, LogicIDOR, LogicVertical, LogicAuthBypass, LogicUpload, LogicBrokenAuth,
 		LogicCredLeak, LogicCredLogin, LogicInfoLeak, LogicSensitiveFile, LogicHardcodedSecret,
 		LogicAPIDocs, LogicUserEnum, LogicCaptchaWeak,
+		LogicDefaultCred, LogicCORS, LogicXFFBypass, LogicFileRead, LogicCaptchaBypass, LogicSignBypass,
 	} {
 		if kinds[want] == 0 {
 			t.Errorf("未能检出 %s 类逻辑漏洞", want)

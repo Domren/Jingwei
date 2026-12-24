@@ -1,0 +1,269 @@
+package scanner
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+)
+
+// 访问控制/认证 weakness 扩展规则（高价值，参考云端真实发现）。
+// 只挑高危/有实际危害的中危；低危与无危害中危（纯版本 banner、无凭据 CORS 等）不做。
+// 全部只读或仅登录验证，不做破坏性操作。
+
+const (
+	LogicDefaultCred   = "default_credential"   // 默认/弱口令登录接管（critical）
+	LogicCORS          = "cors_misconfiguration" // CORS 反射任意 Origin 且允许凭据（high）
+	LogicXFFBypass     = "xff_access_bypass"    // X-Forwarded-For 伪造绕过 IP 门禁（high）
+	LogicFileRead      = "arbitrary_file_read"  // 路径穿越未授权读敏感文件（high）
+	LogicCaptchaBypass = "captcha_bypass"       // 验证码空值/缺字段绕过（中高危，致爆破）
+	LogicSignBypass    = "sign_bypass"          // 签名校验绕过（high）
+)
+
+// ---- 默认/弱口令登录接管 ----
+// 云端：RuoYi admin/admin123、帝国CMS admin/admin、Nexus、RabbitMQ guest:guest 等。
+var logicDefaultCreds = []struct{ user, pass string }{
+	{"admin", "admin123"}, {"admin", "admin"}, {"admin", "123456"},
+	{"admin", "admin888"}, {"admin", "password"}, {"root", "root"},
+	{"admin", "12345678"}, {"test", "test"}, {"guest", "guest"},
+	{"system", "system"}, {"admin", "111111"}, {"admin", "000000"},
+}
+
+// ProbeDefaultCred 对登录端点尝试少量默认口令，成功登录即判 critical（接管）。
+// 只做登录验证取会话，不做任何破坏操作；命中即停。
+func ProbeDefaultCred(ctx context.Context, client *DeepClient, loginURL string, opts LogicOptions) (LogicFinding, bool) {
+	if !logicAuthPath.MatchString(loginURL) {
+		return LogicFinding{}, false
+	}
+	if regexp.MustCompile(`(?i)(logout|captcha|verify-code|send-code|register)`).MatchString(loginURL) {
+		return LogicFinding{}, false
+	}
+	for _, c := range logicDefaultCreds {
+		if ctx.Err() != nil {
+			return LogicFinding{}, false
+		}
+		body := "username=" + url.QueryEscape(c.user) + "&password=" + url.QueryEscape(c.pass)
+		req := DeepRequest{Method: "POST", URL: loginURL, Body: body, BodyType: "form", Timeout: opts.Timeout}
+		resp := client.Do(ctx, req)
+		rbody := decodeUnicode(resp.Body)
+		// 成功特征：下发会话/令牌或成功跳转，且无错误提示
+		fail := rePassWrong.MatchString(rbody) || reUserNotExist.MatchString(rbody) ||
+			regexp.MustCompile(`(?i)(用户名或密码错误|登录失败|密码不正确|alert\(|invalid|error)`).MatchString(rbody)
+		success := resp.Headers.Get("Set-Cookie") != "" ||
+			regexp.MustCompile(`(?i)("success"\s*:\s*true|"ok"\s*:\s*true|"token"\s*:|"code"\s*:\s*(0|200)|main\.php|dashboard|登录成功|/index)`).MatchString(rbody)
+		if fail || !success {
+			continue
+		}
+		return LogicFinding{
+			Kind: LogicDefaultCred, URL: loginURL, Method: "POST",
+			Title: "默认/弱口令登录接管",
+			Detail: fmt.Sprintf("默认凭据 %s/%s 成功登录并取得会话，管理后台可被完全接管。", c.user, c.pass),
+			Severity: "critical", StatusCode: resp.StatusCode,
+			Request: formatLogicRequest(req), Response: formatLogicResponse(resp),
+		}, true
+	}
+	return LogicFinding{}, false
+}
+
+// ---- CORS 配置错误（仅带凭据才算高危）----
+// ProbeCORS 发送恶意 Origin，若反射且允许携带凭据 → 跨域读取认证接口（high）。
+func ProbeCORS(ctx context.Context, client *DeepClient, ep LogicEndpoint, opts LogicOptions) (LogicFinding, bool) {
+	req := DeepRequest{Method: "GET", URL: ep.URL, Timeout: opts.Timeout,
+		Headers: map[string]string{"Origin": "https://evil-attacker.example"}}
+	if ep.Cookie != "" {
+		req.Cookies = []string{ep.Cookie}
+	}
+	resp := client.Do(ctx, req)
+	acao := resp.Headers.Get("Access-Control-Allow-Origin")
+	acac := strings.ToLower(resp.Headers.Get("Access-Control-Allow-Credentials"))
+	// 反射任意 Origin（回显恶意域或 *）且允许凭据
+	reflects := acao == "https://evil-attacker.example" || acao == "*"
+	if !reflects || acac != "true" {
+		return LogicFinding{}, false
+	}
+	// * + credentials 浏览器实际不允许，但回显恶意域 + credentials 是真高危
+	if acao == "*" {
+		return LogicFinding{}, false
+	}
+	return LogicFinding{
+		Kind: LogicCORS, URL: ep.URL, Method: "GET",
+		Title: "CORS 配置错误（允许跨域携带凭据）",
+		Detail: "接口反射任意 Origin 且 Access-Control-Allow-Credentials: true，恶意站点可跨域读取已认证用户的敏感响应。",
+		Severity: "high", StatusCode: resp.StatusCode,
+		Request: formatLogicRequest(req), Response: formatLogicResponse(resp),
+	}, true
+}
+
+// ---- X-Forwarded-For 伪造绕过 IP 门禁 ----
+// ProbeXFFBypass 对 403 端点伪造内网 XFF，若变 200 且有数据 → 绕过（high）。
+func ProbeXFFBypass(ctx context.Context, client *DeepClient, ep LogicEndpoint, base DeepResponse, opts LogicOptions) (LogicFinding, bool) {
+	if base.StatusCode != http.StatusForbidden && base.StatusCode != http.StatusUnauthorized {
+		return LogicFinding{}, false
+	}
+	for _, xff := range []string{"127.0.0.1", "10.0.0.1", "192.168.1.1"} {
+		if ctx.Err() != nil {
+			return LogicFinding{}, false
+		}
+		req := DeepRequest{Method: "GET", URL: ep.URL, Timeout: opts.Timeout,
+			Headers: map[string]string{"X-Forwarded-For": xff, "X-Real-IP": xff}}
+		resp := client.Do(ctx, req)
+		if resp.StatusCode == http.StatusOK && looksLikeData(resp) {
+			return LogicFinding{
+				Kind: LogicXFFBypass, URL: ep.URL, Method: "GET",
+				Title: "X-Forwarded-For 伪造绕过访问控制",
+				Detail: fmt.Sprintf("原请求 %d 被拒，伪造 X-Forwarded-For: %s 后返回 200 并泄露数据，IP 门禁仅信任请求头可被绕过。", base.StatusCode, xff),
+				Severity: "high", StatusCode: resp.StatusCode,
+				Request: formatLogicRequest(req), Response: formatLogicResponse(resp),
+				BaselineResponse: formatLogicResponse(base),
+			}, true
+		}
+	}
+	return LogicFinding{}, false
+}
+
+// ---- 路径穿越未授权读敏感文件 ----
+var logicTraversalTargets = []struct {
+	payload string
+	sig     *regexp.Regexp
+	desc    string
+}{
+	{"../../../../etc/passwd", regexp.MustCompile(`root:.*:0:0:`), "读取 /etc/passwd"},
+	{"....//....//....//etc/passwd", regexp.MustCompile(`root:.*:0:0:`), "读取 /etc/passwd（变形）"},
+	{"../../../../windows/win.ini", regexp.MustCompile(`(?i)\[fonts\]|\[extensions\]`), "读取 win.ini"},
+	{"../../../appsettings.json", regexp.MustCompile(`(?i)(ConnectionStrings|Password|Jwt|Secret)`), "读取 appsettings.json（含凭据）"},
+	{"../../../web.config", regexp.MustCompile(`(?i)<connectionStrings|<appSettings|password=`), "读取 web.config（含凭据）"},
+	{"../../../.env", regexp.MustCompile(`(?i)(DB_|SECRET|PASSWORD|API_KEY)=`), "读取 .env（含凭据）"},
+}
+
+// ProbeFileRead 对文件下载/读取类端点尝试路径穿越读敏感文件（只读）。
+func ProbeFileRead(ctx context.Context, client *DeepClient, ep LogicEndpoint, opts LogicOptions) (LogicFinding, bool) {
+	if !regexp.MustCompile(`(?i)(download|file|read|getfile|attach|view|open|path|filename|fid|doc)`).MatchString(ep.URL) {
+		return LogicFinding{}, false
+	}
+	u, err := url.Parse(ep.URL)
+	if err != nil {
+		return LogicFinding{}, false
+	}
+	// 找可注入的参数（query 或 path）
+	q := u.Query()
+	paramKey := ""
+	for k := range q {
+		if regexp.MustCompile(`(?i)(file|path|name|fid|doc|url|page|template|id)`).MatchString(k) {
+			paramKey = k
+			break
+		}
+	}
+	for _, t := range logicTraversalTargets {
+		if ctx.Err() != nil {
+			return LogicFinding{}, false
+		}
+		var testURL string
+		if paramKey != "" {
+			nq := url.Values{}
+			for k, v := range q {
+				nq[k] = v
+			}
+			nq.Set(paramKey, t.payload)
+			nu := *u
+			nu.RawQuery = nq.Encode()
+			testURL = nu.String()
+		} else {
+			// 路径末段替换
+			testURL = strings.TrimRight(ep.URL, "/") + "/" + t.payload
+		}
+		resp := client.Do(ctx, DeepRequest{Method: "GET", URL: testURL, Timeout: opts.Timeout})
+		if resp.StatusCode == 200 && t.sig.MatchString(resp.Body) {
+			return LogicFinding{
+				Kind: LogicFileRead, URL: testURL, Method: "GET",
+				Title: "路径穿越未授权任意文件读取",
+				Detail: "文件读取接口未校验路径，穿越" + t.desc + "，可窃取配置/凭据/源码。",
+				Severity: "high", StatusCode: resp.StatusCode,
+				Request: formatLogicRequest(DeepRequest{Method: "GET", URL: testURL}), Response: formatLogicResponse(resp),
+			}, true
+		}
+	}
+	return LogicFinding{}, false
+}
+
+// ---- 验证码绕过（空值/缺字段）----
+// ProbeCaptchaBypass 登录提交不带验证码字段，若被接受（无验证码错误）→ 绕过，致无限爆破。
+func ProbeCaptchaBypass(ctx context.Context, client *DeepClient, loginURL string, opts LogicOptions) (LogicFinding, bool) {
+	if !logicAuthPath.MatchString(loginURL) {
+		return LogicFinding{}, false
+	}
+	// 先确认正常登录需要验证码（带错误验证码返回验证码错误）
+	withCaptcha := client.Do(ctx, DeepRequest{Method: "POST", URL: loginURL,
+		Body: "username=admin&password=wrongpass&captcha=0000&checkCode=0000&verifycode=0000", BodyType: "form", Timeout: opts.Timeout})
+	wcBody := decodeUnicode(withCaptcha.Body)
+	needsCaptcha := regexp.MustCompile(`(?i)(验证码|captcha|checkcode|verifycode|yzm)`).MatchString(wcBody)
+	if !needsCaptcha {
+		return LogicFinding{}, false // 本就不需要验证码，不算绕过
+	}
+	// 不带验证码字段提交
+	noCaptcha := client.Do(ctx, DeepRequest{Method: "POST", URL: loginURL,
+		Body: "username=admin&password=wrongpass", BodyType: "form", Timeout: opts.Timeout})
+	ncBody := decodeUnicode(noCaptcha.Body)
+	// 若不再报验证码错误（转为密码错误/账号不存在），说明验证码被绕过
+	captchaErr := regexp.MustCompile(`(?i)(验证码错误|验证码无效|验证码不能为空|captcha (error|invalid|required)|请输入验证码|checkcode)`).MatchString(ncBody)
+	passedThrough := rePassWrong.MatchString(ncBody) || reUserNotExist.MatchString(ncBody) ||
+		regexp.MustCompile(`(?i)(密码错误|密码不正确|账号不存在|用户名或密码)`).MatchString(ncBody)
+	if captchaErr || !passedThrough {
+		return LogicFinding{}, false
+	}
+	return LogicFinding{
+		Kind: LogicCaptchaBypass, URL: loginURL, Method: "POST",
+		Title: "验证码绕过（缺字段跳过校验）",
+		Detail: "登录提交不携带验证码字段即跳过验证码校验（转为口令校验），可无限次自动化爆破口令。",
+		Severity: "medium", StatusCode: noCaptcha.StatusCode,
+		Request: formatLogicRequest(DeepRequest{Method: "POST", URL: loginURL, Body: "username=admin&password=wrongpass"}),
+		Response: formatLogicResponse(noCaptcha),
+	}, true
+}
+
+// ---- 签名校验绕过 ----
+// ProbeSignBypass 对带 sign 参数的接口提交空/伪造 sign，若被接受 → 绕过（high）。
+func ProbeSignBypass(ctx context.Context, client *DeepClient, ep LogicEndpoint, base DeepResponse, opts LogicOptions) (LogicFinding, bool) {
+	u, err := url.Parse(ep.URL)
+	if err != nil {
+		return LogicFinding{}, false
+	}
+	q := u.Query()
+	if q.Get("sign") == "" && q.Get("signature") == "" {
+		return LogicFinding{}, false
+	}
+	// 基线需是「签名错误」才说明有验签
+	if !regexp.MustCompile(`(?i)(sign|签名|验签)`).MatchString(decodeUnicode(base.Body)) {
+		return LogicFinding{}, false
+	}
+	key := "sign"
+	if q.Get("signature") != "" {
+		key = "signature"
+	}
+	for _, forged := range []string{"", "0", "test"} {
+		if ctx.Err() != nil {
+			return LogicFinding{}, false
+		}
+		nq := url.Values{}
+		for k, v := range q {
+			nq[k] = v
+		}
+		nq.Set(key, forged)
+		nu := *u
+		nu.RawQuery = nq.Encode()
+		resp := client.Do(ctx, DeepRequest{Method: "GET", URL: nu.String(), Timeout: opts.Timeout})
+		rb := decodeUnicode(resp.Body)
+		signErr := regexp.MustCompile(`(?i)(签名错误|签名无效|验签失败|sign (error|invalid|fail)|invalid sign)`).MatchString(rb)
+		if !signErr && resp.StatusCode == 200 && (looksLikeData(resp) || regexp.MustCompile(`(?i)("code"\s*:\s*(0|200)|"success"\s*:\s*true)`).MatchString(rb)) {
+			return LogicFinding{
+				Kind: LogicSignBypass, URL: nu.String(), Method: "GET",
+				Title: "签名校验绕过",
+				Detail: fmt.Sprintf("接口验签可被绕过：提交 %s=%q 即通过校验并触达业务，签名形同虚设。", key, forged),
+				Severity: "high", StatusCode: resp.StatusCode,
+				Request: formatLogicRequest(DeepRequest{Method: "GET", URL: nu.String()}), Response: formatLogicResponse(resp),
+			}, true
+		}
+	}
+	return LogicFinding{}, false
+}
