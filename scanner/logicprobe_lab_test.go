@@ -76,7 +76,7 @@ func TestLogicProbeLab(t *testing.T) {
 	endpoints = append(endpoints, LogicEndpoint{URL: base + "/login", Method: "GET", Source: "lab"})
 
 	// 综合场景（参考云端真实发现）
-	endpoints = append(endpoints, LogicEndpoint{URL: base + "/mall/api/admin/users", Method: "GET", Source: "lab"}) // 凭据明文泄露→登录链
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/admin/users", Method: "GET", Source: "lab"}) // 凭据明文泄露→登录链
 	endpoints = append(endpoints, LogicEndpoint{URL: base + "/debug/trace", Method: "GET", Source: "lab"})           // 调试信息泄露
 	endpoints = append(endpoints, LogicEndpoint{URL: base + "/phpinfo.php", Method: "GET", Source: "lab"})           // phpinfo
 	endpoints = append(endpoints, LogicEndpoint{URL: base + "/static/config.js", Method: "GET", Source: "lab"})      // 硬编码密钥
