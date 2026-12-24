@@ -136,7 +136,12 @@ func (r *scanRun) runLogicVulnBaseline(services []scanner.WebService, apps []sca
 		if scanner.LogicPathDangerous(e.URL) {
 			continue
 		}
+		// 去重保留查询参数：?id=2 这类参数化端点是 IDOR/签名绕过的判定依据，
+		// 只按 path 去重会把它们剥成无参端点，导致越权/验签探针拿不到参数。
 		key := strings.ToUpper(e.Method) + " " + u.Path
+		if u.RawQuery != "" {
+			key += "?" + u.RawQuery
+		}
 		if seen[origin+"|"+key] {
 			continue
 		}
@@ -180,6 +185,16 @@ func (r *scanRun) runLogicVulnBaseline(services []scanner.WebService, apps []sca
 		if r.ctx.Err() != nil {
 			break
 		}
+		// 会话接线：登录取高权/低权会话，高权附到端点测水平越权 IDOR，低权测垂直越权。
+		var loginURLs []string
+		for _, p := range g.pts {
+			loginURLs = append(loginURLs, p.URL)
+		}
+		sessClient := scanner.NewDeepClientWithProxy(10*time.Second, r.task.Proxy)
+		highSess, lowSess := scanner.AcquireLogicSessions(r.ctx, sessClient, g.origin, loginURLs, scanner.LogicOptions{Timeout: 10 * time.Second})
+		if highSess != "" || lowSess != "" {
+			r.logf("logic", "逻辑漏洞基线：%s 取得会话（高权=%v 低权=%v），接线 IDOR/垂直越权", g.origin, highSess != "", lowSess != "")
+		}
 		points := make([]map[string]any, 0, len(g.pts))
 		for _, p := range g.pts {
 			points = append(points, map[string]any{
@@ -196,6 +211,14 @@ func (r *scanRun) runLogicVulnBaseline(services []scanner.WebService, apps []sca
 			"source":       "baseline",
 			"proxy":        r.task.Proxy,
 			"write_finding": r.task.CreateFindings,
+		}
+		// 会话不附到端点（避免把公开数据端点误判为"本就公开"而漏掉未授权访问），
+		// 而是作为高/低权会话选项，由 IDOR/垂直越权探针单独取会话基线判定。
+		if highSess != "" {
+			params["high_priv_cookie"] = highSess
+		}
+		if lowSess != "" {
+			params["low_priv_cookie"] = lowSess
 		}
 		// JS 提取的鉴权参数与硬编码值（传空/传硬编码认证绕过用）
 		if ap := jsAuthParams[g.origin]; len(ap) > 0 {

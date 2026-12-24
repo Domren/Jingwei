@@ -73,6 +73,7 @@ type SQLMapEscalation struct {
 	Hostname    string
 	DBAText     string
 	IsDBA       bool
+	Tables      []string
 	Version     string
 	Log         string
 	Elapsed     time.Duration
@@ -83,7 +84,7 @@ type SQLMapEscalation struct {
 
 // HasFindings reports whether the escalation returned anything worth showing.
 func (e SQLMapEscalation) HasFindings() bool {
-	return e.Banner != "" || e.CurrentUser != "" || e.CurrentDB != "" || e.Hostname != "" || e.IsDBA
+	return e.Banner != "" || e.CurrentUser != "" || e.CurrentDB != "" || e.Hostname != "" || e.IsDBA || len(e.Tables) > 0
 }
 
 // Summary renders the one-line impact statement used in evidence and records.
@@ -103,6 +104,9 @@ func (e SQLMapEscalation) Summary() string {
 	}
 	if e.DBAText != "" {
 		parts = append(parts, "DBA="+e.DBAText)
+	}
+	if len(e.Tables) > 0 {
+		parts = append(parts, "表 "+strings.Join(e.Tables, ","))
 	}
 	return strings.Join(parts, " · ")
 }
@@ -305,7 +309,7 @@ func RunSQLMapEscalation(ctx context.Context, target string, opts SQLMapOptions)
 		"--retries", clampOptionalStr(opts.Retries, 0, 3),
 		"--time-sec", clampRangeStr(opts.TimeSeconds, 1, 10, 3),
 		"--output-dir", filepath.Join(tmp, "out"),
-		"--banner", "--current-user", "--current-db", "--is-dba", "--hostname",
+		"--banner", "--current-user", "--current-db", "--is-dba", "--hostname", "--tables", "--exclude-sysdbs",
 	}
 	targetArgs, err := sqlmapTargetArgs(target, opts, tmp)
 	if err != nil {
@@ -330,6 +334,7 @@ func RunSQLMapEscalation(ctx context.Context, target string, opts SQLMapOptions)
 	esc.TimedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
 	esc.Log = tailText(out.String(), 12_000)
 	esc.Banner, esc.CurrentUser, esc.CurrentDB, esc.Hostname, esc.DBAText, esc.IsDBA = ParseSQLMapEscalation(out.String())
+	esc.Tables = ParseSQLMapTables(out.String())
 	if err != nil && !esc.TimedOut && !esc.HasFindings() {
 		esc.Err = fmt.Errorf("sqlmap 影响评估执行失败: %v", err)
 	}
@@ -364,6 +369,45 @@ func sqlmapMetaValue(re *regexp.Regexp, text string) string {
 		return ""
 	}
 	return strings.TrimSpace(m[1])
+}
+
+// reSQLMapTableBlock marks a "[N tables]" header sqlmap prints before a table
+// listing; reSQLMapTableRow matches one "| name |" row inside such a listing.
+var (
+	reSQLMapTableBlock = regexp.MustCompile(`(?m)^\[\d+ tables?\]`)
+	reSQLMapTableRow   = regexp.MustCompile(`(?m)^\|\s*([A-Za-z0-9_]+)\s*\|\s*$`)
+)
+
+// ParseSQLMapTables extracts table names from the --tables listing. Only rows
+// inside a "[N tables]" block are taken, so banner/metadata pipes are not
+// mistaken for table names. Table names are schema metadata, never row data.
+func ParseSQLMapTables(text string) []string {
+	var tables []string
+	seen := map[string]bool{}
+	// Walk each "[N tables]" block and collect its "| name |" rows until the
+	// next block header or a non-table line.
+	for _, block := range reSQLMapTableBlock.FindAllStringIndex(text, -1) {
+		rest := text[block[1]:]
+		for _, line := range strings.Split(rest, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if reSQLMapTableBlock.MatchString(trimmed) {
+				break // next database's block
+			}
+			if m := reSQLMapTableRow.FindStringSubmatch(line); m != nil {
+				name := m[1]
+				if !seen[name] {
+					seen[name] = true
+					tables = append(tables, name)
+				}
+				continue
+			}
+			// A line that is neither a table row nor the +---+ border ends the block.
+			if trimmed != "" && !strings.HasPrefix(trimmed, "+") && !strings.HasPrefix(trimmed, "Database:") {
+				break
+			}
+		}
+	}
+	return tables
 }
 
 // ParseSQLMapOutput reads the injection-point block sqlmap prints when it proves

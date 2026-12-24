@@ -279,3 +279,17 @@ func TestRule_LFI(t *testing.T) {
 }
 
 func contains(s, sub string) bool { return strings.Contains(s, sub) }
+
+func TestRule_AccountCreate(t *testing.T) {
+	fs := runProbe(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/system/addUser" && r.Method == "POST" {
+			w.Write([]byte(`{"code":200,"msg":"创建成功","success":true,"id":999,"username":"jw_probe_acct"}`))
+			return
+		}
+		w.Write([]byte(`{"ok":true}`))
+	}, []LogicEndpoint{{URL: "BASE/", Method: "GET"}}, LogicOptions{})
+	if !hasKind(fs, LogicAccountCreate) {
+		t.Fatalf("未授权创建账号未检出：%+v", fs)
+	}
+}

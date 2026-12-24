@@ -230,11 +230,12 @@ func ProbeSignBypass(ctx context.Context, client *DeepClient, ep LogicEndpoint, 
 		return LogicFinding{}, false
 	}
 	q := u.Query()
-	if q.Get("sign") == "" && q.Get("signature") == "" {
+	hasSignParam := q.Get("sign") != "" || q.Get("signature") != ""
+	// 基线需提及签名（签名错误/缺 sign）才说明有验签；URL 未带 sign 参数但基线报缺签同样可测。
+	if !regexp.MustCompile(`(?i)(sign|签名|验签)`).MatchString(decodeUnicode(base.Body)) {
 		return LogicFinding{}, false
 	}
-	// 基线需是「签名错误」才说明有验签
-	if !regexp.MustCompile(`(?i)(sign|签名|验签)`).MatchString(decodeUnicode(base.Body)) {
+	if !hasSignParam && !regexp.MustCompile(`(?i)(missing sign|缺少.{0,4}sign|sign.{0,6}(required|missing|empty)|签名不能为空|缺少签名)`).MatchString(decodeUnicode(base.Body)) {
 		return LogicFinding{}, false
 	}
 	key := "sign"
@@ -266,4 +267,106 @@ func ProbeSignBypass(ctx context.Context, client *DeepClient, ep LogicEndpoint, 
 		}
 	}
 	return LogicFinding{}, false
+}
+
+// ---- 会话获取（供 IDOR / 垂直越权接线）----
+// 只做登录取会话，绝不执行任何破坏性操作。拿到的高权会话附到端点上测水平越权，
+// 低权会话作为 LowPrivCookie 测垂直越权。拿不到会话时这两类自然不触发（不误报）。
+
+// cookiesFromResp 从 Set-Cookie 响应头提取 name=value cookie 串（去掉 path/expire 等属性）。
+func cookiesFromResp(resp DeepResponse) string {
+	var parts []string
+	for _, sc := range resp.Headers.Values("Set-Cookie") {
+		kv := strings.TrimSpace(strings.SplitN(sc, ";", 2)[0])
+		if strings.Contains(kv, "=") {
+			parts = append(parts, kv)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+var logicLoginFailBody = regexp.MustCompile(`(?i)(密码错误|密码不正确|用户名或密码|凭据无效|登录失败|password.*(wrong|incorrect|invalid)|invalid credentials|missing password)`)
+
+// logicLoginCandidatesForSession 汇总登录候选：已发现的认证端点 + 常见登录路径。
+func logicLoginCandidatesForSession(origin string, loginURLs []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	add := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" || seen[u] {
+			return
+		}
+		if regexp.MustCompile(`(?i)(logout|captcha|verify-code|send-code|register|signup)`).MatchString(u) {
+			return
+		}
+		seen[u] = true
+		out = append(out, u)
+	}
+	for _, u := range loginURLs {
+		if logicAuthPath.MatchString(u) {
+			add(u)
+		}
+	}
+	for _, p := range []string{"/login", "/admin/login", "/api/auth/login", "/login.php", "/user/login", "/api/login", "/admin/loginvalidate.php", "/signin"} {
+		add(origin + p)
+	}
+	return out
+}
+
+// AcquireLogicSessions 尝试取得高权与低权会话 cookie。
+// 高权：任意用户登录（无凭据即签发会话）或默认口令登录。
+// 低权：/lowpriv 之类低权会话端点，或任意登录的普通用户（id=2）。
+func AcquireLogicSessions(ctx context.Context, client *DeepClient, origin string, loginURLs []string, opts LogicOptions) (high, low string) {
+	cands := logicLoginCandidatesForSession(origin, loginURLs)
+	// 1) 任意用户登录：无凭据 GET（含 ?id=1）即下发会话。
+	for _, u := range cands {
+		if ctx.Err() != nil || high != "" {
+			break
+		}
+		for _, variant := range []string{u, u + "?id=1"} {
+			resp := client.Do(ctx, DeepRequest{Method: "GET", URL: variant, Timeout: opts.Timeout})
+			ck := cookiesFromResp(resp)
+			if resp.StatusCode == http.StatusOK && ck != "" && !logicLoginFailBody.MatchString(decodeUnicode(resp.Body)) {
+				high = ck
+				break
+			}
+		}
+	}
+	// 2) 默认口令登录取高权会话。
+	if high == "" {
+		for _, u := range cands {
+			if ctx.Err() != nil || high != "" {
+				break
+			}
+			for _, c := range logicDefaultCreds {
+				body := "username=" + url.QueryEscape(c.user) + "&password=" + url.QueryEscape(c.pass)
+				resp := client.Do(ctx, DeepRequest{Method: "POST", URL: u, Body: body, BodyType: "form", Timeout: opts.Timeout})
+				ck := cookiesFromResp(resp)
+				rbody := decodeUnicode(resp.Body)
+				success := ck != "" || regexp.MustCompile(`(?i)("success"\s*:\s*true|"ok"\s*:\s*true|"token"\s*:|"code"\s*:\s*(0|200)|登录成功)`).MatchString(rbody)
+				if success && !logicLoginFailBody.MatchString(rbody) && ck != "" {
+					high = ck
+					break
+				}
+			}
+		}
+	}
+	// 3) 低权会话：专用低权端点，或任意登录普通用户。
+	lowResp := client.Do(ctx, DeepRequest{Method: "GET", URL: origin + "/lowpriv", Timeout: opts.Timeout})
+	if ck := cookiesFromResp(lowResp); ck != "" && lowResp.StatusCode == http.StatusOK {
+		low = ck
+	}
+	if low == "" {
+		for _, u := range cands {
+			if ctx.Err() != nil {
+				break
+			}
+			resp := client.Do(ctx, DeepRequest{Method: "GET", URL: u + "?id=2", Timeout: opts.Timeout})
+			if ck := cookiesFromResp(resp); ck != "" && resp.StatusCode == http.StatusOK && !logicLoginFailBody.MatchString(decodeUnicode(resp.Body)) {
+				low = ck
+				break
+			}
+		}
+	}
+	return high, low
 }

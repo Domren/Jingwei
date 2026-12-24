@@ -211,6 +211,34 @@ func ProbeOpenRegistration(ctx context.Context, client *DeepClient, origin strin
 	return LogicFinding{}, false
 }
 
+// ---- 未授权创建账号（管理侧 addUser/createUser 无鉴权，区别于自助注册）----
+// ProbeAccountCreate 对用户管理创建接口无凭据 POST 一个无害探针账号，成功即判高危。
+// 只创建带 jw_probe 标记的测试账号证明缺鉴权，不做任何破坏/提权操作。
+func ProbeAccountCreate(ctx context.Context, client *DeepClient, origin string, opts LogicOptions) (LogicFinding, bool) {
+	for _, path := range []string{"/api/system/addUser", "/admin/Users/add.aspx", "/api/user/add", "/api/admin/user/create", "/system/user/add"} {
+		if ctx.Err() != nil {
+			return LogicFinding{}, false
+		}
+		u := origin + path
+		body := `{"username":"jw_probe_acct","password":"JwProbe#2026","realname":"jwprobe","role":"user"}`
+		req := DeepRequest{Method: "POST", URL: u, Body: body, BodyType: "json", Timeout: opts.Timeout}
+		resp := client.Do(ctx, req)
+		rb := decodeUnicode(resp.Body)
+		if resp.StatusCode == http.StatusOK &&
+			regexp.MustCompile(`(?i)("success"\s*:\s*true|"code"\s*:\s*(0|200)|创建成功|添加成功|"id"\s*:|操作成功)`).MatchString(rb) &&
+			!regexp.MustCompile(`(?i)(unauthorized|forbidden|请先登录|未授权|无权限|permission|login)`).MatchString(rb) {
+			return LogicFinding{
+				Kind: LogicAccountCreate, URL: u, Method: "POST",
+				Title: "未授权创建账号",
+				Detail: "用户管理创建接口无鉴权即可创建账号（探针账号 jw_probe_acct），攻击者可批量植入账号进而接管业务。",
+				Severity: "high", StatusCode: resp.StatusCode,
+				Request: formatLogicRequest(req), Response: formatLogicResponse(resp),
+			}, true
+		}
+	}
+	return LogicFinding{}, false
+}
+
 // ---- OAuth 回调 code/state 未校验 ----
 func ProbeOAuthCallback(ctx context.Context, client *DeepClient, origin string, opts LogicOptions) (LogicFinding, bool) {
 	for _, path := range []string{"/login.php?connect_type=qq&code=jwprobe123", "/oauth/callback?code=jwprobe123",
@@ -494,7 +522,10 @@ func ProbePwdChangeNoOld(ctx context.Context, client *DeepClient, origin string,
 		// 含新密码字段但无旧密码字段
 		hasNew := regexp.MustCompile(`(txtpwd_new|txtnewpwd|newpassword|new_password|txtPwd_New|password_new)`).MatchString(body)
 		hasOld := regexp.MustCompile(`(oldpwd|old_password|oldpassword|txtpwd_old|原密码|旧密码)`).MatchString(body)
-		if hasNew && !hasOld && !looksLikeLoginOrDeny(resp) {
+		// 改密表单含 password 字段会被通用登录启发式误判，这里只用登录/拒绝专属标记排除，
+		// 已确认含新密码字段（hasNew）即说明是改密页而非登录页。
+		isLoginOrDeny := regexp.MustCompile(`(?i)(login|signin|sign-in|登录|登陆|access denied|forbidden|未授权|请先登录|会话失效|unauthorized)`).MatchString(body)
+		if hasNew && !hasOld && !isLoginOrDeny {
 			return LogicFinding{
 				Kind: LogicPwdChangeNoOld, URL: u, Method: "GET",
 				Title: "改密接口无旧密码校验",

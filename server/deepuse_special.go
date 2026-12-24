@@ -865,16 +865,23 @@ func (r *deepRun) verifySQLiPoint(p probePoint, creds probeCreds) probeResult {
 		// 只证明"可注入"不够——没有库名就没法证明它读到了对的数据，报告里也说服不了客户。
 		res.Escalation = r.escalateSQLiPoint(p, opts, run)
 		dbName := ""
+		var tables []string
 		if res.Escalation != nil {
 			dbName = strings.TrimSpace(res.Escalation.CurrentDB)
+			tables = res.Escalation.Tables
 		}
-		if dbName != "" {
+		// 口径：拿到数据库名或表名才算确认漏洞；两者都拿不到不计确认。
+		if dbName != "" || len(tables) > 0 {
 			res.Verdict = verdict.Confirmed
-			res.Name = fmt.Sprintf("SQL 注入（已取库名 %s）：%s", dbName,
+			proof := "库名 " + dbName
+			if dbName == "" {
+				proof = "表名 " + strings.Join(tables, ",")
+			}
+			res.Name = fmt.Sprintf("SQL 注入（已取%s）：%s", proof,
 				strings.Join(injectionLabels(res.Injections), "、"))
 		} else {
 			res.Verdict = verdict.NeedsReview
-			res.Name = fmt.Sprintf("SQL 注入可注入但未取到数据库名：%s",
+			res.Name = fmt.Sprintf("SQL 注入可注入但未取到数据库名或表名：%s",
 				strings.Join(injectionLabels(res.Injections), "、"))
 		}
 	} else {
@@ -883,8 +890,8 @@ func (r *deepRun) verifySQLiPoint(p probePoint, creds probeCreds) probeResult {
 	}
 	res.Detail = sqlmapEvidence(run, p, res.Injections) + sqlmapImpactLines(res.Escalation)
 	if res.Verdict == verdict.NeedsReview && proved > 0 {
-		res.Detail += "\n【交付口径】SQL 注入必须有数据库名才确认；本条只证明可注入、未取到库名，" +
-			"需补跑元数据查询（sqlmap --dbs / current-db）后再确认。"
+		res.Detail += "\n【交付口径】SQL 注入必须取到数据库名或表名才确认；本条只证明可注入、未取到库名/表名，" +
+			"需补跑元数据查询（sqlmap --current-db / --tables）后再确认。"
 	}
 	return res
 }

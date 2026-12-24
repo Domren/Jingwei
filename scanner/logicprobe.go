@@ -238,6 +238,9 @@ func LogicProbe(ctx context.Context, endpoints []LogicEndpoint, opts LogicOption
 		if f, ok := ProbeOpenRegistration(ctx, client, o, opts); ok {
 			findings = append(findings, f)
 		}
+		if f, ok := ProbeAccountCreate(ctx, client, o, opts); ok {
+			findings = append(findings, f)
+		}
 		if f, ok := ProbeOAuthCallback(ctx, client, o, opts); ok {
 			findings = append(findings, f)
 		}
@@ -444,6 +447,16 @@ func probeLogicEndpoint(ctx context.Context, client *DeepClient, ep LogicEndpoin
 		out = append(out, LogicFinding{
 			Kind: LogicWebshell, URL: ep.URL, Method: method, Title: "Webshell 后门可读", Detail: reason,
 			Severity: "critical", StatusCode: base.StatusCode,
+			Request: formatLogicRequest(baseReq), Response: formatLogicResponse(base),
+		})
+	}
+	// 20b) 对象存储桶匿名列举（对任意返回 ListBucket XML 的端点，不限根路径）。
+	if regexp.MustCompile(`(?i)(ListBucketResult|ListAllMyBucketsResult|<Contents>|<CommonPrefixes>)`).MatchString(base.Body) &&
+		regexp.MustCompile(`(?i)(<Key>|<Name>|<Prefix>)`).MatchString(base.Body) {
+		out = append(out, LogicFinding{
+			Kind: LogicObjectStorage, URL: ep.URL, Method: method, Title: "对象存储桶匿名可列举",
+			Detail: "端点匿名返回 ListBucket 结果，泄露桶名与对象目录，可进一步匿名下载业务附件。",
+			Severity: "high", StatusCode: base.StatusCode,
 			Request: formatLogicRequest(baseReq), Response: formatLogicResponse(base),
 		})
 	}
@@ -669,7 +682,12 @@ func logicPathVariants(path string) []string {
 }
 
 func probeIDOR(ctx context.Context, client *DeepClient, ep LogicEndpoint, method string, base DeepResponse, opts LogicOptions) (LogicFinding, bool) {
-	if ep.Cookie == "" {
+	// 会话来源：端点自带会话，或编排层取得的高权会话（HighPrivCookie）。
+	sessCookie := ep.Cookie
+	if sessCookie == "" {
+		sessCookie = opts.HighPrivCookie
+	}
+	if sessCookie == "" {
 		return LogicFinding{}, false // 无会话无法判定越权
 	}
 	u, err := url.Parse(ep.URL)
@@ -681,13 +699,16 @@ func probeIDOR(ctx context.Context, client *DeepClient, ep LogicEndpoint, method
 	if !ok {
 		return LogicFinding{}, false
 	}
-	req := DeepRequest{Method: method, URL: mutated, Cookies: []string{ep.Cookie}, Timeout: opts.Timeout}
+	// 带会话取原 id 基线（端点基线可能无会话被拒，这里用会话重取以证明"同会话换 id 拿他人数据"）。
+	baseReq := DeepRequest{Method: method, URL: ep.URL, Cookies: []string{sessCookie}, Timeout: opts.Timeout}
+	baseResp := client.Do(ctx, baseReq)
+	req := DeepRequest{Method: method, URL: mutated, Cookies: []string{sessCookie}, Timeout: opts.Timeout}
 	resp := client.Do(ctx, req)
 	if !looksLikeData(resp) {
 		return LogicFinding{}, false
 	}
 	// 与原 id 响应不同（拿到他人数据）才算越权；完全相同可能是公开数据。
-	if similarBody(base.Body, resp.Body) {
+	if similarBody(baseResp.Body, resp.Body) {
 		return LogicFinding{}, false
 	}
 	return LogicFinding{
@@ -700,8 +721,8 @@ func probeIDOR(ctx context.Context, client *DeepClient, ep LogicEndpoint, method
 		StatusCode:       resp.StatusCode,
 		Request:          formatLogicRequest(req),
 		Response:         formatLogicResponse(resp),
-		BaselineRequest:  formatLogicRequest(DeepRequest{Method: method, URL: ep.URL, Cookies: []string{ep.Cookie}}),
-		BaselineResponse: formatLogicResponse(base),
+		BaselineRequest:  formatLogicRequest(baseReq),
+		BaselineResponse: formatLogicResponse(baseResp),
 	}, true
 }
 
