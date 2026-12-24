@@ -229,6 +229,21 @@ func LogicProbe(ctx context.Context, endpoints []LogicEndpoint, opts LogicOption
 		mu.Lock()
 		findings = append(findings, sf...)
 		findings = append(findings, ad...)
+		// 深度规则：未授权 SQL 接口 / 对象存储 / SOAP / Actuator / 运行日志 / 开放注册 / OAuth / 改密
+		findings = append(findings, ProbeSQLInterface(ctx, client, o, opts)...)
+		findings = append(findings, ProbeObjectStorage(ctx, client, o, opts)...)
+		findings = append(findings, ProbeSOAP(ctx, client, o, opts)...)
+		findings = append(findings, ProbeActuator(ctx, client, o, opts)...)
+		findings = append(findings, ProbeRuntimeLog(ctx, client, o, opts)...)
+		if f, ok := ProbeOpenRegistration(ctx, client, o, opts); ok {
+			findings = append(findings, f)
+		}
+		if f, ok := ProbeOAuthCallback(ctx, client, o, opts); ok {
+			findings = append(findings, f)
+		}
+		if f, ok := ProbePwdChangeNoOld(ctx, client, o, opts); ok {
+			findings = append(findings, f)
+		}
 		mu.Unlock()
 	}
 	// 账号枚举：对登录端点做错误差分
@@ -249,6 +264,12 @@ func LogicProbe(ctx context.Context, endpoints []LogicEndpoint, opts LogicOption
 		}
 		// 验证码空值/缺字段绕过
 		if f, ok := ProbeCaptchaBypass(ctx, client, lu, opts); ok {
+			mu.Lock()
+			findings = append(findings, f)
+			mu.Unlock()
+		}
+		// 验证码类型混淆（code={}）
+		if f, ok := ProbeCaptchaTypeConfusion(ctx, client, lu, opts); ok {
 			mu.Lock()
 			findings = append(findings, f)
 			mu.Unlock()
@@ -389,6 +410,57 @@ func probeLogicEndpoint(ctx context.Context, client *DeepClient, ep LogicEndpoin
 
 	// 14) JS 传参认证绕过：用 JS 提取的鉴权参数传空值/硬编码值尝试绕过。
 	out = append(out, probeParamAuthBypass(ctx, client, ep, base, opts)...)
+
+	// 15) 身份请求头/Cookie 伪造绕过（对 401/403 端点）。
+	if f, ok := ProbeIdentityForge(ctx, client, ep, base, opts); ok {
+		out = append(out, f)
+	}
+	// 16) 401 下发有效静态 Cookie 绕过。
+	if f, ok := ProbeStaticCookieBypass(ctx, client, ep, base, opts); ok {
+		out = append(out, f)
+	}
+	// 17) 目录浏览。
+	if f, ok := ProbeDirListing(ctx, client, ep, opts); ok {
+		out = append(out, f)
+	}
+	// 18) 源码/连接串泄露。
+	if reason, ok := DetectSourceOrConnLeak(base); ok {
+		out = append(out, LogicFinding{
+			Kind: LogicSourceLeak, URL: ep.URL, Method: method, Title: "源码/连接串泄露", Detail: reason,
+			Severity: "high", StatusCode: base.StatusCode,
+			Request: formatLogicRequest(baseReq), Response: formatLogicResponse(base),
+		})
+	}
+	// 19) 暗链/内容篡改。
+	if reason, ok := DetectDefacement(base); ok {
+		out = append(out, LogicFinding{
+			Kind: LogicDefacement, URL: ep.URL, Method: method, Title: "暗链/内容篡改", Detail: reason,
+			Severity: "high", StatusCode: base.StatusCode,
+			Request: formatLogicRequest(baseReq), Response: formatLogicResponse(base),
+		})
+	}
+	// 20) Webshell 后门可读。
+	if reason, ok := DetectWebshell(base); ok {
+		out = append(out, LogicFinding{
+			Kind: LogicWebshell, URL: ep.URL, Method: method, Title: "Webshell 后门可读", Detail: reason,
+			Severity: "critical", StatusCode: base.StatusCode,
+			Request: formatLogicRequest(baseReq), Response: formatLogicResponse(base),
+		})
+	}
+	// 21) 未授权写接口（无害探针证明缺鉴权）。
+	if f, ok := ProbeUnauthWrite(ctx, client, ep, base, opts); ok {
+		out = append(out, f)
+	}
+	// 22) 本地文件包含（LFI）。
+	if f, ok := ProbeLFI(ctx, client, ep, opts); ok {
+		out = append(out, f)
+	}
+	// 23) 验证码客户端 Cookie 自设（对留言/提交类端点）。
+	if regexp.MustCompile(`(?i)(message|guestbook|comment|feedback|留言|submit)`).MatchString(ep.URL) {
+		if f, ok := ProbeCaptchaClientCookie(ctx, client, ep.URL, opts); ok {
+			out = append(out, f)
+		}
+	}
 	return out
 }
 
