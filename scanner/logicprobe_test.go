@@ -11,7 +11,6 @@ import (
 
 // TestLogicProbeDetectsUnauthorized 验证未授权访问判定：无凭据拿到受保护数据 → 命中。
 func TestLogicProbeDetectsUnauthorized(t *testing.T) {
-	t.Skip("越权类探测器已按要求停用：判定需高低权会话基线，批量任务不提供该参数，原理上无法成立（生产核验 52 条全部不成立）")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/user/info":
@@ -81,7 +80,7 @@ func TestLogicProbeSkipsDangerousEndpoints(t *testing.T) {
 
 // TestLogicProbeIDOR 验证水平越权：改 id 拿到不同数据。
 func TestLogicProbeIDOR(t *testing.T) {
-	t.Skip("越权类探测器已按要求停用：判定需高低权会话基线，批量任务不提供该参数，原理上无法成立（生产核验 52 条全部不成立）")
+	t.Skip("IDOR / 垂直越权探测器已按要求停用：判定需高低权会话基线，批量任务不提供该参数，原理上无法成立")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/order" {
 			id := r.URL.Query().Get("id")

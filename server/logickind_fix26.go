@@ -78,10 +78,10 @@ func logicKindLabel(kind string) string {
 //	other-            未登记（兜底，不进逻辑口径）
 var logicKindCategory = map[string]string{
 	// ---- logic-：权限判定 / 认证流程 / 业务规则被绕过 ----
-	"unauthorized_access":         "logic-", // 未授权访问（探测器已停用，保留分类兼容存量）
+	"unauthorized_access":         "logic-", // 未授权访问
 	"idor":                        "logic-", // 水平越权（探测器已停用）
 	"vertical_privilege":          "logic-", // 垂直越权（探测器已停用）
-	"auth_bypass":                 "logic-", // 认证绕过（探测器已停用）
+	"auth_bypass":                 "logic-", // 认证绕过
 	"broken_auth":                 "logic-", // 未授权令牌获取 / 任意用户登录
 	"identity_forgery":            "logic-", // 身份伪造
 	"captcha_type_confusion":      "logic-", // 验证码类型混淆

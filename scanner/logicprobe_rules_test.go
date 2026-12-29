@@ -35,7 +35,6 @@ func hasKind(fs []LogicFinding, kind string) bool {
 }
 
 func TestRule_Unauthorized(t *testing.T) {
-	t.Skip("越权类探测器已按要求停用：判定需高低权会话基线，批量任务不提供该参数，原理上无法成立（生产核验 52 条全部不成立）")
 	fs := runProbe(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"id":1,"username":"alice","email":"a@b.com","phone":"138"}`))
@@ -46,7 +45,7 @@ func TestRule_Unauthorized(t *testing.T) {
 }
 
 func TestRule_IDOR(t *testing.T) {
-	t.Skip("越权类探测器已按要求停用：判定需高低权会话基线，批量任务不提供该参数，原理上无法成立（生产核验 52 条全部不成立）")
+	t.Skip("IDOR / 垂直越权探测器已按要求停用：判定需高低权会话基线，批量任务不提供该参数，原理上无法成立")
 	fs := runProbe(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Query().Get("id") == "1" {
@@ -61,7 +60,7 @@ func TestRule_IDOR(t *testing.T) {
 }
 
 func TestRule_Vertical(t *testing.T) {
-	t.Skip("越权类探测器已按要求停用：判定需高低权会话基线，批量任务不提供该参数，原理上无法成立（生产核验 52 条全部不成立）")
+	t.Skip("IDOR / 垂直越权探测器已按要求停用：判定需高低权会话基线，批量任务不提供该参数，原理上无法成立")
 	fs := runProbe(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"id":0,"username":"admin","total_users":3,"管理后台":true}`))
@@ -72,7 +71,6 @@ func TestRule_Vertical(t *testing.T) {
 }
 
 func TestRule_AuthBypass(t *testing.T) {
-	t.Skip("越权类探测器已按要求停用：判定需高低权会话基线，批量任务不提供该参数，原理上无法成立（生产核验 52 条全部不成立）")
 	fs := runProbe(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/console") {
 			w.WriteHeader(401)

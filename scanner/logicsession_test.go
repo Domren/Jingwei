@@ -12,7 +12,7 @@ import (
 
 // 会话接线集成验证：登录取高权/低权会话 → 附到端点测 IDOR / 垂直越权。
 func TestSessionWiring_IDORAndVertical(t *testing.T) {
-	t.Skip("越权类探测器已按要求停用：判定需高低权会话基线，批量任务不提供该参数，原理上无法成立（生产核验 52 条全部不成立）")
+	t.Skip("IDOR / 垂直越权探测器已按要求停用：判定需高低权会话基线，批量任务不提供该参数，原理上无法成立")
 	mux := http.NewServeMux()
 	// 任意用户登录：无凭据即下发会话
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {

@@ -524,18 +524,22 @@ func probeLogicEndpoint(ctx context.Context, client *DeepClient, ep LogicEndpoin
 	applyLogicAuth(&baseReq, ep.Cookie, ep.AuthToken)
 	base := client.Do(ctx, baseReq)
 
-	// 越权类探测已按要求停用：probeUnauthorized / probeAuthBypass / probeIDOR / probeVertical。
-	//
-	// 停用原因不是规则误报，而是原理上无法成立——这四类判定都需要「高低权会话基线」
-	// （opts.HighPrivCookie / opts.LowPrivCookie）做对照，而批量任务普遍不提供这两个参数。
-	// 没有基线时，「无凭据拿到数据」无法区分「越权」与「该数据本就公开」，
-	// 「改 id 拿到别的记录」也无法区分「越权」与「id 本就可枚举」。
-	// 生产核验结果：unauthorized_access 43 / idor 1 / auth_bypass 8 条全部不成立。
-	// 函数实现保留在文件内（未删除），需要时恢复调用即可。
-	//
-	// 保留 probeBrokenAuth：它判定的是「认证端点无凭据即签发令牌」，
-	// 不依赖会话对照，可独立成立。
+	// 1) 未授权访问：不带任何凭据即可拿到受保护数据（自带「本就公开」排除）。
+	if f, ok := probeUnauthorized(ctx, client, ep, method, base, opts); ok {
+		out = append(out, f)
+	}
 
+	// 1a) 认证绕过：路径归一化 / Header 注入 / HTTP 方法篡改绕过鉴权。
+	if f, ok := probeAuthBypass(ctx, client, ep, method, base, opts); ok {
+		out = append(out, f)
+	}
+
+	// 越权类仍停用：probeIDOR / probeVertical。
+	// 停用原因不是规则误报，而是原理上无法成立——这两类判定都需要「高低权会话基线」
+	// （opts.HighPrivCookie / opts.LowPrivCookie）做对照，而批量任务普遍不提供这两个参数。
+	// 没有基线时，「改 id 拿到别的记录」无法区分「越权」与「id 本就可枚举」。
+	// 函数实现保留在文件内（未删除）；只有在会话链（logicchain）确实拿到高低权会话时才调用。
+	//
 	// 1b) 未授权令牌/任意用户登录：认证端点无凭据即签发令牌/会话 → 命中。
 	if f, ok := probeBrokenAuth(ctx, client, ep, method, opts); ok {
 		out = append(out, f)
