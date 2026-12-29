@@ -54,6 +54,9 @@ export function clockStats(): { calibrated: boolean; offsetMs: number; calibrati
  * 一次网络抖动不该让全局时间跳变。
  */
 export async function calibrateClock(): Promise<boolean> {
+  // 静态/Mock 导出（CI 视觉验证、离线预览）没有后端，/api/health 必然 404，
+  // 直接请求会在每个页面留下一条 console 404 报错。直接跳过校准。
+  if (process.env.NEXT_PUBLIC_MOCK === "1") return false;
   try {
     const t0 = Date.now();
     const res = await fetch("/api/health", { cache: "no-store" });
