@@ -1232,11 +1232,29 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			// 靠重试自愈，而任务一直挂着会占满并发槽（workers=3），后面新建的任务
 			// 全卡在 admitTask 里、连预扫都进不去（实测：一个 502 的 provider 堵死三个槽）。
 			if n >= maxPlannerConsecutiveFail {
-				e.emitActivity(t, db.Activity{Worker: "planner", Kind: "text",
-					Summary: fmt.Sprintf("LLM 连续失败 %d 轮（最后一次: %v），任务已停止以免占住并发槽。请检查「设置 · LLM」的模型配置与上游可用性", n, err)})
-				log.Printf("[planner] task %s 连续失败 %d 轮，标记 failed 释放并发槽: %v", t.ID, n, err)
+				// 先装引擎门禁：任务回队列等待期间不许再消耗 LLM。
+				e.Pause(t.ID, agent.Causef("llm_failure_requeued", "LLM 连续失败，任务放回队列",
+					"任务已释放并发槽并回到队列尾部，稍后按 FIFO 顺序自动重试"))
 				if e.m != nil {
 					_ = e.m.SetTaskStatus(t.ID, "failed")
+				}
+				requeued := false
+				if e.m != nil {
+					ok, qerr := e.m.RequeueAfterLLMFailure(t.ID, maxLLMFailureRequeue)
+					if qerr != nil {
+						log.Printf("[planner] task %s 放回队列失败，保持 failed: %v", t.ID, qerr)
+					}
+					requeued = ok
+				}
+				if requeued {
+					e.resetRevivalGates(t.ID)
+					e.emitActivity(t, db.Activity{Worker: "planner", Kind: "text",
+						Summary: fmt.Sprintf("LLM 连续失败 %d 轮（最后一次: %v），任务已释放并发槽并放回队列尾部，稍后自动重试", n, err)})
+					log.Printf("[planner] task %s 连续失败 %d 轮，已放回队列尾部重试: %v", t.ID, n, err)
+				} else {
+					e.emitActivity(t, db.Activity{Worker: "planner", Kind: "text",
+						Summary: fmt.Sprintf("LLM 连续失败 %d 轮（最后一次: %v），任务已停止以免占住并发槽。请检查「设置 · LLM」的模型配置与上游可用性", n, err)})
+					log.Printf("[planner] task %s 连续失败 %d 轮，标记 failed 释放并发槽: %v", t.ID, n, err)
 				}
 				e.clearConsecutiveFail(t.ID)
 				e.EndLLMCall(t.ID)

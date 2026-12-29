@@ -2228,3 +2228,77 @@ func (t *Task) drainTriggers() []agent.TriggerEvent {
 	t.pendingTriggers = nil
 	return ev
 }
+
+
+// maxLLMFailureRequeue 是「LLM 连续失败后放回队列」的上限：超过就保持 failed，
+// 避免坏任务在队列里无限轮转、把队列尾部的位置反复占住。
+const maxLLMFailureRequeue = 3
+
+// llmRequeueCount 解析 stop_reason 里的 llm_requeue=N 计数（没有则 0）。
+func llmRequeueCount(reason string) int {
+	const prefix = "llm_requeue="
+	i := strings.Index(reason, prefix)
+	if i < 0 {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(reason[i+len(prefix):]))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// RequeueAfterLLMFailure 把因 LLM 连续规划失败而被判 failed 的任务放回准入队列尾部。
+//
+// 语义：先按原逻辑落 failed（释放并发槽、让引擎收尾），随后把状态改回 queued 并
+// 重新排到 FIFO 队尾，由 reconcileConcurrency 在有空位时按顺序重新准入。
+// 返回 requeued=false 表示没有改动（任务已不是 failed，或放回次数已达上限），
+// 调用方应保持 failed。
+func (m *Manager) RequeueAfterLLMFailure(id string, maxRequeue int) (bool, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return false, err
+	}
+	var reason string
+	err = m.pg.QueryRow(`SELECT COALESCE(stop_reason,'') FROM tasks
+		WHERE id=$1 AND deleted_at IS NULL AND status='failed'`, n).Scan(&reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil // 已经不是 failed（比如刚好被别的路径改写），不动
+	}
+	if err != nil {
+		return false, err
+	}
+	count := llmRequeueCount(reason)
+	if count >= maxRequeue {
+		return false, nil
+	}
+	next := fmt.Sprintf("llm_requeue=%d", count+1)
+	var queuedAt time.Time
+	err = m.pg.QueryRow(`UPDATE tasks
+		SET status='queued', queued=true, queued_at=now(), queue_mode='resume',
+		    completed_at=NULL, deadline_at=NULL, stop_reason=$2
+		WHERE id=$1 AND deleted_at IS NULL AND status='failed'
+		RETURNING queued_at`, n, next).Scan(&queuedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.Status = "queued"
+			state.Queued = true
+			state.QueuedAt = queuedAt.UnixNano()
+			state.QueueMode = "resume"
+			state.CompletedAt = 0
+			state.DeadlineAt = 0
+			state.StopReason = next
+		})
+	}
+	m.mu.Unlock()
+	return true, nil
+}
