@@ -80,7 +80,10 @@ func (s *Server) listCompanies(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "database unavailable")
 		return
 	}
-	companies, err := cs.ListCompanies()
+	// ListCompaniesFast 与 ListCompanies 返回结构一致，但把范围规则的 N+1 查询
+	// （每家企业一次往返）压成一次全表取回。原实现在企业上千 + 机器高负载时
+	// 实测要 97 秒，前端 12 秒超时后静默显示为空。
+	companies, err := cs.ListCompaniesFast()
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

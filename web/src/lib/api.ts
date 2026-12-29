@@ -14,6 +14,8 @@ import type {
   AgentTrigger,
   ArchiveBatchItem,
   Asset,
+  AssetFilter,
+  AssetFilterFacets,
   AssetInterceptRule,
   AssetInterceptRuleInput,
   Audit,
@@ -45,12 +47,11 @@ import type {
   DeleteTasksBatchResult,
   Edge,
   EvidenceBodyPreview,
+  EvidenceCandidateItem,
   ExploitRecord,
   ExplorationNodePage,
   ExplorationNodeQuery,
   Finding,
-  ReportTemplate,
-  VulnReport,
   FindingAssetTree,
   FindingCaseDetail,
   FindingCasePage,
@@ -69,10 +70,10 @@ import type {
   FindingTraffic,
   FindingTrafficDetail,
   GuardDenials,
-  IntelligencePage,
-  IntentAsset,
   ICPQueryHistory,
   ICPQueryResult,
+  IntelligencePage,
+  IntentAsset,
   InterceptApprovalFilter,
   InterceptApprovalRow,
   InterceptDetail,
@@ -108,11 +109,8 @@ import type {
   JudgeUsage,
   LLMPoolStatus,
   LLMProfile,
-  LLMRecordDetail,
-  LLMRecordItem,
   LLMRetryOverride,
   LLMRetryPolicy,
-  LLMTask,
   ManagedResource,
   MCPServer,
   MCPTool,
@@ -130,6 +128,7 @@ import type {
   PortAuditResult,
   PromptVar,
   PromptVersion,
+  ReportTemplate,
   ScanAsset,
   ScanAutoResult,
   ScanDiff,
@@ -174,7 +173,6 @@ import type {
   Tool,
   ToolStat,
   TrafficDetail,
-  EvidenceCandidateItem,
   TrafficEvidenceRef,
   TrafficEvidenceRole,
   TrafficHost,
@@ -182,6 +180,7 @@ import type {
   UpdateCheck,
   UpdateSettings,
   UsageStats,
+  VulnReport,
   WAFBypassResult,
   Webshell,
   WebshellInput,
@@ -359,7 +358,6 @@ function interceptPageQuery(page: number, size: number, filter: InterceptApprova
   return query.toString();
 }
 
-
 export const api = {
   // 后端应用版本号（release 时由 ldflags 注入，默认 "dev"）。
   health: () => get<{ ok: boolean; service: string; version: string }>("/health"),
@@ -388,34 +386,40 @@ export const api = {
 
   // ---- tasks ----
   tasks: () =>
-    get<{ tasks: Task[]; active: string }>("/tasks", { timeoutMs: 8000 }).then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
+    get<{ tasks: Task[]; active: string }>("/tasks", { timeoutMs: 8000 }).then((r) => ({
+      tasks: arr(r.tasks),
+      active: r.active ?? "",
+    })),
   tasksWithTimeout: (timeoutMs = 8000) =>
-    get<{ tasks: Task[]; active: string }>("/tasks", { timeoutMs }).then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
-    // 全局追踪：渗透任务 + POC 漏扫批次 + 子域名枚举的聚合快照（首页 5s 轮询）。
-    // findings/scan_results 为全表真实口径（不再从截断数组累加）。
-    overview: () =>
-      get<{
-        ts: number;
-        server: { version: string; uptime_secs: number };
-        tasks: { items: Task[]; counts: Record<string, number> };
-        scans: { items: ScanTask[]; counts: Record<string, number>; total?: number };
-        subdomains: { items: SubdomainTask[]; counts: Record<string, number> };
-        findings?: {
-          total: number;
-          pending: number;
-          confirmed: number;
-          confirmed_critical: number;
-          confirmed_high: number;
-          confirmed_medium: number;
-          confirmed_low: number;
-          critical: number;
-          high: number;
-          medium: number;
-          low: number;
-          distinct_total: number;
-        };
-        scan_results?: { total: number; with_finding: number; last_24h: number; last_24h_with_finding: number };
-      }>("/overview"),
+    get<{ tasks: Task[]; active: string }>("/tasks", { timeoutMs }).then((r) => ({
+      tasks: arr(r.tasks),
+      active: r.active ?? "",
+    })),
+  // 全局追踪：渗透任务 + POC 漏扫批次 + 子域名枚举的聚合快照（首页 5s 轮询）。
+  // findings/scan_results 为全表真实口径（不再从截断数组累加）。
+  overview: () =>
+    get<{
+      ts: number;
+      server: { version: string; uptime_secs: number };
+      tasks: { items: Task[]; counts: Record<string, number> };
+      scans: { items: ScanTask[]; counts: Record<string, number>; total?: number };
+      subdomains: { items: SubdomainTask[]; counts: Record<string, number> };
+      findings?: {
+        total: number;
+        pending: number;
+        confirmed: number;
+        confirmed_critical: number;
+        confirmed_high: number;
+        confirmed_medium: number;
+        confirmed_low: number;
+        critical: number;
+        high: number;
+        medium: number;
+        low: number;
+        distinct_total: number;
+      };
+      scan_results?: { total: number; with_finding: number; last_24h: number; last_24h_with_finding: number };
+    }>("/overview"),
 
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
   createTask: (input: {
@@ -663,6 +667,96 @@ export const api = {
     ).then((r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 })),
   assetCounts: (taskId = "") =>
     get<Record<string, number>>(`/assets/counts${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`),
+  // 企业「更新」：一键重跑 ICP 查询 + 子域名枚举 + 资产测绘。
+  // ICP 走后台（上游可能几分钟），接口立刻返回已发起的任务清单。
+  refreshCompany: (id: number) =>
+    post<{
+      company_id: number;
+      company_name: string;
+      icp_started: boolean;
+      icp_note?: string;
+      domains: string[];
+      nets: string[];
+      subdomain_task_id?: number;
+      subdomain_created: boolean;
+      subdomain_error?: string;
+      scan_task_id?: number;
+      scan_created: boolean;
+      scan_error?: string;
+    }>(`/companies/${id}/refresh`, {}),
+  // 结构化筛选（关键词 + 多维），服务端分页。列表与导出共用同一套条件。
+  assetsFiltered: (filter: AssetFilter, limit = 50, offset = 0) => {
+    const sp = new URLSearchParams();
+    if (filter.q?.trim()) sp.set("q", filter.q.trim());
+    if (filter.type) sp.set("type", filter.type);
+    if (filter.company_id) sp.set("company_id", String(filter.company_id));
+    if (filter.task_id) sp.set("task_id", String(filter.task_id));
+    if (filter.value_tier) sp.set("value_tier", filter.value_tier);
+    if (filter.status_class) sp.set("status_class", filter.status_class);
+    if (filter.port) sp.set("port", String(filter.port));
+    if (filter.tech) sp.set("tech", filter.tech);
+    if (filter.service_type) sp.set("service_type", filter.service_type);
+    if (filter.honeypot) sp.set("honeypot", filter.honeypot);
+    if (filter.has_finding) sp.set("has_finding", "1");
+    if (filter.sort) sp.set("sort", filter.sort);
+    sp.set("limit", String(limit));
+    sp.set("offset", String(offset));
+    return get<{ count: number; total: number; assets: Asset[]; has_more: boolean }>(
+      `/assets/filter?${sp.toString()}`,
+      { timeoutMs: 30000 },
+    ).then((r) => ({
+      assets: r?.assets ?? [],
+      total: r?.total ?? 0,
+      hasMore: r?.has_more ?? false,
+    }));
+  },
+  // 筛选器各维度的可选值与计数（下拉框用）。
+  assetFilterFacets: () => get<AssetFilterFacets>("/assets/filter/facets", { timeoutMs: 30000 }),
+  // 导出：走 fetch + blob，浏览器不会因 Basic Auth 弹窗，也不会把长 URL 塞进历史记录。
+  exportAssets: async (filter: AssetFilter, format: "csv" | "json" = "csv", ids?: number[]) => {
+    const sp = new URLSearchParams();
+    if (filter.q?.trim()) sp.set("q", filter.q.trim());
+    if (filter.type) sp.set("type", filter.type);
+    if (filter.company_id) sp.set("company_id", String(filter.company_id));
+    if (filter.task_id) sp.set("task_id", String(filter.task_id));
+    if (filter.value_tier) sp.set("value_tier", filter.value_tier);
+    if (filter.status_class) sp.set("status_class", filter.status_class);
+    if (filter.port) sp.set("port", String(filter.port));
+    if (filter.tech) sp.set("tech", filter.tech);
+    if (filter.service_type) sp.set("service_type", filter.service_type);
+    if (filter.honeypot) sp.set("honeypot", filter.honeypot);
+    if (filter.has_finding) sp.set("has_finding", "1");
+    if (filter.sort) sp.set("sort", filter.sort);
+    if (ids?.length) sp.set("ids", ids.join(","));
+    sp.set("format", format);
+    const r = await fetch(`/api/assets/export?${sp.toString()}`, {
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+    if (!r.ok) {
+      let message = `导出失败：${r.status}`;
+      try {
+        const payload = (await r.json()) as { error?: unknown };
+        if (typeof payload.error === "string" && payload.error.trim()) message = payload.error.trim();
+      } catch {
+        /* 非 JSON 错误体，沿用状态码文案 */
+      }
+      throw new Error(message);
+    }
+    const blob = await r.blob();
+    const cd = r.headers.get("Content-Disposition") ?? "";
+    const m = /filename="([^"]+)"/.exec(cd);
+    const name = m?.[1] ?? `jingwei-assets.${format}`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    return { name, size: blob.size };
+  },
   deleteAssets: (ids: number[]) =>
     http<{ deleted: number }>("/assets", { method: "DELETE", body: JSON.stringify({ ids }) }),
   // task-scoped view of the same endpoint — server-side paginated like `assets`
@@ -688,7 +782,9 @@ export const api = {
     get<{ assets: IntentAsset[] }>(`/tasks/${taskId}/intent-assets`).then((r) => arr(r.assets)),
 
   // ---- companies (企业 + 资产范围；归属唯一来源) ----
-  companies: () => get<Company[]>("/companies").then(arr),
+  // 企业列表要带每家的范围规则与资产数，数据量大时给足超时，
+  // 免得机器高负载下被 12 秒默认值掐断。
+  companies: () => get<Company[]>("/companies", { timeoutMs: 60000 }).then(arr),
   createCompany: (name: string, scope: CompanyScopeRule[]) =>
     post<{ id: number; created: boolean; scope_added?: number; scope_invalid?: number; scope_errors?: string[] }>(
       "/companies",
@@ -1639,7 +1735,7 @@ export const api = {
     if (params?.status && params.status !== "all") sp.set("status", params.status);
     if (params?.q?.trim()) sp.set("q", params.q.trim());
     const qs = sp.toString();
-    return get<{ scans: ScanTask[]; total: number }>(`/scans${qs ? "?" + qs : ""}`);
+    return get<{ scans: ScanTask[]; total: number }>(`/scans${qs ? `?${qs}` : ""}`);
   },
   scan: (id: number) => get<ScanTask>(`/scans/${id}`),
   createScan: (input: ScanTaskInput) => post<ScanTask>("/scans", input),
@@ -1721,14 +1817,23 @@ export const api = {
     ).then((r) => ({ items: arr(r.items), total: r.total ?? 0, page: r.page ?? page })),
   // 3 并发（独立会话）批量查询：每条请求内部拆 3 个浏览器进程并发跑
   icpQueryBatch: (companies: string[], concurrency = 3) =>
-    post<{ items: { company: string; total: number; no_record: boolean; domains: string[] | null; registered: number; error?: string }[] }>(
-      "/icp/query-batch",
-      { companies, concurrency },
-    ),
+    post<{
+      items: {
+        company: string;
+        total: number;
+        no_record: boolean;
+        domains: string[] | null;
+        registered: number;
+        error?: string;
+      }[];
+    }>("/icp/query-batch", { companies, concurrency }),
 
   // ---- 子域名枚举（C3）----
   subdomainOptions: () => get<SubdomainOptionsInfo>("/subdomain/options"),
-  subdomainTasks: (limit = 50, search = "") => get<{ tasks?: SubdomainTask[] }>(`/subdomain/tasks?limit=${limit}${search ? `&search=${encodeURIComponent(search)}` : ""}`),
+  subdomainTasks: (limit = 50, search = "") =>
+    get<{ tasks?: SubdomainTask[] }>(
+      `/subdomain/tasks?limit=${limit}${search ? `&search=${encodeURIComponent(search)}` : ""}`,
+    ),
   subdomainTask: (id: number) => get<{ task: SubdomainTask; result_count?: number }>(`/subdomain/tasks/${id}`),
   createSubdomainTask: (input: SubdomainTaskInput) => post<SubdomainTask>("/subdomain/tasks", input),
   cancelSubdomainTask: (id: number) => post<{ canceled: boolean }>(`/subdomain/tasks/${id}/cancel`, {}),
@@ -2075,12 +2180,10 @@ export const api = {
     const fd = new FormData();
     fd.append("name", name);
     fd.append("file", file);
-    return fetch(`/api/report-templates`, { method: "POST", credentials: "same-origin", body: fd }).then(
-      async (r) => {
-        if (!r.ok) throw new Error(`上传模板失败: ${r.status} ${await r.text()}`);
-        return r.json() as Promise<ReportTemplate>;
-      },
-    );
+    return fetch(`/api/report-templates`, { method: "POST", credentials: "same-origin", body: fd }).then(async (r) => {
+      if (!r.ok) throw new Error(`上传模板失败: ${r.status} ${await r.text()}`);
+      return r.json() as Promise<ReportTemplate>;
+    });
   },
   deleteReportTemplate: (id: number) => del<{ deleted: boolean }>(`/report-templates/${id}`),
   // 分页：不传 size 时后端返回全量（兼容旧调用）。
@@ -2090,7 +2193,7 @@ export const api = {
     if (params?.size !== undefined) sp.set("size", String(params.size));
     const q = sp.toString();
     return get<{ reports: VulnReport[]; total?: number; page?: number; size?: number }>(
-      "/vuln-reports" + (q ? "?" + q : ""),
+      `/vuln-reports${q ? `?${q}` : ""}`,
     );
   },
   vulnReport: (id: number) => get<VulnReport>(`/vuln-reports/${id}`),

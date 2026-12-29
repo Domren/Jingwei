@@ -56,6 +56,8 @@ type DiscoverOptions struct {
 	Ports       string
 	Concurrency int
 	Timeout     time.Duration
+	// PortTimeout 端口探测超时（默认 1s），与 Timeout（HTTP 探测 5s）分离。
+	PortTimeout time.Duration
 	// MaxProbes caps HTTP probe candidates；<=0 表示不设上限。
 	MaxProbes int
 	// MaxPortChecks caps the IP x port cross product；<=0 表示不设上限。
@@ -113,6 +115,10 @@ func Discover(ctx context.Context, targets []Target, opts DiscoverOptions) (*Dis
 	if timeout <= 0 {
 		timeout = 900 * time.Millisecond
 	}
+	portTimeout := opts.PortTimeout
+	if portTimeout <= 0 {
+		portTimeout = 1 * time.Second // 端口探测默认 1s，大部分关闭端口 200ms 拒绝
+	}
 	proxy, err := NormalizeProxyURL(opts.Proxy)
 	if err != nil {
 		return nil, err
@@ -124,7 +130,7 @@ func Discover(ctx context.Context, targets []Target, opts DiscoverOptions) (*Dis
 	if proxy != "" {
 		logf("经代理 %s 扫描端口与 Web 服务", proxy)
 	}
-	open, err := scanPortsWithDial(ctx, resolved.IPs, ports, concurrency, timeout, dial, func(done, total int) {
+	open, err := scanPortsWithDial(ctx, resolved.IPs, ports, concurrency, portTimeout, dial, func(done, total int) {
 		if done == total || done%500 == 0 {
 			logf("端口扫描进度 %d/%d", done, total)
 		}

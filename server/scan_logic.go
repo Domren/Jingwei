@@ -156,6 +156,59 @@ func (r *scanRun) runLogicVulnBaseline(services []scanner.WebService, apps []sca
 		return 0
 	}
 
+	// 3b) 为每个 origin 补充常见登录/管理端点（测绘不一定抓到这些路径，
+	// 但 ProbeDefaultCred / probeBrokenAuth / probeAuthBypass 需要它们才能触发）。
+	// 只在 origin 已有端点时补充，避免对纯静态站点浪费请求。
+	commonLoginPaths := []string{
+		"/login", "/admin/login", "/api/auth/login", "/api/login",
+		"/user/login", "/signin", "/admin/Login", "/admin/index.php",
+		"/admin/", "/admin", "/manager/login", "/system/login",
+		"/api/user/info", "/api/admin/info", "/api/me",
+		"/admin/api/login", "/auth/login", "/sso/login",
+	}
+	commonAdminPaths := []string{
+		"/admin/", "/admin", "/manage/", "/manager/",
+		"/dashboard", "/console", "/system/", "/api/admin",
+		"/api/system", "/api/dashboard", "/admin/index",
+	}
+	for origin := range byOrigin {
+		// 补充登录端点
+		hasLogin := false
+		for _, e := range byOrigin[origin] {
+			if strings.Contains(strings.ToLower(e.URL), "/login") || strings.Contains(strings.ToLower(e.URL), "/signin") || strings.Contains(strings.ToLower(e.URL), "/auth") {
+				hasLogin = true
+				break
+			}
+		}
+		if !hasLogin {
+			for _, p := range commonLoginPaths {
+				ep := scanner.LogicEndpoint{URL: origin + p, Method: "GET", Source: "synthetic_login"}
+				u, err := url.Parse(ep.URL)
+				if err != nil || scanner.LogicPathDangerous(ep.URL) {
+					continue
+				}
+				key := "GET " + u.Path
+				if !seen[origin+"|"+key] {
+					seen[origin+"|"+key] = true
+					byOrigin[origin] = append(byOrigin[origin], ep)
+				}
+			}
+		}
+		// 补充管理端点（供 probeVertical / probeAuthBypass）
+		for _, p := range commonAdminPaths {
+			ep := scanner.LogicEndpoint{URL: origin + p, Method: "GET", Source: "synthetic_admin"}
+			u, err := url.Parse(ep.URL)
+			if err != nil || scanner.LogicPathDangerous(ep.URL) {
+				continue
+			}
+			key := "GET " + u.Path
+			if !seen[origin+"|"+key] {
+				seen[origin+"|"+key] = true
+				byOrigin[origin] = append(byOrigin[origin], ep)
+			}
+		}
+	}
+
 	// 4) 按端点数排序，保留前 N 个站点。
 	type og struct {
 		origin string

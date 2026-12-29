@@ -102,8 +102,8 @@ func probeParamAuthBypass(ctx context.Context, client *DeepClient, ep LogicEndpo
 		}
 		out = append(out, LogicFinding{
 			Kind: LogicAuthBypass, URL: nu.String(), Method: "GET",
-			Title: "JS 传参认证绕过（" + desc + "）",
-			Detail: "原请求被拒（" + strconv.Itoa(base.StatusCode) + "），按前端 JS 提取的鉴权参数" + desc + "后返回 200 并拿到数据/成功，认证被绕过。",
+			Title:    "JS 传参认证绕过（" + desc + "）",
+			Detail:   "原请求被拒（" + strconv.Itoa(base.StatusCode) + "），按前端 JS 提取的鉴权参数" + desc + "后返回 200 并拿到数据/成功，认证被绕过。",
 			Severity: "high", StatusCode: resp.StatusCode,
 			Request: formatLogicRequest(req), Response: formatLogicResponse(resp),
 			BaselineResponse: formatLogicResponse(base),

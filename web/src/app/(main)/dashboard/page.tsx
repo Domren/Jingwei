@@ -21,6 +21,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
+import { GlobalClock } from "@/components/global-clock";
 import type {
   Activity,
   Finding,
@@ -549,7 +550,7 @@ export default function DashboardPage() {
             </div>
             <div className="flex items-center gap-2 text-[10px] text-muted-foreground">
               <span>
-                server {overview.server.version} · 已运行{" "}
+                版本：{overview.server.version}　时间：<GlobalClock className="tabular-nums" /> · 已运行{" "}
                 {overview.server.uptime_secs >= 3600
                   ? `${Math.floor(overview.server.uptime_secs / 3600)}h${Math.floor(
                       (overview.server.uptime_secs % 3600) / 60,

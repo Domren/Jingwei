@@ -21,14 +21,14 @@ import (
 
 // 扩展逻辑漏洞类别。
 const (
-	LogicCredLeak       = "credential_leak"     // 凭据明文泄露
-	LogicCredLogin      = "credential_login"    // 泄露凭据登录接管
-	LogicInfoLeak       = "info_leak"           // 敏感信息泄露（调试/报错/源码/phpinfo）
-	LogicSensitiveFile  = "sensitive_file"      // 敏感文件暴露（.git/.env/备份）
-	LogicHardcodedSecret = "hardcoded_secret"   // 硬编码密钥/凭据
-	LogicAPIDocs        = "api_docs_exposure"   // API 文档未授权
-	LogicUserEnum       = "user_enumeration"    // 账号枚举
-	LogicCaptchaWeak    = "captcha_weakness"    // 验证码缺陷
+	LogicCredLeak        = "credential_leak"   // 凭据明文泄露
+	LogicCredLogin       = "credential_login"  // 泄露凭据登录接管
+	LogicInfoLeak        = "info_leak"         // 敏感信息泄露（调试/报错/源码/phpinfo）
+	LogicSensitiveFile   = "sensitive_file"    // 敏感文件暴露（.git/.env/备份）
+	LogicHardcodedSecret = "hardcoded_secret"  // 硬编码密钥/凭据
+	LogicAPIDocs         = "api_docs_exposure" // API 文档未授权
+	LogicUserEnum        = "user_enumeration"  // 账号枚举
+	LogicCaptchaWeak     = "captcha_weakness"  // 验证码缺陷
 )
 
 // reUnicodeEscape 匹配 JSON 里的 \uXXXX 转义。
@@ -89,8 +89,8 @@ func DetectCredLeak(resp DeepResponse) (field, value string, ok bool) {
 	if resp.StatusCode != 200 {
 		return "", "", false
 	}
-	// 只在数据型响应里找（JSON），排除登录页/HTML 脚手架
-	if isFrontendHTML(resp) {
+	// 只在数据型响应里找，排除登录页、前端脚手架及 JS/CSS 静态库正文。
+	if isFrontendHTML(resp) || isStaticResponse(resp) || reAuthFailure.MatchString(resp.Body) {
 		return "", "", false
 	}
 	for _, m := range reCredField.FindAllStringSubmatch(resp.Body, -1) {
@@ -130,7 +130,9 @@ var reHardcodedSecret = []struct {
 	{regexp.MustCompile(`LTAI[A-Za-z0-9]{12,20}`), "阿里云 AccessKeyId"},
 	{regexp.MustCompile(`(?i)(accessKeySecret|access_key_secret|accesskeysecret)["']?\s*[:=]\s*["'][A-Za-z0-9]{20,}["']`), "阿里云 AccessKeySecret"},
 	{regexp.MustCompile(`AKIA[0-9A-Z]{16}`), "AWS AccessKeyId"},
-	{regexp.MustCompile(`-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----`), "私钥"},
+	// 必须同时有 BEGIN、至少一段 base64 正文和 END；JSEncrypt 等库里的
+	// “PRIVATE KEY”解析常量不等于泄露了一把真实私钥。
+	{regexp.MustCompile(`-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----\s+[A-Za-z0-9+/=\s]{40,}-----END (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----`), "私钥"},
 	{regexp.MustCompile(`(?i)(api[_-]?key|apikey|api[_-]?secret|app[_-]?secret|appsecret)["']?\s*[:=]\s*["'][A-Za-z0-9_\-]{16,}["']`), "API Key/Secret"},
 	{regexp.MustCompile(`(?i)(aMapSecret|amap_secret|sentry[_-]?dsn|oss[_-]?secret)["']?\s*[:=]\s*["'][^"']{8,}["']`), "第三方平台密钥"},
 	{regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`), "硬编码 JWT"},
@@ -174,8 +176,8 @@ var logicSensitiveFiles = []struct {
 	{"/www.zip", nil, "整站压缩包暴露"},
 	{"/backup.zip", nil, "备份压缩包暴露"},
 	{"/.idea/workspace.xml", regexp.MustCompile(`(?i)<project|<component`), "IDE 配置暴露"},
-	{"/phpinfo.php", regexp.MustCompile(`(?i)PHP Version|phpinfo`), "phpinfo 探针暴露"},
-	{"/test.php", regexp.MustCompile(`(?i)PHP Version|phpinfo`), "phpinfo 探针暴露"},
+	{"/phpinfo.php", rePHPInfoSig, "phpinfo 探针暴露"},
+	{"/test.php", rePHPInfoSig, "phpinfo 探针暴露"},
 }
 
 // ProbeSensitiveFiles 对 origin 探测常见敏感文件，返回真实暴露的发现。
@@ -193,6 +195,12 @@ func ProbeSensitiveFiles(ctx context.Context, client *DeepClient, origin string,
 		}
 		// 软 404 / 登录页排除
 		if isFrontendHTML(resp) || looksLikeLoginOrDeny(resp) {
+			continue
+		}
+		// 蜜罐/占位服务把完整请求 URL 回显回来，签名里凡是含 `https?://`、裸
+		// `phpinfo` 这类宽泛词的全部会命中（生产上 qiji.wang:6888 就是这么报出
+		// .svn/entries 与 phpinfo 两条的）。先过回显闸门。
+		if bodyEchoesRequestURL(resp.Body, u) {
 			continue
 		}
 		if sf.sig != nil && !sf.sig.MatchString(resp.Body) {
@@ -240,13 +248,34 @@ func ProbeAPIDocs(ctx context.Context, client *DeepClient, origin string, opts L
 		if looksLikeLoginOrDeny(resp) {
 			continue
 		}
-		// 需含 API 文档特征
-		if !regexp.MustCompile(`(?i)(swagger|openapi|"paths"\s*:|"swagger"\s*:|api-docs|knife4j|graphql|redoc|"operations"\s*:|interfaceList)`).MatchString(resp.Body) {
+		// 回显闸门：特征正则含 api-docs / knife4j / graphql / redoc / swagger，
+		// 蜜罐回显的 URL 里正好是这些路径（/v2/api-docs、/graphql、/redoc…），
+		// 不剥掉就会把「回显」当成「真的暴露了接口文档」。
+		if bodyEchoesRequestURL(resp.Body, u) {
 			continue
+		}
+		body := stripEchoedRequest(resp.Body, u, "")
+		// 需含 API 文档特征
+		if !regexp.MustCompile(`(?i)(swagger|openapi|"paths"\s*:|"swagger"\s*:|api-docs|knife4j|graphql|redoc|"operations"\s*:|interfaceList)`).MatchString(body) {
+			continue
+		}
+		// 提取实际 API 路径
+		apiPaths := regexp.MustCompile(`(?i)"(/api/[^"]+|/v\d+/[^"]+|/swagger[^"]*)"`).FindAllStringSubmatch(body, -1)
+		var paths []string
+		seen := map[string]bool{}
+		for _, m := range apiPaths {
+			if !seen[m[1]] {
+				seen[m[1]] = true
+				paths = append(paths, m[1])
+			}
+		}
+		detail := "Swagger/Knife4j/OpenAPI 等接口文档未授权暴露，泄露全部接口与参数，便于进一步越权/注入。"
+		if len(paths) > 0 {
+			detail += fmt.Sprintf(" 实际暴露 %d 个接口（前10）：%s。可直接调用获取数据。", len(paths), strings.Join(paths[:min(len(paths), 10)], ", "))
 		}
 		out = append(out, LogicFinding{
 			Kind: LogicAPIDocs, URL: u, Method: "GET",
-			Title: "API 文档未授权访问", Detail: "Swagger/Knife4j/OpenAPI 等接口文档未授权暴露，泄露全部接口与参数，便于进一步越权/注入。",
+			Title: "API 文档未授权访问", Detail: detail,
 			Severity: "medium", StatusCode: resp.StatusCode,
 			Request: formatLogicRequest(DeepRequest{Method: "GET", URL: u}), Response: formatLogicResponse(resp),
 		})
@@ -284,8 +313,8 @@ func ProbeUserEnum(ctx context.Context, client *DeepClient, loginURL string, opt
 		Kind: LogicUserEnum, URL: loginURL, Method: "POST",
 		Title: "账号枚举", Detail: "登录接口对「账号不存在」与「密码错误」返回不同提示，可枚举有效账号（如 admin）。",
 		Severity: "medium", StatusCode: rExist.StatusCode,
-		Request: formatLogicRequest(DeepRequest{Method: "POST", URL: loginURL, Body: "username=admin&password=WrongPass123"}),
-		Response: formatLogicResponse(rExist),
+		Request:          formatLogicRequest(DeepRequest{Method: "POST", URL: loginURL, Body: "username=admin&password=WrongPass123"}),
+		Response:         formatLogicResponse(rExist),
 		BaselineResponse: formatLogicResponse(rNotExist),
 	}, true
 }
@@ -319,16 +348,8 @@ func ProbeCredLogin(ctx context.Context, client *DeepClient, loginURL, username,
 	body := "username=" + url.QueryEscape(username) + "&password=" + url.QueryEscape(password)
 	req := DeepRequest{Method: "POST", URL: loginURL, Body: body, BodyType: "form", Timeout: opts.Timeout}
 	resp := client.Do(ctx, req)
-	// 登录成功特征：下发会话 Cookie，或响应含成功跳转/令牌，且无错误提示
-	rbody := decodeUnicode(resp.Body)
-	hasSession := resp.Headers.Get("Set-Cookie") != ""
-	successBody := regexp.MustCompile(`(?i)("success"\s*:\s*true|"ok"\s*:\s*true|"token"\s*:|main\.php|dashboard|index\.php|登录成功|location.*main)`).MatchString(rbody)
-	failBody := rePassWrong.MatchString(rbody) || reUserNotExist.MatchString(rbody) ||
-		regexp.MustCompile(`(?i)(用户名或密码错误|登录失败|alert\()`).MatchString(rbody)
-	if failBody {
-		return LogicFinding{}, false
-	}
-	if !hasSession && !successBody {
+	// 登录成功特征：必须过 logicLoginSucceeded 闸门（排除 token:null、resultCode:500、success:false 等失败响应）
+	if !logicLoginSucceeded(resp) {
 		return LogicFinding{}, false
 	}
 	return LogicFinding{

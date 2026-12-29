@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Domren/jingwei/clock"
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/evidence"
 	"github.com/Domren/jingwei/report"
@@ -23,8 +24,9 @@ import (
 	"github.com/Domren/jingwei/verdict"
 )
 
-// deepManager runs the deep-exploitation tasks (verification, exploitation,
-// WAF bypass, webshell injection) one at a time inside the server process.
+// deepManager runs deep-exploitation tasks (verification, exploitation,
+// WAF bypass, webshell injection) with a bounded four-worker pool. Each task
+// still owns its context and tunnel budget; parallelism only changes scheduling.
 type deepManager struct {
 	s    *Server
 	wake chan struct{}
@@ -59,20 +61,39 @@ func (m *deepManager) wakeup() {
 func (m *deepManager) loop(ctx context.Context) {
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
+	// logic_probe 用独立池（4 槽位），LLM 渗透测试任务用另一个池（4 槽位），互不干扰。
+	logicSem := make(chan struct{}, 4)
+	llmSem := make(chan struct{}, 4)
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+	claimLoop:
 		for {
+			// 先 claim 任务，再根据 kind 分到不同池
 			task, budget, err := m.claimNext()
 			if err != nil {
 				log.Printf("[deep] claim queued task: %v", err)
-				break
+				break claimLoop
 			}
 			if task == nil {
-				break
+				break claimLoop
 			}
-			m.run(ctx, task, budget)
+			sem := llmSem
+			if task.Kind == db.DeepTaskLogicProbe {
+				sem = logicSem
+			}
+			select {
+			case sem <- struct{}{}:
+			default:
+				// 池满，放回队列
+				m.s.m.pg.RequeueDeepTask(task.ID)
+				continue
+			}
+			go func(t *db.DeepTask, b proxyBudget) {
+				defer func() { <-sem }()
+				m.run(ctx, t, b)
+			}(task, budget)
 		}
 		select {
 		case <-ctx.Done():
@@ -208,7 +229,8 @@ type deepRun struct {
 }
 
 func (r *deepRun) logf(stage, format string, args ...any) {
-	line := fmt.Sprintf("[%s] %s", stage, fmt.Sprintf(format, args...))
+	// 与 scan 任务一致：落库行带统一时间前缀，全进程同一时间源。
+	line := clock.StampLine(fmt.Sprintf("[%s] %s", stage, fmt.Sprintf(format, args...)))
 	log.Printf("[deep %d] %s", r.task.ID, line)
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -563,6 +585,7 @@ func (r *deepRun) targetTechnologies(target string) ([]string, error) {
 		Ports:         "web",
 		Concurrency:   50,
 		Timeout:       900 * time.Millisecond,
+		PortTimeout:   1 * time.Second,
 		MaxProbes:     50,
 		MaxPortChecks: 2000,
 		Logf:          func(format string, args ...any) { r.logf("discover", format, args...) },
@@ -1519,9 +1542,9 @@ func (s *Server) createDeepTask(w http.ResponseWriter, r *http.Request) {
 	req.Kind = strings.ToLower(strings.TrimSpace(req.Kind))
 	switch req.Kind {
 	case db.DeepTaskVerify, db.DeepTaskExploit, db.DeepTaskWAFBypass, db.DeepTaskWebshellInject,
-		db.DeepTaskSQLiProbe, db.DeepTaskXSSProbe, db.DeepTaskRCE:
+		db.DeepTaskSQLiProbe, db.DeepTaskXSSProbe, db.DeepTaskLogicProbe, db.DeepTaskRCE:
 	default:
-		writeErr(w, 400, "任务类型必须是 verify、exploit、waf_bypass、webshell_inject、sqli_probe、xss_probe 或 rce_verify")
+		writeErr(w, 400, "任务类型必须是 verify、exploit、waf_bypass、webshell_inject、sqli_probe、xss_probe、logic_probe 或 rce_verify")
 		return
 	}
 	req.Target = strings.TrimSpace(req.Target)
@@ -1575,6 +1598,8 @@ func deepTaskLabel(kind string) string {
 		return "SQL 注入专项验证"
 	case db.DeepTaskXSSProbe:
 		return "XSS 专项验证"
+	case db.DeepTaskLogicProbe:
+		return "逻辑漏洞专项探测"
 	case db.DeepTaskRCE:
 		return "RCE 阶梯验证"
 	default:

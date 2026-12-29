@@ -210,7 +210,7 @@ func (d *DB) CreateScanTask(in ScanTaskInput) (*ScanTask, error) {
 		in.Concurrency = 25
 	}
 	if in.TimeoutSeconds <= 0 {
-		in.TimeoutSeconds = 600
+		in.TimeoutSeconds = 0 // 0 = 不限时
 	}
 	row := d.QueryRow(`
 INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
@@ -417,7 +417,7 @@ func (d *DB) CreateScanTaskPOC(in ScanTaskInput, planJSON string, summary map[st
 		in.Concurrency = 25
 	}
 	if in.TimeoutSeconds <= 0 {
-		in.TimeoutSeconds = 600
+		in.TimeoutSeconds = 0 // 0 = 不限时
 	}
 	if planJSON == "" {
 		planJSON = "{}"
@@ -449,7 +449,7 @@ func (d *DB) CreateScanTaskDirectPOC(in ScanTaskInput) (*ScanTask, error) {
 		in.Concurrency = 25
 	}
 	if in.TimeoutSeconds <= 0 {
-		in.TimeoutSeconds = 600
+		in.TimeoutSeconds = 0 // 0 = 不限时
 	}
 	row := d.QueryRow(`
 INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,
@@ -477,7 +477,7 @@ func (d *DB) CreateScanTaskBlocked(in ScanTaskInput) (*ScanTask, error) {
 		in.Concurrency = 25
 	}
 	if in.TimeoutSeconds <= 0 {
-		in.TimeoutSeconds = 600
+		in.TimeoutSeconds = 0 // 0 = 不限时，用户只要单次请求 5s 超时
 	}
 	row := d.QueryRow(`
 INSERT INTO scan_tasks(name, targets, mode, poc_ids, ports, min_severity, fingerprint,

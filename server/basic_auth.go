@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -137,13 +138,31 @@ func (s *Server) requireBasicAuth(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// Throttle before touching bcrypt so a locked-out client cannot keep the
+		// server burning CPU on hash comparisons. clientIP() uses RemoteAddr, so
+		// the counter cannot be reset by rotating a spoofed X-Forwarded-For.
+		ip := clientIP(r)
+		if wait := s.basicAuthLimiter.lockedFor(ip); wait > 0 {
+			log.Printf("basic-auth locked: ip=%s retry_after=%ds", ip, rateLimitSeconds(wait))
+			writeRateLimited(w, wait, "HTTP Basic Auth 失败次数过多，请稍后再试")
+			return
+		}
 		username, password, ok := r.BasicAuth()
 		if !ok || len(password) > maxPasswordBytes || username != cfg.Username ||
 			bcrypt.CompareHashAndPassword([]byte(cfg.PasswordHash), []byte(password)) != nil {
+			if wait := s.basicAuthLimiter.fail(ip); wait > 0 {
+				log.Printf("basic-auth locked: ip=%s retry_after=%ds", ip, rateLimitSeconds(wait))
+				writeRateLimited(w, wait, "HTTP Basic Auth 失败次数过多，请稍后再试")
+				return
+			}
+			// Emit the source IP so an external tool (fail2ban) can ban repeat
+			// offenders. Never log the submitted password.
+			log.Printf("basic-auth failed: ip=%s user=%q", ip, basicAuthLogUser(username))
 			w.Header().Set("WWW-Authenticate", `Basic realm="Jingwei", charset="UTF-8"`)
 			writeErr(w, http.StatusUnauthorized, "请先完成 HTTP Basic Auth 验证")
 			return
 		}
+		s.basicAuthLimiter.success(ip)
 		// Browser API requests already use Authorization: Bearer. A separate
 		// HttpOnly cookie keeps the gate satisfied without replacing that header.
 		if err := s.setBasicAuthCookie(w, r, cfg); err != nil {
@@ -231,4 +250,20 @@ func (s *Server) saveBasicAuthSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, basicAuthPublicSettings(cfg))
+}
+
+// basicAuthLogUser bounds the username written to the log so a hostile client
+// cannot inject newlines or flood the journal with an oversized value.
+func basicAuthLogUser(username string) string {
+	const maxLogUser = 64
+	clean := strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' || unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, username)
+	if len(clean) > maxLogUser {
+		clean = clean[:maxLogUser]
+	}
+	return clean
 }

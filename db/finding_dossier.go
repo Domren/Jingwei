@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"unicode/utf8"
@@ -474,4 +476,264 @@ func (d *DB) ArchiveLegacyReports(ctx context.Context) (int, error) {
 		n++
 	}
 	return n, nil
+}
+
+// =====================================================================
+// 机器产出漏洞的资产定位（逻辑/专项探测等不走 RecordFinding 的写入路径）
+// =====================================================================
+//
+// 为什么单独开一组方法：RecordFinding 走完整档案流程（复现步骤 + 流量快照），
+// 而专项探测（logic_probe / sqli_probe / xss_probe）只有「目标 URL + 原始报文」，
+// 没有结构化复现。它们原先直接调 UpsertFinding(0, 0, ..., nil, key)——taskID、
+// nodeID、assetIDs 全空，asset_url 列更是压根不在 INSERT 语句里。结果是这些
+// 漏洞在库里成了孤儿：按资产树、按任务、按 URL 检索都查不到，页面上显示 0。
+//
+// 这里补的定位能力刻意保持「精确优先、不猜」：
+//   - 资产匹配只认 service/http 的 url 全等，不做 host 兜底。同一 IP 上多端口
+//     service 资产在渗透库里是常态，按 host 匹配会把漏洞挂到错误端口的资产上。
+//   - 匹配不到就不关联，asset_url 仍然写（便于按 URL 检索），绝不伪造资产 id。
+
+// AssetIDByServiceURL 按 service/http 资产的 url 全等查资产 id。
+// 找不到返回 (0, false)；不做 host/端口的模糊兜底，理由见上。
+func (d *DB) AssetIDByServiceURL(rawURL string) (int64, bool) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return 0, false
+	}
+	var id int64
+	err := d.QueryRow(`SELECT id FROM assets
+		WHERE type='service' AND service_type='http' AND url=$1
+		ORDER BY id LIMIT 1`, rawURL).Scan(&id)
+	if err != nil {
+		return 0, false
+	}
+	return id, true
+}
+
+// AssetIDsByServiceURLs 批量版：一次查多个 url，避免逐条 finding 往返数据库。
+// 返回 url -> assetID 映射，只含命中的。
+func (d *DB) AssetIDsByServiceURLs(rawURLs []string) map[string]int64 {
+	out := map[string]int64{}
+	uniq := make([]string, 0, len(rawURLs))
+	seen := map[string]bool{}
+	for _, u := range rawURLs {
+		u = strings.TrimSpace(u)
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		uniq = append(uniq, u)
+	}
+	if len(uniq) == 0 {
+		return out
+	}
+	rows, err := d.Query(`SELECT DISTINCT ON (url) url, id FROM assets
+		WHERE type='service' AND service_type='http' AND url = ANY($1::text[])
+		ORDER BY url, id`, uniq)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var u string
+		var id int64
+		if err := rows.Scan(&u, &id); err != nil {
+			return out
+		}
+		out[u] = id
+	}
+	return out
+}
+
+// AssetIDsByProbeOrigins 是探测类漏洞（logic_probe 等）实际该用的定位入口：
+// 先按 service/http 的 url 全等，miss 再按 host 精确落到域名资产 / IP 资产。
+//
+// 为什么需要第二层：生产上 694 个 logic_probe 任务里只有 11 个 target 存在
+// service/http 资产，其余全是「只登记了域名、没有具体 http service 资产」的站点
+// （assets 里是 type='root_domain' 或 'subdomain'，url 列为空）。只做 url 全等
+// 的话，这些站点的漏洞照样全部落进「未关联资产」，等于修复只覆盖了 1.6%。
+//
+// 为什么第二层仍然安全（这是关键区别，不能退化成按 host 匹配 service 资产）：
+//   - 第一层刻意不做 host 兜底：同一 IP 上多端口 service 资产是渗透库常态，
+//     按 host 匹配 service 会把漏洞挂到错误端口的资产上（生产实测：5 个任务
+//     因此命中 156 行）。
+//   - 第二层只匹配**非 service** 资产：uq_av2_root_domain / uq_av2_ip 都是唯一
+//     索引，subdomain 由 (domain, record_type) 唯一——同一个 host 命中的是
+//     「这个域名/IP 本身」这条资产，不存在「挂到别的端口」的问题。
+//     端口信息仍然保留在 findings.asset_url 里，不丢精度。
+//
+// 优先级：url 全等 > subdomain > root_domain > ip 资产 > 剥 www. 后的 root_domain。
+// 同一 host 命中多条 subdomain（不同 record_type）时取 id 最小的一条，保证结果稳定可复现。
+func (d *DB) AssetIDsByProbeOrigins(origins []string) map[string]int64 {
+	out := d.AssetIDsByServiceURLs(origins)
+
+	// 收集第一层没命中的 origin 的 host。
+	hostToOrigins := map[string][]string{}
+	hostList := make([]string, 0, len(origins))
+	for _, o := range origins {
+		o = strings.TrimSpace(o)
+		if o == "" {
+			continue
+		}
+		if _, ok := out[o]; ok {
+			continue
+		}
+		u, err := url.Parse(o)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		h := u.Hostname()
+		if h == "" {
+			continue
+		}
+		if _, seen := hostToOrigins[h]; !seen {
+			hostList = append(hostList, h)
+		}
+		hostToOrigins[h] = append(hostToOrigins[h], o)
+	}
+	if len(hostList) == 0 {
+		return out
+	}
+
+	// 第二层 a) 域名资产：subdomain 优先于 root_domain。
+	domainAsset := map[string]int64{}
+	rows, err := d.Query(`SELECT DISTINCT ON (domain) domain, id FROM assets
+		WHERE domain = ANY($1::text[]) AND type IN ('subdomain','root_domain')
+		ORDER BY domain, (CASE type WHEN 'subdomain' THEN 0 ELSE 1 END), id`, hostList)
+	if err == nil {
+		for rows.Next() {
+			var dom string
+			var id int64
+			if err := rows.Scan(&dom, &id); err != nil {
+				break
+			}
+			domainAsset[dom] = id
+		}
+		rows.Close()
+	}
+
+	// 第二层 b) IP 资产（host 是 IP 字面量时才会命中）。
+	ipAsset := map[string]int64{}
+	rows2, err := d.Query(`SELECT ip, id FROM assets
+		WHERE type='ip' AND ip = ANY($1::text[])`, hostList)
+	if err == nil {
+		for rows2.Next() {
+			var ip string
+			var id int64
+			if err := rows2.Scan(&ip, &id); err != nil {
+				break
+			}
+			ipAsset[ip] = id
+		}
+		rows2.Close()
+	}
+
+	// 第二层 c) www. 前缀兜底：只退到 root_domain，不退到 subdomain。
+	// 生产上存在「只登记了 example.com，没有 www.example.com 资产」的站点，
+	// 这时把 www.example.com:12124 的漏洞挂到 example.com 的 root_domain 资产上，
+	// 比让它落进「未关联资产」好；root_domain 有唯一索引，不会指错对象。
+	// 刻意只剥 www. 这一个前缀，不做「取最后两段当主域」那种泛化——那会把
+	// a.b.example.com 的漏洞挂到 example.com 上，跨站误挂。
+	wwwHosts := make([]string, 0, len(hostList))
+	for _, h := range hostList {
+		if _, ok := domainAsset[h]; ok {
+			continue
+		}
+		if _, ok := ipAsset[h]; ok {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(h), "www.") && len(h) > 4 {
+			wwwHosts = append(wwwHosts, h[4:])
+		}
+	}
+	rootAsset := map[string]int64{}
+	if len(wwwHosts) > 0 {
+		rows3, err := d.Query(`SELECT domain, id FROM assets
+			WHERE type='root_domain' AND domain = ANY($1::text[])`, wwwHosts)
+		if err == nil {
+			for rows3.Next() {
+				var dom string
+				var id int64
+				if err := rows3.Scan(&dom, &id); err != nil {
+					break
+				}
+				rootAsset[dom] = id
+			}
+			rows3.Close()
+		}
+	}
+
+	for h, os := range hostToOrigins {
+		id, ok := domainAsset[h]
+		if !ok {
+			id, ok = ipAsset[h]
+		}
+		if !ok && len(h) > 4 && strings.HasPrefix(strings.ToLower(h), "www.") {
+			id, ok = rootAsset[h[4:]]
+		}
+		if !ok || id <= 0 {
+			continue
+		}
+		for _, o := range os {
+			out[o] = id
+		}
+	}
+	return out
+}
+
+// LinkFindingAsset 把一条已落库的 finding 关联到资产：
+// 补 asset_url / asset_ids 两列，并同步 finding_assets 关联表。
+//
+// assetIDs 为空时仍然写 asset_url（让「按 URL 检索」和资产树的未关联桶都能用），
+// 但不写 finding_assets——关联表只存真实存在的资产关系。
+// assetURL 为空且 assetIDs 为空时整条调用是 no-op。
+func (d *DB) LinkFindingAsset(findingID int64, assetURL string, assetIDs []int64) error {
+	if findingID <= 0 {
+		return fmt.Errorf("findingID 无效: %d", findingID)
+	}
+	assetURL = strings.TrimSpace(assetURL)
+	if assetURL == "" && len(assetIDs) == 0 {
+		return nil
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	assetIDs = dedupeInt64(assetIDs)
+	aidsJSON, _ := json.Marshal(assetIDs)
+	if assetIDs == nil {
+		aidsJSON = []byte("[]")
+	}
+	// asset_url 只在传了值时覆盖，避免把已有的定位抹掉；
+	// asset_ids 只在本次真的解析出资产时覆盖，避免把已有人工关联清空。
+	if _, err := tx.Exec(`UPDATE findings SET
+		asset_url = CASE WHEN $2 <> '' THEN $2 ELSE asset_url END,
+		asset_ids = CASE WHEN $3::jsonb <> '[]'::jsonb THEN $3::jsonb ELSE asset_ids END
+		WHERE id=$1`, findingID, assetURL, string(aidsJSON)); err != nil {
+		return err
+	}
+	if len(assetIDs) > 0 {
+		if err := syncFindingAssetsTx(tx, findingID, assetIDs, assetURL); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func dedupeInt64(ids []int64) []int64 {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]int64, 0, len(ids))
+	seen := map[int64]bool{}
+	for _, id := range ids {
+		if id <= 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
 }

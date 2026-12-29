@@ -14,21 +14,49 @@ import (
 // 全部只读或仅登录验证，不做破坏性操作。
 
 const (
-	LogicDefaultCred   = "default_credential"   // 默认/弱口令登录接管（critical）
+	LogicDefaultCred   = "default_credential"    // 默认/弱口令登录接管（critical）
 	LogicCORS          = "cors_misconfiguration" // CORS 反射任意 Origin 且允许凭据（high）
-	LogicXFFBypass     = "xff_access_bypass"    // X-Forwarded-For 伪造绕过 IP 门禁（high）
-	LogicFileRead      = "arbitrary_file_read"  // 路径穿越未授权读敏感文件（high）
-	LogicCaptchaBypass = "captcha_bypass"       // 验证码空值/缺字段绕过（中高危，致爆破）
-	LogicSignBypass    = "sign_bypass"          // 签名校验绕过（high）
+	LogicXFFBypass     = "xff_access_bypass"     // X-Forwarded-For 伪造绕过 IP 门禁（high）
+	LogicFileRead      = "arbitrary_file_read"   // 路径穿越未授权读敏感文件（high）
+	LogicCaptchaBypass = "captcha_bypass"        // 验证码空值/缺字段绕过（中高危，致爆破）
+	LogicSignBypass    = "sign_bypass"           // 签名校验绕过（high）
 )
 
 // ---- 默认/弱口令登录接管 ----
-// 云端：RuoYi admin/admin123、帝国CMS admin/admin、Nexus、RabbitMQ guest:guest 等。
+// 覆盖国产系统常见默认凭据：RuoYi、Nacos、Druid、Weblogic、Tomcat、Jenkins、Spring Boot、MySQL、Redis 等
 var logicDefaultCreds = []struct{ user, pass string }{
+	// 通用 admin
 	{"admin", "admin123"}, {"admin", "admin"}, {"admin", "123456"},
-	{"admin", "admin888"}, {"admin", "password"}, {"root", "root"},
-	{"admin", "12345678"}, {"test", "test"}, {"guest", "guest"},
-	{"system", "system"}, {"admin", "111111"}, {"admin", "000000"},
+	{"admin", "admin888"}, {"admin", "password"}, {"admin", "12345678"},
+	{"admin", "111111"}, {"admin", "000000"}, {"admin", "admin666"},
+	{"admin", "admin@123"}, {"admin", "admin@2024"}, {"admin", "Admin@123"},
+	{"admin", "admin123!@#"}, {"admin", "123123"}, {"admin", "666666"},
+	{"admin", "888888"}, {"admin", "999999"}, {"admin", "admin2024"},
+	{"admin", "P@ssw0rd"}, {"admin", "Aa123456"},
+	// root
+	{"root", "root"}, {"root", "123456"}, {"root", "admin"}, {"root", "password"},
+	{"root", "toor"}, {"root", "root123"},
+	// RuoYi（若依）
+	{"admin", "admin123"}, {"ry", "admin123"}, {"ry", "ry123456"},
+	// Nacos
+	{"nacos", "nacos"},
+	// Druid 监控台
+	{"druid", "druid"}, {"admin", "druid"},
+	// Tomcat
+	{"tomcat", "tomcat"}, {"manager", "manager"}, {"admin", "tomcat"},
+	// Jenkins
+	{"admin", "admin123"}, {"admin", "password"},
+	// Weblogic
+	{"weblogic", "weblogic"}, {"weblogic", "welcome1"}, {"weblogic", "weblogic123"},
+	// Spring Boot Admin
+	{"admin", "admin123"},
+	// guest/test
+	{"test", "test"}, {"guest", "guest"}, {"system", "system"},
+	{"user", "user"}, {"demo", "demo"},
+	// 数据库弱口令
+	{"mysql", "mysql"}, {"redis", "redis"}, {"postgres", "postgres"},
+	{"sa", "sa"}, {"sa", "123456"}, {"sa", ""},
+	{"admin", "mysql"}, {"admin", "sql"},
 }
 
 // ProbeDefaultCred 对登录端点尝试少量默认口令，成功登录即判 critical（接管）。
@@ -47,19 +75,15 @@ func ProbeDefaultCred(ctx context.Context, client *DeepClient, loginURL string, 
 		body := "username=" + url.QueryEscape(c.user) + "&password=" + url.QueryEscape(c.pass)
 		req := DeepRequest{Method: "POST", URL: loginURL, Body: body, BodyType: "form", Timeout: opts.Timeout}
 		resp := client.Do(ctx, req)
-		rbody := decodeUnicode(resp.Body)
-		// 成功特征：下发会话/令牌或成功跳转，且无错误提示
-		fail := rePassWrong.MatchString(rbody) || reUserNotExist.MatchString(rbody) ||
-			regexp.MustCompile(`(?i)(用户名或密码错误|登录失败|密码不正确|alert\(|invalid|error)`).MatchString(rbody)
-		success := resp.Headers.Get("Set-Cookie") != "" ||
-			regexp.MustCompile(`(?i)("success"\s*:\s*true|"ok"\s*:\s*true|"token"\s*:|"code"\s*:\s*(0|200)|main\.php|dashboard|登录成功|/index)`).MatchString(rbody)
-		if fail || !success {
+		// 只有非空令牌、明确成功语义或跳转到非登录/错误页且建立会话才算接管。
+		// Set-Cookie 在失败登录中也很常见，不能单独作为成功证据。
+		if !logicLoginSucceeded(resp) {
 			continue
 		}
 		return LogicFinding{
 			Kind: LogicDefaultCred, URL: loginURL, Method: "POST",
-			Title: "默认/弱口令登录接管",
-			Detail: fmt.Sprintf("默认凭据 %s/%s 成功登录并取得会话，管理后台可被完全接管。", c.user, c.pass),
+			Title:    "默认/弱口令登录接管",
+			Detail:   fmt.Sprintf("默认凭据 %s/%s 成功登录并取得会话，管理后台可被完全接管。", c.user, c.pass),
 			Severity: "critical", StatusCode: resp.StatusCode,
 			Request: formatLogicRequest(req), Response: formatLogicResponse(resp),
 		}, true
@@ -68,13 +92,23 @@ func ProbeDefaultCred(ctx context.Context, client *DeepClient, loginURL string, 
 }
 
 // ---- CORS 配置错误（仅带凭据才算高危）----
-// ProbeCORS 发送恶意 Origin，若反射且允许携带凭据 → 跨域读取认证接口（high）。
+// ProbeCORS 发送恶意 Origin；必须用已有会话实际读到受保护数据才确认。
 func ProbeCORS(ctx context.Context, client *DeepClient, ep LogicEndpoint, opts LogicOptions) (LogicFinding, bool) {
+	cookie := ep.Cookie
+	if cookie == "" {
+		cookie = opts.HighPrivCookie
+	}
+	token := ep.AuthToken
+	if token == "" {
+		token = opts.HighPrivToken
+	}
+	// 无会话时无法证明跨域读取认证数据，不报高危。
+	if cookie == "" && token == "" {
+		return LogicFinding{}, false
+	}
 	req := DeepRequest{Method: "GET", URL: ep.URL, Timeout: opts.Timeout,
 		Headers: map[string]string{"Origin": "https://evil-attacker.example"}}
-	if ep.Cookie != "" {
-		req.Cookies = []string{ep.Cookie}
-	}
+	applyLogicAuth(&req, cookie, token)
 	resp := client.Do(ctx, req)
 	acao := resp.Headers.Get("Access-Control-Allow-Origin")
 	acac := strings.ToLower(resp.Headers.Get("Access-Control-Allow-Credentials"))
@@ -87,10 +121,14 @@ func ProbeCORS(ctx context.Context, client *DeepClient, ep LogicEndpoint, opts L
 	if acao == "*" {
 		return LogicFinding{}, false
 	}
+	// 必须在带会话时实际读取到受保护数据；401/公开页面/静态资源均不算。
+	if !looksLikeProtectedData(resp) {
+		return LogicFinding{}, false
+	}
 	return LogicFinding{
 		Kind: LogicCORS, URL: ep.URL, Method: "GET",
-		Title: "CORS 配置错误（允许跨域携带凭据）",
-		Detail: "接口反射任意 Origin 且 Access-Control-Allow-Credentials: true，恶意站点可跨域读取已认证用户的敏感响应。",
+		Title:    "CORS 配置错误（允许跨域携带凭据）",
+		Detail:   "接口反射任意 Origin 且 Access-Control-Allow-Credentials: true，恶意站点可跨域读取已认证用户的敏感响应。",
 		Severity: "high", StatusCode: resp.StatusCode,
 		Request: formatLogicRequest(req), Response: formatLogicResponse(resp),
 	}, true
@@ -112,8 +150,8 @@ func ProbeXFFBypass(ctx context.Context, client *DeepClient, ep LogicEndpoint, b
 		if resp.StatusCode == http.StatusOK && looksLikeData(resp) {
 			return LogicFinding{
 				Kind: LogicXFFBypass, URL: ep.URL, Method: "GET",
-				Title: "X-Forwarded-For 伪造绕过访问控制",
-				Detail: fmt.Sprintf("原请求 %d 被拒，伪造 X-Forwarded-For: %s 后返回 200 并泄露数据，IP 门禁仅信任请求头可被绕过。", base.StatusCode, xff),
+				Title:    "X-Forwarded-For 伪造绕过访问控制",
+				Detail:   fmt.Sprintf("原请求 %d 被拒，伪造 X-Forwarded-For: %s 后返回 200 并泄露数据，IP 门禁仅信任请求头可被绕过。", base.StatusCode, xff),
 				Severity: "high", StatusCode: resp.StatusCode,
 				Request: formatLogicRequest(req), Response: formatLogicResponse(resp),
 				BaselineResponse: formatLogicResponse(base),
@@ -177,8 +215,8 @@ func ProbeFileRead(ctx context.Context, client *DeepClient, ep LogicEndpoint, op
 		if resp.StatusCode == 200 && t.sig.MatchString(resp.Body) {
 			return LogicFinding{
 				Kind: LogicFileRead, URL: testURL, Method: "GET",
-				Title: "路径穿越未授权任意文件读取",
-				Detail: "文件读取接口未校验路径，穿越" + t.desc + "，可窃取配置/凭据/源码。",
+				Title:    "路径穿越未授权任意文件读取",
+				Detail:   "文件读取接口未校验路径，穿越" + t.desc + "，可窃取配置/凭据/源码。",
 				Severity: "high", StatusCode: resp.StatusCode,
 				Request: formatLogicRequest(DeepRequest{Method: "GET", URL: testURL}), Response: formatLogicResponse(resp),
 			}, true
@@ -214,10 +252,10 @@ func ProbeCaptchaBypass(ctx context.Context, client *DeepClient, loginURL string
 	}
 	return LogicFinding{
 		Kind: LogicCaptchaBypass, URL: loginURL, Method: "POST",
-		Title: "验证码绕过（缺字段跳过校验）",
-		Detail: "登录提交不携带验证码字段即跳过验证码校验（转为口令校验），可无限次自动化爆破口令。",
+		Title:    "验证码绕过（缺字段跳过校验）",
+		Detail:   "登录提交不携带验证码字段即跳过验证码校验（转为口令校验），可无限次自动化爆破口令。",
 		Severity: "medium", StatusCode: noCaptcha.StatusCode,
-		Request: formatLogicRequest(DeepRequest{Method: "POST", URL: loginURL, Body: "username=admin&password=wrongpass"}),
+		Request:  formatLogicRequest(DeepRequest{Method: "POST", URL: loginURL, Body: "username=admin&password=wrongpass"}),
 		Response: formatLogicResponse(noCaptcha),
 	}, true
 }
@@ -259,8 +297,8 @@ func ProbeSignBypass(ctx context.Context, client *DeepClient, ep LogicEndpoint, 
 		if !signErr && resp.StatusCode == 200 && (looksLikeData(resp) || regexp.MustCompile(`(?i)("code"\s*:\s*(0|200)|"success"\s*:\s*true)`).MatchString(rb)) {
 			return LogicFinding{
 				Kind: LogicSignBypass, URL: nu.String(), Method: "GET",
-				Title: "签名校验绕过",
-				Detail: fmt.Sprintf("接口验签可被绕过：提交 %s=%q 即通过校验并触达业务，签名形同虚设。", key, forged),
+				Title:    "签名校验绕过",
+				Detail:   fmt.Sprintf("接口验签可被绕过：提交 %s=%q 即通过校验并触达业务，签名形同虚设。", key, forged),
 				Severity: "high", StatusCode: resp.StatusCode,
 				Request: formatLogicRequest(DeepRequest{Method: "GET", URL: nu.String()}), Response: formatLogicResponse(resp),
 			}, true
@@ -342,9 +380,8 @@ func AcquireLogicSessions(ctx context.Context, client *DeepClient, origin string
 				body := "username=" + url.QueryEscape(c.user) + "&password=" + url.QueryEscape(c.pass)
 				resp := client.Do(ctx, DeepRequest{Method: "POST", URL: u, Body: body, BodyType: "form", Timeout: opts.Timeout})
 				ck := cookiesFromResp(resp)
-				rbody := decodeUnicode(resp.Body)
-				success := ck != "" || regexp.MustCompile(`(?i)("success"\s*:\s*true|"ok"\s*:\s*true|"token"\s*:|"code"\s*:\s*(0|200)|登录成功)`).MatchString(rbody)
-				if success && !logicLoginFailBody.MatchString(rbody) && ck != "" {
+				success := logicLoginSucceeded(resp)
+				if success && ck != "" {
 					high = ck
 					break
 				}

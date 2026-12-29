@@ -284,6 +284,12 @@ WHERE id=$1`, id, stage, jsonObject(progress), appendLine)
 	return err
 }
 
+// RequeueDeepTask 把 running 状态的 deep task 放回 queued（池满时放回）。
+func (d *DB) RequeueDeepTask(id int64) error {
+	_, err := d.Exec(`UPDATE deep_tasks SET status='queued', stage='queued' WHERE id=$1 AND status='running'`, id)
+	return err
+}
+
 // FinishDeepTask writes a terminal state only while the task is still running.
 func (d *DB) FinishDeepTask(id int64, status, stage, errMsg string, summary map[string]any) error {
 	_, err := d.Exec(`UPDATE deep_tasks

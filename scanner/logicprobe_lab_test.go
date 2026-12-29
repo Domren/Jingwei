@@ -76,19 +76,19 @@ func TestLogicProbeLab(t *testing.T) {
 	endpoints = append(endpoints, LogicEndpoint{URL: base + "/login", Method: "GET", Source: "lab"})
 
 	// 综合场景（参考云端真实发现）
-	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/admin/users", Method: "GET", Source: "lab"}) // 凭据明文泄露→登录链
-	endpoints = append(endpoints, LogicEndpoint{URL: base + "/debug/trace", Method: "GET", Source: "lab"})           // 调试信息泄露
-	endpoints = append(endpoints, LogicEndpoint{URL: base + "/phpinfo.php", Method: "GET", Source: "lab"})           // phpinfo
-	endpoints = append(endpoints, LogicEndpoint{URL: base + "/static/config.js", Method: "GET", Source: "lab"})      // 硬编码密钥
-	endpoints = append(endpoints, LogicEndpoint{URL: base + "/captcha.php", Method: "GET", Source: "lab"})           // 验证码缺陷
-	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/auth/login", Method: "POST", Source: "lab"})       // 账号枚举
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/admin/users", Method: "GET", Source: "lab"})  // 凭据明文泄露→登录链
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/debug/trace", Method: "GET", Source: "lab"})      // 调试信息泄露
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/phpinfo.php", Method: "GET", Source: "lab"})      // phpinfo
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/static/config.js", Method: "GET", Source: "lab"}) // 硬编码密钥
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/captcha.php", Method: "GET", Source: "lab"})      // 验证码缺陷
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/auth/login", Method: "POST", Source: "lab"})  // 账号枚举
 	// 访问控制/认证 weakness 扩展场景
-	endpoints = append(endpoints, LogicEndpoint{URL: base + "/admin/login", Method: "POST", Source: "lab"})          // 默认口令接管
-	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/cors/data", Method: "GET", Source: "lab"})         // CORS 错误配置
-	endpoints = append(endpoints, LogicEndpoint{URL: base + "/internal/roster", Method: "GET", Source: "lab"})       // XFF 绕过
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/admin/login", Method: "POST", Source: "lab"})                          // 默认口令接管
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/cors/data", Method: "GET", Source: "lab"})                         // CORS 错误配置
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/internal/roster", Method: "GET", Source: "lab"})                       // XFF 绕过
 	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/file/download?filename=report.txt", Method: "GET", Source: "lab"}) // 路径穿越
-	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/login/captcha", Method: "POST", Source: "lab"})    // 验证码绕过
-	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/notify?sign=realsign123", Method: "GET", Source: "lab"}) // 签名绕过
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/login/captcha", Method: "POST", Source: "lab"})                    // 验证码绕过
+	endpoints = append(endpoints, LogicEndpoint{URL: base + "/api/notify?sign=realsign123", Method: "GET", Source: "lab"})           // 签名绕过
 	// 敏感文件 / API 文档由 LogicProbe 按 origin 自动扫描（.git/.env/backup.sql/v2/api-docs）
 
 	findings := LogicProbe(context.Background(), endpoints, LogicOptions{

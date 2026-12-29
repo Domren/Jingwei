@@ -25,6 +25,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
 	"github.com/Domren/jingwei/agent"
+	"github.com/Domren/jingwei/clock"
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/intercept"
 	"github.com/Domren/jingwei/internal/tmpstore"
@@ -85,6 +86,10 @@ type Server struct {
 	loginLimiter authLoginLimiter
 	captchaRate  authWindowLimiter
 	captchaStore sliderChallengeStore
+
+	// Kept separate from loginLimiter so gate brute force cannot lock the
+	// operator out of the Jingwei login form (and vice versa).
+	basicAuthLimiter authLoginLimiter
 
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
@@ -975,6 +980,11 @@ func (s *Server) Handler() http.Handler {
 	// asset system
 	mux.HandleFunc("GET /api/assets", s.listAssets)
 	mux.HandleFunc("GET /api/assets/counts", s.assetCounts)
+	// 结构化筛选与导出。filter/facets/export 是字面量段，比 {id} 更具体，
+	// 不会被 /api/assets/{id}/intelligence 抢走。
+	mux.HandleFunc("GET /api/assets/filter", s.listAssetsFiltered)
+	mux.HandleFunc("GET /api/assets/filter/facets", s.assetFilterFacets)
+	mux.HandleFunc("GET /api/assets/export", s.exportAssets)
 	mux.HandleFunc("POST /api/assets", s.insertAssets)
 	mux.HandleFunc("DELETE /api/assets", s.deleteAssets)
 
@@ -985,6 +995,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/companies/{id}", s.deleteCompany)
 	mux.HandleFunc("POST /api/companies/delete/batch", s.deleteCompaniesBatch)
 	mux.HandleFunc("POST /api/companies/{id}/scope", s.addCompanyScope)
+	// 企业「更新」：一键重跑 ICP 查询 + 子域名枚举 + 资产测绘。
+	mux.HandleFunc("POST /api/companies/{id}/refresh", s.refreshCompany)
 	mux.HandleFunc("POST /api/companies/reattribute", s.reattribute)
 
 	mux.HandleFunc("GET /api/exploration/frontier", s.frontier)
@@ -1367,7 +1379,25 @@ func (s *Server) Handler() http.Handler {
 // --- handlers ---
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"ok": true, "service": "jingwei", "version": BuildVersion})
+	// 前端据此把浏览器时钟对齐到服务端统一时间源（clock 包），
+	// 并在版本号旁展示同一个时间。
+	calibrations, calibratedAt, offset, lastDrift := clock.Stats()
+	writeJSON(w, 200, map[string]any{
+		"ok":      true,
+		"service": "jingwei",
+		"version": BuildVersion,
+		"time": map[string]any{
+			"now":           clock.Now().Format(clock.LayoutFull),
+			"hms":           clock.TimeString(),
+			"civil":         clock.CivilString(),
+			"unix_ms":       clock.Now().UnixMilli(),
+			"offset":        offset.String(),
+			"calibrations":  calibrations,
+			"calibrated_at": calibratedAt.Format(clock.LayoutFull),
+			"last_drift":    lastDrift.String(),
+			"interval":      clock.RecalibrateInterval.String(),
+		},
+	})
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {

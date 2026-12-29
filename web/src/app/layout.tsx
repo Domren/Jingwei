@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import type { Metadata } from "next";
 
 import { Toaster } from "@/components/ui/sonner";
+import { GlobalClockBoot } from "@/components/global-clock-boot";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { APP_CONFIG } from "@/config/app-config";
 import { fontVars } from "@/lib/fonts/registry";
@@ -49,6 +50,7 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
             navbarStyle={navbar_style}
             font={font}
           >
+            <GlobalClockBoot />
             {children}
             <Toaster />
           </PreferencesStoreProvider>

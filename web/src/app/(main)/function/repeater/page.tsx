@@ -13,6 +13,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { formatCivil, serverNow } from "@/lib/global-clock";
 
 // 请求重发：把改过的原始报文按字节发给目标，拿回原始响应。
 //
@@ -24,12 +25,6 @@ import { api } from "@/lib/api";
 const CLOCK_PREF_KEY = "jingwei.repeater.clock";
 // R17：流量页「按原始字节发到重发」的交接键（base64 的完整原始报文）。
 const RAW_B64_KEY = "jingwei.repeater.raw_b64";
-
-/** 公历带秒的时刻，例：2026年11月03日 13:45:09。 */
-function formatCivilClock(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}年${pad(d.getMonth() + 1)}月${pad(d.getDate())}日 ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
 
 const SAMPLE = `GET / HTTP/1.1
 Host: example.com
@@ -108,14 +103,15 @@ export default function RepeaterPage() {
   const [sending, setSending] = React.useState(false);
   const [result, setResult] = React.useState<SendResult | null>(null);
 
-  // 时钟走的是浏览器本地时间：先空着，挂载后才填，静态导出的首屏与服务端渲染不比对错。
+  // 时钟走全局统一时间（serverNow 已对齐服务端 clock 包）：先空着，挂载后才填，
+  // 静态导出的首屏与服务端渲染不比对错。
   const [clock, setClock] = React.useState<Date | null>(null);
   // 位置只有一个数：相对正文区中心的水平偏移，0 就是居中，左右各拖到行边缘为止。
   const [clockOffset, setClockOffset] = React.useState(0);
   const clockDrag = React.useRef<{ startX: number; startOffset: number; room: number } | null>(null);
 
   React.useEffect(() => {
-    const tick = () => setClock(new Date());
+    const tick = () => setClock(serverNow());
     tick();
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
@@ -302,7 +298,7 @@ export default function RepeaterPage() {
             onPointerUp={onClockPointerEnd}
             onPointerCancel={onClockPointerEnd}
           >
-            {formatCivilClock(clock)}
+            {formatCivil(clock)}
           </span>
         ) : null}
       </div>

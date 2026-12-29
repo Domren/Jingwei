@@ -1,12 +1,16 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -244,7 +248,7 @@ func TestBasicAuthGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
+	for i, tc := range []struct {
 		name, path, user, pass, bearer string
 		cookie                         *http.Cookie
 		want                           int
@@ -266,6 +270,9 @@ func TestBasicAuthGate(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest("GET", tc.path, nil)
+			// Each case gets its own source address: the gate now throttles per
+			// IP, and a shared address would lock every later case out.
+			r.RemoteAddr = "198.51.100." + strconv.Itoa(i+1) + ":1234"
 			if tc.user != "" {
 				r.SetBasicAuth(tc.user, tc.pass)
 			}
@@ -527,5 +534,123 @@ func TestBasicAuthPostgresLoginFlow(t *testing.T) {
 	restarted.Handler().ServeHTTP(w, r)
 	if w.Code != 200 {
 		t.Fatalf("disable with gate cookie and JWT: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// A single source IP that keeps sending wrong credentials must be locked out,
+// and a different IP must stay unaffected by that lockout.
+func TestBasicAuthGateThrottlesPerIP(t *testing.T) {
+	s, _ := basicAuthTestServer(t)
+	h := s.requireBasicAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	if w := saveBasicAuthForTest(s, `{"enabled":true,"username":"entry","password":"密码:test-pass"}`); w.Code != 200 {
+		t.Fatalf("enable: %s", w.Body.String())
+	}
+	newReq := func(ip string) *http.Request {
+		r := httptest.NewRequest("GET", "/login", nil)
+		r.RemoteAddr = ip + ":1234"
+		r.SetBasicAuth("entry", "wrong")
+		return r
+	}
+	for i := 1; i < authMaxFailures; i++ {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, newReq("203.0.113.7"))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: status=%d want 401", i, w.Code)
+		}
+	}
+	// The attempt that reaches the threshold must lock the client out.
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, newReq("203.0.113.7"))
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("threshold attempt: status=%d want 429: %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get("Retry-After") == "" {
+		t.Fatal("lockout response must carry Retry-After")
+	}
+	// Still locked, and the lock must not consume further bcrypt work.
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, newReq("203.0.113.7"))
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("locked client: status=%d want 429", w.Code)
+	}
+	// Correct credentials from the locked IP must stay rejected.
+	r := httptest.NewRequest("GET", "/login", nil)
+	r.RemoteAddr = "203.0.113.7:1234"
+	r.SetBasicAuth("entry", "密码:test-pass")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("locked client with correct password: status=%d want 429", w.Code)
+	}
+	// A different source IP is unaffected.
+	r = httptest.NewRequest("GET", "/login", nil)
+	r.RemoteAddr = "203.0.113.8:1234"
+	r.SetBasicAuth("entry", "密码:test-pass")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 204 {
+		t.Fatalf("other IP rejected: status=%d want 204: %s", w.Code, w.Body.String())
+	}
+}
+
+// A successful login clears the failure counter for that IP.
+func TestBasicAuthGateSuccessClearsFailures(t *testing.T) {
+	s, _ := basicAuthTestServer(t)
+	h := s.requireBasicAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	if w := saveBasicAuthForTest(s, `{"enabled":true,"username":"entry","password":"密码:test-pass"}`); w.Code != 200 {
+		t.Fatalf("enable: %s", w.Body.String())
+	}
+	for i := 0; i < authMaxFailures-1; i++ {
+		r := httptest.NewRequest("GET", "/login", nil)
+		r.RemoteAddr = "203.0.113.20:1234"
+		r.SetBasicAuth("entry", "wrong")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: status=%d want 401", i, w.Code)
+		}
+	}
+	r := httptest.NewRequest("GET", "/login", nil)
+	r.RemoteAddr = "203.0.113.20:1234"
+	r.SetBasicAuth("entry", "密码:test-pass")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 204 {
+		t.Fatalf("correct credentials: status=%d want 204: %s", w.Code, w.Body.String())
+	}
+	// The counter must be back to zero, so a full new window is available.
+	for i := 0; i < authMaxFailures-1; i++ {
+		r := httptest.NewRequest("GET", "/login", nil)
+		r.RemoteAddr = "203.0.113.20:1234"
+		r.SetBasicAuth("entry", "wrong")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("post-success attempt %d: status=%d want 401", i, w.Code)
+		}
+	}
+}
+
+// The locked-out log line must never contain the submitted password.
+func TestBasicAuthGateLogsSourceIPWithoutPassword(t *testing.T) {
+	s, _ := basicAuthTestServer(t)
+	h := s.requireBasicAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	if w := saveBasicAuthForTest(s, `{"enabled":true,"username":"entry","password":"密码:test-pass"}`); w.Code != 200 {
+		t.Fatalf("enable: %s", w.Body.String())
+	}
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	r := httptest.NewRequest("GET", "/login", nil)
+	r.RemoteAddr = "203.0.113.30:1234"
+	r.SetBasicAuth("entry", "super-secret-attempt")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	out := buf.String()
+	if !strings.Contains(out, "basic-auth failed") || !strings.Contains(out, "203.0.113.30") {
+		t.Fatalf("failure log must record the source IP: %q", out)
+	}
+	if strings.Contains(out, "super-secret-attempt") {
+		t.Fatalf("failure log leaked the submitted password: %q", out)
 	}
 }

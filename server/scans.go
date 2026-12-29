@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Domren/jingwei/clock"
 	"github.com/Domren/jingwei/db"
 	"github.com/Domren/jingwei/evidence"
 	"github.com/Domren/jingwei/honeydetect"
@@ -270,10 +271,14 @@ func (m *scanManager) run(parent context.Context, task *db.ScanTask, budget prox
 	// 全程都算这一条通道上的负载。
 	defer m.s.tunnels.release(budget)
 	timeout := time.Duration(task.TimeoutSeconds) * time.Second
+	var ctx context.Context
+	var cancel context.CancelFunc
 	if timeout <= 0 {
-		timeout = 10 * time.Minute
+		// 0 = 不限时，用户只要单次请求 5s 超时，不设任务级墙钟
+		ctx, cancel = context.WithCancel(parent)
+	} else {
+		ctx, cancel = context.WithTimeout(parent, timeout)
 	}
-	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	m.mu.Lock()
@@ -336,7 +341,9 @@ type scanRun struct {
 }
 
 func (r *scanRun) logf(stage, format string, args ...any) {
-	line := fmt.Sprintf("[%s] %s", stage, fmt.Sprintf(format, args...))
+	// 落库行带统一时间前缀（clock 包，全进程同一时间源）；容器标准输出仍用
+	// 标准 logger 自带的时间戳，两者同源同秒，方便对照。
+	line := clock.StampLine(fmt.Sprintf("[%s] %s", stage, fmt.Sprintf(format, args...)))
 	log.Printf("[scan %d] %s", r.task.ID, line)
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -443,12 +450,13 @@ func (r *scanRun) execute() (status, stage, errMsg string, summary map[string]an
 			targets = append(targets, kept...)
 		}
 	}
-	probeConcurrency := r.budget.clampProbes(200)
+	probeConcurrency := r.budget.clampProbes(100)
 	r.logf("discover", "开始资产发现：%d 个目标，端口策略 %s（探测并发 %d）", len(targets), r.task.Ports, probeConcurrency)
 	res, err := scanner.Discover(r.ctx, targets, scanner.DiscoverOptions{
 		Ports:       r.task.Ports,
 		Concurrency: probeConcurrency,
-		Timeout:     900 * time.Millisecond,
+		Timeout:     5 * time.Second, // HTTP 探测 5s
+		PortTimeout: 1 * time.Second, // 端口探测 1s（大部分关闭端口 200ms 拒绝）
 		// 2026-12-18：按需取消上限（0 = 不限）：探测候选数、端口探测预算、IP 展开数都不再封顶，
 		// 避免大目标直接失败或被静默截断；全端口策略不变。
 		MaxProbes:             0,
@@ -477,14 +485,19 @@ func (r *scanRun) execute() (status, stage, errMsg string, summary map[string]an
 	summary["assets"] = assetCount
 	summary["exposure_findings"] = exposureFindings
 
-	appSystems, appLinked := r.runAppDiscovery(res, assets)
+	// 资产测绘只登记 http(s)://IP:端口 根 Web 资产：不再做应用层子路径/目录探测。
+	var appSystems []scanner.AppSystem
+	appLinked := 0
+	if r.task.Mode != "recon" {
+		appSystems, appLinked = r.runAppDiscovery(res, assets)
+	}
 	summary["app_systems"] = len(appSystems)
 	if len(appSystems) > 0 {
 		summary["app_systems_linked"] = appLinked
 	}
 	// P2 2026-12-17：资产/端口独立测绘模式（旁路）。recon 模式只做端口扫描、
-	// 服务指纹、HTTP(S) 探测、应用系统发现与资产入库/关联，不跑目录枚举、
-	// 弱口令、POC 漏扫与深度利用。用户口径：测绘不强制依赖 POC 启动，能单独做。
+	// 服务指纹、HTTP(S) 探测、根 Web 资产入库/关联，不跑应用层路径发现（目录探测）、
+	// 目录枚举、弱口令、POC 漏扫与深度利用。
 	// 资产已由 persistDiscovery + runAppDiscovery 全部登记并关联到本任务。
 	if r.task.Mode == "recon" {
 		r.logf("discover", "资产测绘模式完成：IP %d / 端口 %d / Web 服务 %d / 应用系统 %d / 关联资产 %d",
@@ -1170,8 +1183,17 @@ func (r *scanRun) registerDirectPOCAssets(services []scanner.WebService) (*scanA
 	for _, svc := range services {
 		status := svc.StatusCode
 		length := svc.ContentLength
+		// 统一归并：Web 资产登记到 http(s)://IP:端口 根地址
+		assetURL := svc.URL
+		if svc.IP != "" && svc.Port > 0 {
+			scheme := "http"
+			if svc.Scheme == "https" {
+				scheme = "https"
+			}
+			assetURL = fmt.Sprintf("%s://%s:%d", scheme, svc.IP, svc.Port)
+		}
 		id, err := r.pg.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
-			URL:           svc.URL,
+			URL:           assetURL,
 			Technologies:  svc.Technologies,
 			StatusCode:    &status,
 			ContentLength: &length,
@@ -1179,16 +1201,16 @@ func (r *scanRun) registerDirectPOCAssets(services []scanner.WebService) (*scanA
 			IP:            svc.IP,
 		})
 		if err != nil {
-			r.logf("discover", "写入 Web 资产失败 %s: %v", svc.URL, err)
+			r.logf("discover", "写入 Web 资产失败 %s: %v", assetURL, err)
 			continue
 		}
-		idx.addService(svc.URL, id)
+		idx.addService(assetURL, id)
 		note := ""
 		if svc.Server != "" {
 			note = "Server: " + svc.Server
 		}
 		if err := r.pg.AddScanTaskAsset(r.task.ID, db.ScanTaskAsset{
-			AssetID: id, AssetType: "service", Host: svc.Host, URL: svc.URL, Note: note,
+			AssetID: id, AssetType: "service", Host: svc.Host, URL: assetURL, Note: note,
 			StatusCode: &status, PageTitle: svc.Title, Technologies: svc.Technologies,
 		}); err != nil {
 			r.logf("discover", "关联 Web 资产失败 %s: %v", svc.URL, err)
@@ -1862,8 +1884,18 @@ func (r *scanRun) persistDiscovery(res *scanner.DiscoverResult) (*scanAssetIndex
 	for _, svc := range res.Services {
 		status := svc.StatusCode
 		length := svc.ContentLength
+		// 统一归并：Web 资产登记到 http(s)://IP:端口 根地址，不带子路径。
+		// 域名 URL 解析到 IP:端口，归并到 IP:端口格式（两边规则统一）。
+		assetURL := svc.URL
+		if svc.IP != "" && svc.Port > 0 {
+			scheme := "http"
+			if svc.Scheme == "https" {
+				scheme = "https"
+			}
+			assetURL = fmt.Sprintf("%s://%s:%d", scheme, svc.IP, svc.Port)
+		}
 		id, err := r.pg.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
-			URL:           svc.URL,
+			URL:           assetURL,
 			Technologies:  svc.Technologies,
 			StatusCode:    &status,
 			ContentLength: &length,
@@ -1871,16 +1903,16 @@ func (r *scanRun) persistDiscovery(res *scanner.DiscoverResult) (*scanAssetIndex
 			IP:            svc.IP,
 		})
 		if err != nil {
-			r.logf("discover", "写入 Web 资产失败 %s: %v", svc.URL, err)
+			r.logf("discover", "写入 Web 资产失败 %s: %v", assetURL, err)
 			continue
 		}
-		idx.addService(svc.URL, id)
+		idx.addService(assetURL, id)
 		note := ""
 		if svc.Server != "" {
 			note = "Server: " + svc.Server
 		}
 		if err := r.pg.AddScanTaskAsset(r.task.ID, db.ScanTaskAsset{
-			AssetID: id, AssetType: "service", Host: svc.Host, URL: svc.URL, Note: note,
+			AssetID: id, AssetType: "service", Host: svc.Host, URL: assetURL, Note: note,
 			StatusCode: &status, PageTitle: svc.Title, Technologies: svc.Technologies,
 		}); err != nil {
 			r.logf("discover", "关联 Web 资产失败 %s: %v", svc.URL, err)
@@ -3018,13 +3050,7 @@ func (s *Server) createScanTask(w http.ResponseWriter, r *http.Request) {
 		req.Concurrency = 100
 	}
 	if req.TimeoutSeconds <= 0 {
-		req.TimeoutSeconds = 1200
-	}
-	if req.TimeoutSeconds < 30 {
-		req.TimeoutSeconds = 30
-	}
-	if req.TimeoutSeconds > 7200 {
-		req.TimeoutSeconds = 7200
+		req.TimeoutSeconds = 0 // 0 = 不限时，用户只要单次请求 5s 超时
 	}
 	req.Proxy = strings.TrimSpace(req.Proxy)
 	if req.Proxy != "" {

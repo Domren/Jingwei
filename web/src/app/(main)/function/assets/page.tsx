@@ -8,15 +8,17 @@ import {
   BuildingIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  DownloadIcon,
   GlobeIcon,
   KeyRoundIcon,
   LayoutTemplateIcon,
-  LinkIcon,
   type LucideIcon,
   NetworkIcon,
   RefreshCwIcon,
+  SearchIcon,
   SmartphoneIcon,
   Trash2Icon,
+  XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -63,32 +65,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
-import type { Asset, Company, CompanyScopeRule, POCTemplate } from "@/lib/types";
+import type { Asset, AssetFilter, AssetFilterFacets, Company, CompanyScopeRule, POCTemplate } from "@/lib/types";
 import { cn } from "@/lib/utils";
-
-const METHOD_COLOR: Record<string, string> = {
-  GET: "bg-emerald-100 text-emerald-700",
-  POST: "bg-blue-100 text-blue-700",
-  PUT: "bg-amber-100 text-amber-700",
-  PATCH: "bg-orange-100 text-orange-700",
-  DELETE: "bg-red-100 text-red-700",
-  HEAD: "bg-purple-100 text-purple-700",
-  OPTIONS: "bg-slate-100 text-slate-600",
-};
-
-function MethodBadge({ method }: { method: string }) {
-  const m = method.toUpperCase();
-  return (
-    <span
-      className={cn(
-        "inline-block rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none",
-        METHOD_COLOR[m] ?? "bg-muted text-muted-foreground",
-      )}
-    >
-      {m || "—"}
-    </span>
-  );
-}
 
 function statusTone(code: number) {
   if (code >= 500) return "text-red-500";
@@ -107,7 +85,6 @@ const TABS: { key: string; label: string; icon: LucideIcon }[] = [
   { key: "subdomain", label: "子域名", icon: GlobeIcon },
   { key: "app", label: "应用", icon: SmartphoneIcon },
   { key: "service", label: "服务", icon: LayoutTemplateIcon },
-  { key: "endpoint", label: "接口", icon: LinkIcon },
 ];
 
 function AssetsContent() {
@@ -146,8 +123,26 @@ function AssetsContent() {
   const [total, setTotal] = React.useState(0);
   const [companies, setCompanies] = React.useState<Company[]>([]);
   const [counts, setCounts] = React.useState<Record<string, number>>({});
+  // 加载失败要可见：静默吞错会让空列表看起来像「数据没了」。
+  const [companiesError, setCompaniesError] = React.useState("");
+  const [countsError, setCountsError] = React.useState("");
   const [tab, setTab] = React.useState("company");
   const [query, setQuery] = React.useState("");
+  // ---- 结构化筛选（关键词 + 多维）----
+  // 与 DSL 搜索并存：DSL 要懂语法，筛选面板给不熟语法的人用。
+  // 任一条件非空时走 /api/assets/filter，否则保持原有按 type 分页的行为。
+  const [kw, setKw] = React.useState("");
+  const [kwQ, setKwQ] = React.useState("");
+  const [fCompany, setFCompany] = React.useState("");
+  const [fTier, setFTier] = React.useState("");
+  const [fStatus, setFStatus] = React.useState("");
+  const [fServiceType, setFServiceType] = React.useState("");
+  const [fTech, setFTech] = React.useState("");
+  const [fHoneypot, setFHoneypot] = React.useState("");
+  const [fHasFinding, setFHasFinding] = React.useState(false);
+  const [fSort, setFSort] = React.useState("");
+  const [facets, setFacets] = React.useState<AssetFilterFacets | null>(null);
+  const [exporting, setExporting] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
   const [page, setPage] = React.useState(0);
@@ -177,6 +172,7 @@ function AssetsContent() {
       .companies()
       .then((list) => {
         setCompanies(list);
+        setCompaniesError("");
         // A company deleted elsewhere must not stay selected, or the batch would
         // report a deletion that never happened.
         setCompanySelected((prev) => {
@@ -188,14 +184,19 @@ function AssetsContent() {
           return next.size === prev.size ? prev : next;
         });
       })
-      .catch(() => {
-        /* Keep the last successful company snapshot on a transient failure. */
+      .catch((e) => {
+        // 保留上一次快照，但必须让用户知道加载失败了：
+        // 静默吞错会让「企业」页看起来像「数据没了」，而实际只是这次没拉到。
+        setCompaniesError(String((e as Error)?.message ?? e));
       });
     api
       .assetCounts()
-      .then(setCounts)
-      .catch(() => {
-        /* Keep the last successful counters on a transient failure. */
+      .then((c) => {
+        setCounts(c);
+        setCountsError("");
+      })
+      .catch((e) => {
+        setCountsError(String((e as Error)?.message ?? e));
       });
   }, []);
 
@@ -270,7 +271,7 @@ function AssetsContent() {
       setSelected(new Set());
       refresh();
     } catch (e) {
-      toast.error("删除失败：" + String((e as Error)?.message ?? e));
+      toast.error(`删除失败：${String((e as Error)?.message ?? e)}`);
     } finally {
       setDeleting(false);
       setDeleteOpen(false);
@@ -291,7 +292,7 @@ function AssetsContent() {
       toast.success(parts.join("，"));
       refresh();
     } catch (e) {
-      toast.error("删除失败：" + String((e as Error)?.message ?? e));
+      toast.error(`删除失败：${String((e as Error)?.message ?? e)}`);
     } finally {
       setCompanyDeleting(false);
       setCompanyDeleteTargets([]);
@@ -320,7 +321,28 @@ function AssetsContent() {
 
   const dslMode = query.trim() !== "";
 
+  const assetFilter: AssetFilter = React.useMemo(() => {
+    const f: AssetFilter = {};
+    if (kwQ) f.q = kwQ;
+    if (fCompany) f.company_id = Number(fCompany);
+    if (fTier) f.value_tier = fTier;
+    if (fStatus) f.status_class = fStatus;
+    if (fServiceType) f.service_type = fServiceType;
+    if (fTech) f.tech = fTech;
+    if (fHoneypot) f.honeypot = fHoneypot;
+    if (fHasFinding) f.has_finding = true;
+    if (fSort) f.sort = fSort;
+    return f;
+  }, [kwQ, fCompany, fTier, fStatus, fServiceType, fTech, fHoneypot, fHasFinding, fSort]);
+
+  // 有任一结构化条件才算「筛选模式」；此时忽略 DSL（两者都是服务端过滤，混用语义不清）。
+  const filterMode = Object.keys(assetFilter).length > 0;
+
+  // 筛选条件变化时回到第一页：否则停留在超出范围的页码上会一直显示空表。
+  React.useEffect(() => setPage(0), []);
+
   // Server-side paginated page loader for the active data tab (company tab excluded).
+  // 筛选模式（filterMode）下忽略 DSL：两者都是服务端过滤，混用语义不清。
   // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
   React.useEffect(() => {
     if (tab === "company") return;
@@ -330,7 +352,11 @@ function AssetsContent() {
     const offset = page * size;
     const run = async () => {
       try {
-        const r = dsl ? await api.searchAssets(dsl, tab, size, offset) : await api.assets(tab, size, offset);
+        const r = filterMode
+          ? await api.assetsFiltered({ ...assetFilter, type: tab }, size, offset)
+          : dsl
+            ? await api.searchAssets(dsl, tab, size, offset)
+            : await api.assets(tab, size, offset);
         if (assetsRequestRef.current !== request) return;
         setRows(r.assets);
         setRowsTab(tab);
@@ -349,12 +375,12 @@ function AssetsContent() {
         }
       }
     };
-    const tid = setTimeout(run, dsl ? 400 : 0);
+    const tid = setTimeout(run, dsl || filterMode ? 400 : 0);
     return () => {
       clearTimeout(tid);
       if (assetsRequestRef.current === request) assetsRequestRef.current++;
     };
-  }, [tab, page, size, query, refreshKey]);
+  }, [tab, page, size, query, refreshKey, filterMode, assetFilter]);
 
   React.useEffect(() => {
     if (tab === "company") return;
@@ -378,6 +404,53 @@ function AssetsContent() {
   const currentRows = tabData(tab);
   const slice = <T,>(list: T[]) => list;
 
+  const resetFilter = () => {
+    setKw("");
+    setKwQ("");
+    setFCompany("");
+    setFTier("");
+    setFStatus("");
+    setFServiceType("");
+    setFTech("");
+    setFHoneypot("");
+    setFHasFinding(false);
+    setFSort("");
+  };
+
+  // 关键词防抖
+  React.useEffect(() => {
+    const t = setTimeout(() => setKwQ(kw.trim()), 300);
+    return () => clearTimeout(t);
+  }, [kw]);
+
+  // 筛选器可选值：只在首次进入时拉一次（16 万行聚合一次约 1-2s，不适合反复拉）。
+  React.useEffect(() => {
+    let alive = true;
+    api
+      .assetFilterFacets()
+      .then((f) => alive && setFacets(f))
+      .catch(() => {
+        /* facets 拉不到时下拉框退化为空，不影响主流程 */
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const doExport = async (format: "csv" | "json") => {
+    setExporting(true);
+    try {
+      // 选中项优先：勾了行就只导出勾中的，否则导出当前筛选条件下的全部。
+      const ids = selected.size > 0 ? Array.from(selected) : undefined;
+      const r = await api.exportAssets({ ...assetFilter, type: tab === "company" ? undefined : tab }, format, ids);
+      toast.success(`已导出 ${r.name}（${(r.size / 1024).toFixed(1)} KB）`);
+    } catch (e) {
+      toast.error(`导出失败：${String((e as Error)?.message ?? e)}`);
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const searchBox = (
     <AssetDslSearch
       query={query}
@@ -388,11 +461,140 @@ function AssetsContent() {
     />
   );
 
+  const filterBar = (
+    <div className="flex flex-wrap items-center gap-2">
+      <div className="relative">
+        <SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+        <Input
+          value={kw}
+          onChange={(e) => setKw(e.target.value)}
+          placeholder="搜域名 / IP / URL / 标题 / 服务名 / ICP"
+          className="h-8 w-72 pl-7"
+        />
+      </div>
+      <Select value={fCompany || "all"} onValueChange={(v) => setFCompany(v === "all" ? "" : v)}>
+        <SelectTrigger className="h-8 w-40">
+          <SelectValue placeholder="归属单位" />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="all">全部单位</SelectItem>
+          {companies.map((c) => (
+            <SelectItem key={c.id} value={String(c.id)}>
+              {c.name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <Select value={fTier || "all"} onValueChange={(v) => setFTier(v === "all" ? "" : v)}>
+        <SelectTrigger className="h-8 w-28">
+          <SelectValue placeholder="价值分级" />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="all">全部分级</SelectItem>
+          {(facets?.value_tiers ?? []).map((t) => (
+            <SelectItem key={t.value} value={t.value}>
+              {t.value}（{t.count}）
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <Select value={fStatus || "all"} onValueChange={(v) => setFStatus(v === "all" ? "" : v)}>
+        <SelectTrigger className="h-8 w-28">
+          <SelectValue placeholder="状态码" />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="all">全部状态码</SelectItem>
+          {(facets?.status_classes ?? []).map((t) => (
+            <SelectItem key={t.value} value={t.value}>
+              {t.value}（{t.count}）
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <Select value={fServiceType || "all"} onValueChange={(v) => setFServiceType(v === "all" ? "" : v)}>
+        <SelectTrigger className="h-8 w-32">
+          <SelectValue placeholder="服务类型" />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="all">全部服务类型</SelectItem>
+          {(facets?.service_types ?? []).map((t) => (
+            <SelectItem key={t.value} value={t.value}>
+              {t.value}（{t.count}）
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <Select value={fTech || "all"} onValueChange={(v) => setFTech(v === "all" ? "" : v)}>
+        <SelectTrigger className="h-8 w-36">
+          <SelectValue placeholder="技术栈" />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="all">全部技术栈</SelectItem>
+          {(facets?.technologies ?? []).map((t) => (
+            <SelectItem key={t.value} value={t.value}>
+              {t.value}（{t.count}）
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <Select value={fHoneypot || "all"} onValueChange={(v) => setFHoneypot(v === "all" ? "" : v)}>
+        <SelectTrigger className="h-8 w-28">
+          <SelectValue placeholder="蜜罐" />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="all">不限</SelectItem>
+          <SelectItem value="exclude">排除蜜罐</SelectItem>
+          <SelectItem value="only">只看蜜罐</SelectItem>
+        </SelectContent>
+      </Select>
+      <Select value={fSort || "all"} onValueChange={(v) => setFSort(v === "all" ? "" : v)}>
+        <SelectTrigger className="h-8 w-32">
+          <SelectValue placeholder="排序" />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="all">最近发现</SelectItem>
+          <SelectItem value="value">价值分级</SelectItem>
+          <SelectItem value="findings">漏洞数</SelectItem>
+          <SelectItem value="id">ID</SelectItem>
+        </SelectContent>
+      </Select>
+      <div className="flex items-center gap-1.5 text-muted-foreground text-xs">
+        <Checkbox id="filter-has-finding" checked={fHasFinding} onCheckedChange={(v) => setFHasFinding(v === true)} />
+        <label htmlFor="filter-has-finding" className="cursor-pointer">
+          只看有漏洞
+        </label>
+      </div>
+      {filterMode ? (
+        <Button variant="ghost" size="sm" onClick={resetFilter}>
+          <XIcon className="size-3.5" /> 清空筛选
+        </Button>
+      ) : null}
+      <div className="ml-auto flex items-center gap-2">
+        <Button variant="outline" size="sm" disabled={exporting} onClick={() => void doExport("csv")}>
+          <DownloadIcon className="size-3.5" /> {exporting ? "导出中…" : "导出 CSV"}
+        </Button>
+        <Button variant="outline" size="sm" disabled={exporting} onClick={() => void doExport("json")}>
+          <DownloadIcon className="size-3.5" /> JSON
+        </Button>
+      </div>
+    </div>
+  );
+
   return (
     <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4">
       {assetTargetError ? (
-        <p role="alert" className="text-sm text-destructive">
+        <p role="alert" className="text-destructive text-sm">
           {assetTargetError}
+        </p>
+      ) : null}
+      {companiesError ? (
+        <p role="alert" className="text-destructive text-sm">
+          企业列表加载失败：{companiesError}（数据仍在库里，只是本次请求失败；点「刷新」重试）
+        </p>
+      ) : null}
+      {countsError ? (
+        <p role="alert" className="text-destructive text-sm">
+          资产计数加载失败：{countsError}
         </p>
       ) : null}
       <Dialog
@@ -419,10 +621,10 @@ function AssetsContent() {
       <PocScanDialog open={pocScanOpen} onOpenChange={setPocScanOpen} assetIds={Array.from(selected)} />
       <div className="flex items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">资产</h1>
+          <h1 className="font-semibold text-xl tracking-tight">资产</h1>
         </div>
         <div className="flex items-center gap-3">
-          <span className="text-sm text-muted-foreground">
+          <span className="text-muted-foreground text-sm">
             共 <span className="tabular-nums">{totalAssets}</span> 项资产
           </span>
           {tab !== "company" ? (
@@ -462,6 +664,8 @@ function AssetsContent() {
         </div>
       </div>
 
+      {filterBar}
+
       <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col gap-4">
         <div className="overflow-x-auto overflow-y-hidden">
           <TabsList variant="default">
@@ -469,7 +673,7 @@ function AssetsContent() {
               <TabsTrigger key={t.key} value={t.key}>
                 <t.icon className="size-3.5" />
                 {t.label}
-                <span className="ml-1 tabular-nums text-muted-foreground">{tabCounts[t.key]}</span>
+                <span className="ml-1 text-muted-foreground tabular-nums">{tabCounts[t.key]}</span>
               </TabsTrigger>
             ))}
           </TabsList>
@@ -511,7 +715,7 @@ function AssetsContent() {
                           <span className="font-medium">{c.name}</span>
                         </div>
                       </TableCell>
-                      <TableCell className="text-right tabular-nums text-sm">{c.asset_count}</TableCell>
+                      <TableCell className="text-right text-sm tabular-nums">{c.asset_count}</TableCell>
                       <TableCell>
                         {c.scope?.length ? (
                           <div className="flex flex-wrap gap-1">
@@ -522,13 +726,14 @@ function AssetsContent() {
                             ))}
                           </div>
                         ) : (
-                          <span className="text-xs text-muted-foreground">未设置范围</span>
+                          <span className="text-muted-foreground text-xs">未设置范围</span>
                         )}
                       </TableCell>
                       <TableCell className="text-right">
                         <div className="flex items-center justify-end gap-1.5">
                           <EditScopeDialog company={c} onSaved={refresh} />
                           <AppendScopeDialog company={c} onSaved={refresh} />
+                          <RefreshCompanyButton company={c} onDone={refresh} />
                           <Button
                             variant="ghost"
                             size="icon"
@@ -547,7 +752,7 @@ function AssetsContent() {
                   ))}
                   {companies.length === 0 && (
                     <TableRow>
-                      <TableCell colSpan={5} className="py-10 text-center text-sm text-muted-foreground">
+                      <TableCell colSpan={5} className="py-10 text-center text-muted-foreground text-sm">
                         还没有企业。点击右上角「新增企业」并填写资产范围，系统会自动认领命中的资产。
                       </TableCell>
                     </TableRow>
@@ -578,7 +783,7 @@ function AssetsContent() {
                 <TableCell className="w-8 pr-0">
                   <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
                 </TableCell>
-                <TableCell className="font-mono text-xs font-medium">{a.domain}</TableCell>
+                <TableCell className="font-medium font-mono text-xs">{a.domain}</TableCell>
                 <TableCell className="text-xs">{a.icp || "—"}</TableCell>
                 <TableCell className="text-xs">
                   {companyName(a.company_id) || <span className="text-muted-foreground">未归属</span>}
@@ -603,7 +808,7 @@ function AssetsContent() {
         <TabsContent value="ip" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "IP", "C段", "绑定域名", "开放端口", ""]}
+            cols={["", "IP", "C段", "绑定域名", "开放端口", "企业", ""]}
             loaded={loaded}
             total={total}
             page={page}
@@ -619,7 +824,7 @@ function AssetsContent() {
                 <TableCell className="w-8 pr-0">
                   <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
                 </TableCell>
-                <TableCell className="font-mono text-xs font-medium">{a.ip}</TableCell>
+                <TableCell className="font-medium font-mono text-xs">{a.ip}</TableCell>
                 <TableCell className="font-mono text-xs">{a.c_segment || "—"}</TableCell>
                 <TableCell>
                   <Chips items={a.bound_domains ?? []} mono />
@@ -629,6 +834,9 @@ function AssetsContent() {
                     items={(a.open_ports ?? []).map((p) => (p.service ? `${p.port}/${p.service}` : String(p.port)))}
                     mono
                   />
+                </TableCell>
+                <TableCell className="text-xs">
+                  {companyName(a.company_id) || <span className="text-muted-foreground">未归属</span>}
                 </TableCell>
                 <TableCell className="w-8 pl-0">
                   <Button
@@ -650,7 +858,7 @@ function AssetsContent() {
         <TabsContent value="subdomain" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "域名", "根域名", "解析类型", "解析值", ""]}
+            cols={["", "域名", "根域名", "解析类型", "解析值", "企业", ""]}
             loaded={loaded}
             total={total}
             page={page}
@@ -666,11 +874,14 @@ function AssetsContent() {
                 <TableCell className="w-8 pr-0">
                   <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
                 </TableCell>
-                <TableCell className="font-mono text-xs font-medium">{a.domain}</TableCell>
+                <TableCell className="font-medium font-mono text-xs">{a.domain}</TableCell>
                 <TableCell className="font-mono text-xs">{a.root_domain || "—"}</TableCell>
                 <TableCell className="text-xs">{a.record_type || "—"}</TableCell>
                 <TableCell className="max-w-xs truncate font-mono text-xs">
                   {(Array.isArray(a.record_value) ? a.record_value.join(", ") : a.record_value) || "—"}
+                </TableCell>
+                <TableCell className="text-xs">
+                  {companyName(a.company_id) || <span className="text-muted-foreground">未归属</span>}
                 </TableCell>
                 <TableCell className="w-8 pl-0">
                   <Button
@@ -692,7 +903,7 @@ function AssetsContent() {
         <TabsContent value="app" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "应用名", "Bundle ID", "分类", "ICP 备案", ""]}
+            cols={["", "应用名", "Bundle ID", "分类", "ICP 备案", "企业", ""]}
             loaded={loaded}
             total={total}
             page={page}
@@ -708,10 +919,13 @@ function AssetsContent() {
                 <TableCell className="w-8 pr-0">
                   <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
                 </TableCell>
-                <TableCell className="text-xs font-medium">{a.app_name || "—"}</TableCell>
+                <TableCell className="font-medium text-xs">{a.app_name || "—"}</TableCell>
                 <TableCell className="font-mono text-xs">{a.bundle_id || "—"}</TableCell>
                 <TableCell className="text-xs">{a.category || "—"}</TableCell>
                 <TableCell className="text-xs">{a.app_icp || "—"}</TableCell>
+                <TableCell className="text-xs">
+                  {companyName(a.company_id) || <span className="text-muted-foreground">未归属</span>}
+                </TableCell>
                 <TableCell className="w-8 pl-0">
                   <Button
                     variant="ghost"
@@ -732,7 +946,7 @@ function AssetsContent() {
         <TabsContent value="service" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "服务", "域名", "IP", "端口", "状态码", "标题", "指纹", "认证", ""]}
+            cols={["", "服务", "域名", "IP", "端口", "状态码", "标题", "指纹", "认证", "企业", ""]}
             loaded={loaded}
             total={total}
             page={page}
@@ -778,7 +992,7 @@ function AssetsContent() {
                   <TableCell className="font-mono text-xs tabular-nums">{a.port || "—"}</TableCell>
                   <TableCell>
                     {a.status_code != null ? (
-                      <span className={cn("font-mono text-xs font-semibold tabular-nums", statusTone(a.status_code))}>
+                      <span className={cn("font-mono font-semibold text-xs tabular-nums", statusTone(a.status_code))}>
                         {a.status_code}
                       </span>
                     ) : (
@@ -793,7 +1007,7 @@ function AssetsContent() {
                   </TableCell>
                   <TableCell>
                     {(a.auth ?? []).length === 0 ? (
-                      <span className="text-xs text-muted-foreground">—</span>
+                      <span className="text-muted-foreground text-xs">—</span>
                     ) : (
                       (a.auth ?? []).map((authItem, i) => {
                         const item = authItem as Record<string, string>;
@@ -806,6 +1020,9 @@ function AssetsContent() {
                         );
                       })
                     )}
+                  </TableCell>
+                  <TableCell className="text-xs">
+                    {companyName(a.company_id) || <span className="text-muted-foreground">未归属</span>}
                   </TableCell>
                   <TableCell className="w-8 pl-0">
                     <Button
@@ -821,57 +1038,6 @@ function AssetsContent() {
                 </TableRow>
               );
             })}
-          </AssetCard>
-        </TabsContent>
-
-        {/* 接口 */}
-        <TabsContent value="endpoint" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
-          {searchBox}
-          <AssetCard
-            cols={["", "方法", "完整地址", "参数", ""]}
-            loaded={loaded}
-            total={total}
-            page={page}
-            size={size}
-            onSize={setSize}
-            onPage={setPage}
-            rows={currentRows}
-            selected={selected}
-            onToggleAll={(ids) => toggleSelectAll(ids)}
-          >
-            {slice(tabData("endpoint")).map((a) => (
-              <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
-                </TableCell>
-                <TableCell className="w-16">
-                  <MethodBadge method={a.method || ""} />
-                </TableCell>
-                <TableCell className="max-w-sm truncate font-mono text-xs" title={a.url}>
-                  {a.url || "—"}
-                </TableCell>
-                <TableCell>
-                  <Chips
-                    items={(a.params ?? []).map((p) => {
-                      const item = p as Record<string, string>;
-                      return item.name ? `${item.name}(${item.location || "?"})` : "?";
-                    })}
-                    mono
-                  />
-                </TableCell>
-                <TableCell className="w-8 pl-0">
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-7 text-muted-foreground hover:text-destructive"
-                    onClick={() => openDelete([a.id])}
-                    aria-label={`删除资产 ${a.url || a.id}`}
-                  >
-                    <Trash2Icon className="size-3.5" />
-                  </Button>
-                </TableCell>
-              </TableRow>
-            ))}
           </AssetCard>
         </TabsContent>
       </Tabs>
@@ -925,7 +1091,7 @@ function AssetsContent() {
                   个企业及其资产范围配置，不可撤销。
                 </p>
                 {companyDeleteTargets.length > 1 ? (
-                  <p className="text-xs text-muted-foreground">
+                  <p className="text-muted-foreground text-xs">
                     {companyDeleteTargets
                       .slice(0, 8)
                       .map((c) => c.name)
@@ -944,7 +1110,7 @@ function AssetsContent() {
                   />
                   <span className="text-sm leading-snug">
                     同时删除{companyDeleteTargets.length > 1 ? "这些" : "该"}企业下的所有资产
-                    <span className="block text-xs text-muted-foreground">不勾选则保留资产，仅取消归属关系</span>
+                    <span className="block text-muted-foreground text-xs">不勾选则保留资产，仅取消归属关系</span>
                   </span>
                 </label>
               </div>
@@ -1005,7 +1171,7 @@ function AssetCard({
 
   return (
     <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
-      <div className="min-h-0 flex-1 overflow-auto scrollbar-thin scrollbar-track-transparent">
+      <div className="scrollbar-thin scrollbar-track-transparent min-h-0 flex-1 overflow-auto">
         <Table>
           <TableHeader className="sticky top-0 z-10 bg-card">
             <TableRow>
@@ -1028,7 +1194,7 @@ function AssetCard({
               childRows
             ) : (
               <TableRow>
-                <TableCell colSpan={cols.length} className="py-12 text-center text-sm text-muted-foreground">
+                <TableCell colSpan={cols.length} className="py-12 text-center text-muted-foreground text-sm">
                   {loaded ? "暂无数据。" : "加载中…"}
                 </TableCell>
               </TableRow>
@@ -1037,7 +1203,7 @@ function AssetCard({
         </Table>
       </div>
       {total > 0 && (
-        <div className="flex shrink-0 items-center gap-2 border-t px-3 py-1.5 text-xs text-muted-foreground">
+        <div className="flex shrink-0 items-center gap-2 border-t px-3 py-1.5 text-muted-foreground text-xs">
           <Select value={String(size)} onValueChange={(v) => onSize(Number(v))}>
             <SelectTrigger size="sm" className="h-7 w-24">
               <SelectValue />
@@ -1088,7 +1254,7 @@ function AssetCard({
 
 function Chips({ items, mono }: { items: string[]; mono?: boolean }) {
   const clean = items.filter(Boolean);
-  if (clean.length === 0) return <span className="text-xs text-muted-foreground">—</span>;
+  if (clean.length === 0) return <span className="text-muted-foreground text-xs">—</span>;
   return (
     <div className="flex flex-wrap gap-1">
       {clean.map((s, i) => (
@@ -1211,6 +1377,125 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
 }
 
 // 编辑（覆盖）资产范围弹窗
+// RefreshCompanyButton：一键重跑 ICP 查询 + 子域名枚举 + 资产测绘。
+// 三步在服务端串起来，这里只负责发起与结果提示。
+function RefreshCompanyButton({ company, onDone }: { company: Company; onDone: () => void }) {
+  const [busy, setBusy] = React.useState(false);
+  const [open, setOpen] = React.useState(false);
+  const [result, setResult] = React.useState<{
+    icp_started: boolean;
+    icp_note?: string;
+    domains: string[];
+    nets: string[];
+    subdomain_created: boolean;
+    subdomain_error?: string;
+    subdomain_task_id?: number;
+    scan_created: boolean;
+    scan_error?: string;
+    scan_task_id?: number;
+  } | null>(null);
+
+  const run = async () => {
+    setBusy(true);
+    try {
+      const r = await api.refreshCompany(company.id);
+      setResult(r);
+      setOpen(true);
+      const parts: string[] = [];
+      if (r.icp_started) parts.push("ICP 查询已发起");
+      if (r.subdomain_created) parts.push(`子域名枚举 #${r.subdomain_task_id}`);
+      if (r.scan_created) parts.push(`资产测绘 #${r.scan_task_id}`);
+      if (parts.length) toast.success(`已发起：${parts.join("、")}`);
+      else toast.warning("没有可用的域名或 IP，未发起任何任务");
+      onDone();
+    } catch (e) {
+      toast.error(`更新失败：${String((e as Error)?.message ?? e)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <Button
+        variant="ghost"
+        size="icon"
+        className="size-7 text-muted-foreground hover:text-foreground"
+        disabled={busy}
+        onClick={() => void run()}
+        aria-label={`更新企业 ${company.name}`}
+        title="更新：重跑 ICP 查询、子域名枚举与资产测绘"
+      >
+        <RefreshCwIcon className={cn("size-3.5", busy && "animate-spin")} />
+      </Button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>已发起更新：{company.name}</DialogTitle>
+            <DialogDescription>
+              三项任务已在后台运行，完成后资产会自动归入该企业。可在对应页面查看进度。
+            </DialogDescription>
+          </DialogHeader>
+          {result ? (
+            <div className="space-y-2 text-xs">
+              <div className="rounded-md border p-2.5">
+                <p className="font-medium">ICP 备案查询</p>
+                <p className="mt-1 text-muted-foreground">
+                  {result.icp_started ? "已发起（后台执行）" : "未发起"}
+                  {result.icp_note ? ` — ${result.icp_note}` : ""}
+                </p>
+              </div>
+              <div className="rounded-md border p-2.5">
+                <p className="font-medium">
+                  子域名枚举{" "}
+                  {result.subdomain_created ? (
+                    <Badge variant="secondary" className="ml-1">
+                      任务 #{result.subdomain_task_id}
+                    </Badge>
+                  ) : (
+                    <Badge variant="outline" className="ml-1">
+                      未发起
+                    </Badge>
+                  )}
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  {result.subdomain_created
+                    ? `目标 ${result.domains.length} 个根域名`
+                    : (result.subdomain_error ?? "无")}
+                </p>
+              </div>
+              <div className="rounded-md border p-2.5">
+                <p className="font-medium">
+                  资产测绘{" "}
+                  {result.scan_created ? (
+                    <Badge variant="secondary" className="ml-1">
+                      任务 #{result.scan_task_id}
+                    </Badge>
+                  ) : (
+                    <Badge variant="outline" className="ml-1">
+                      未发起
+                    </Badge>
+                  )}
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  {result.scan_created
+                    ? `目标 ${result.domains.length} 个域名 + ${result.nets.length} 个网段/IP，只做端口与服务探测，不跑 POC`
+                    : (result.scan_error ?? "无")}
+                </p>
+              </div>
+            </div>
+          ) : null}
+          <DialogFooter>
+            <Button size="sm" onClick={() => setOpen(false)}>
+              知道了
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}
+
 function EditScopeDialog({ company, onSaved }: { company: Company; onSaved: () => void }) {
   const [open, setOpen] = React.useState(false);
   const [scopeText, setScopeText] = React.useState("");
@@ -1455,9 +1740,9 @@ function PocScanDialog({
           />
           <div className="max-h-72 overflow-auto rounded border">
             {loading ? (
-              <p className="p-3 text-xs text-muted-foreground">加载中…</p>
+              <p className="p-3 text-muted-foreground text-xs">加载中…</p>
             ) : pocs.length === 0 ? (
-              <p className="p-3 text-xs text-muted-foreground">没有匹配的已启用 POC</p>
+              <p className="p-3 text-muted-foreground text-xs">没有匹配的已启用 POC</p>
             ) : (
               <Table>
                 <TableBody>
@@ -1468,7 +1753,7 @@ function PocScanDialog({
                       </TableCell>
                       <TableCell className="max-w-72 truncate text-xs">{p.name || p.template_id}</TableCell>
                       <TableCell className="w-20 text-xs uppercase">{p.severity}</TableCell>
-                      <TableCell className="max-w-40 truncate font-mono text-xs text-muted-foreground">
+                      <TableCell className="max-w-40 truncate font-mono text-muted-foreground text-xs">
                         {p.template_id}
                       </TableCell>
                     </TableRow>
@@ -1477,7 +1762,7 @@ function PocScanDialog({
               </Table>
             )}
           </div>
-          <p className="text-xs text-muted-foreground">
+          <p className="text-muted-foreground text-xs">
             共 {total} 个已启用 POC，当前显示前 {pocs.length} 个；已选 {selectedIds.size} 个。
           </p>
         </div>

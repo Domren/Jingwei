@@ -2,7 +2,10 @@
 
 import { type ReactNode, useEffect, useState } from "react";
 
+import Link from "next/link";
 import { usePathname } from "next/navigation";
+
+import { BookOpenIcon } from "lucide-react";
 
 import { JingweiFooter } from "@/components/jingwei-footer";
 import { Separator } from "@/components/ui/separator";
@@ -66,6 +69,14 @@ export function MainContent({ children }: { children: ReactNode }) {
             <SearchDialog />
           </div>
           <div className="flex items-center gap-2">
+            <Link
+              href="/function/api-docs"
+              className="flex items-center gap-1 rounded-md px-2 py-1 text-muted-foreground text-xs transition-colors hover:bg-muted hover:text-foreground"
+              title="精卫 API 文档：供外部调用方查阅接口"
+            >
+              <BookOpenIcon className="size-3.5" />
+              API 文档
+            </Link>
             {version && (
               <span className="font-medium text-muted-foreground text-xs tabular-nums">版本 · {version}</span>
             )}

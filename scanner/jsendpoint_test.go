@@ -67,10 +67,10 @@ func TestExtractJSEndpointsSkipsStatic(t *testing.T) {
 // TestExtractJSBaseURL 验证 baseURL 提取。
 func TestExtractJSBaseURL(t *testing.T) {
 	cases := map[string]string{
-		`axios.create({baseURL:"/api"})`:      "/api",
-		`baseURL = "https://h.com/api/v2"`:    "/api/v2",
-		`var apiBase = "/gateway"`:            "/gateway",
-		`no config here`:                      "",
+		`axios.create({baseURL:"/api"})`:   "/api",
+		`baseURL = "https://h.com/api/v2"`: "/api/v2",
+		`var apiBase = "/gateway"`:         "/gateway",
+		`no config here`:                   "",
 	}
 	for js, want := range cases {
 		if got := ExtractJSBaseURL(js); got != want {

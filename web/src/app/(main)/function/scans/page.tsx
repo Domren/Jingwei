@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { TablePagination } from "@/components/table-pagination";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -188,6 +189,12 @@ export default function ScansPage() {
   // R22：漏扫页实用筛选——状态 + 关键字（任务名/目标），走服务端过滤
   const [statusFilter, setStatusFilter] = React.useState("all");
   const [keyword, setKeyword] = React.useState("");
+  // 关键词防抖：原来每敲一个字符就发一次请求并重建 4s 轮询定时器，
+  // 改成 300ms 稳定后再发。
+  const [keywordQ, setKeywordQ] = React.useState("");
+  // 服务端分页：原来硬编码 limit:100 且不传 offset，2649 条顶层任务只能看到前 100 条。
+  const [page, setPage] = React.useState(1);
+  const [pageSize, setPageSize] = React.useState(50);
   const [busyId, setBusyId] = React.useState<number | null>(null);
   const [exportingId, setExportingId] = React.useState<number | null>(null);
   // 批量删除：多选任务行，只删任务本身；资产/发现数据独立保留。
@@ -238,12 +245,29 @@ export default function ScansPage() {
   const [detailLoading, setDetailLoading] = React.useState(false);
   const [detailTab, setDetailTab] = React.useState("assets");
 
+  // 关键词防抖 → keywordQ
+  React.useEffect(() => {
+    const t = setTimeout(() => setKeywordQ(keyword.trim()), 300);
+    return () => clearTimeout(t);
+  }, [keyword]);
+
+  // 筛选条件变化时回到第一页：否则停留在超出范围的页码上会一直显示空表。
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 仅在筛选条件变化时重置页码。
+  React.useEffect(() => {
+    setPage(1);
+  }, [statusFilter, keywordQ, pageSize]);
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey/筛选条件是显式重载触发器。
   React.useEffect(() => {
     let alive = true;
     async function load() {
       try {
-        const r = await api.scans({ limit: 100, status: statusFilter, q: keyword });
+        const r = await api.scans({
+          limit: pageSize,
+          offset: (page - 1) * pageSize,
+          status: statusFilter,
+          q: keywordQ,
+        });
         if (!alive) return;
         setScans(r.scans ?? []);
         setTotal(r.total ?? 0);
@@ -260,7 +284,7 @@ export default function ScansPage() {
       alive = false;
       clearInterval(timer);
     };
-  }, [refreshKey, statusFilter, keyword]);
+  }, [refreshKey, statusFilter, keywordQ, page, pageSize]);
 
   React.useEffect(() => {
     const t = setTimeout(() => {
@@ -659,9 +683,12 @@ export default function ScansPage() {
             <SelectContent>
               <SelectItem value="all">全部状态</SelectItem>
               <SelectItem value="running">运行中</SelectItem>
+              <SelectItem value="queued">排队中</SelectItem>
+              <SelectItem value="paused">已暂停</SelectItem>
               <SelectItem value="done">已完成</SelectItem>
               <SelectItem value="failed">失败</SelectItem>
               <SelectItem value="canceled">已取消</SelectItem>
+              <SelectItem value="blocked">已拦截</SelectItem>
             </SelectContent>
           </Select>
           <Button size="sm" onClick={openCreate}>
@@ -899,6 +926,15 @@ export default function ScansPage() {
           </TableBody>
         </Table>
       </div>
+
+      <TablePagination
+        page={page}
+        pageSize={pageSize}
+        total={total}
+        onPageChange={setPage}
+        onPageSizeChange={setPageSize}
+        pageSizeOptions={[20, 50, 100, 200]}
+      />
 
       {/* 两次扫描的增量对比 */}
       <Dialog open={diffTaskId != null} onOpenChange={(open) => !open && setDiffTaskId(null)}>

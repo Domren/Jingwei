@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,22 +31,29 @@ import (
 
 // LogicEndpoint 是一个待测的 Web 接口（来自资产测绘 / JS 提取 / 目录枚举）。
 type LogicEndpoint struct {
-	URL    string
-	Method string
-	Params []string // 参数名（query/path/body），用于 IDOR 变形
-	Cookie string   // 该端点已建立的会话（可空）
-	Source string   // dictionary / robots / sitemap / page / js / dir
+	URL       string
+	Method    string
+	Params    []string // 参数名（query/path/body），用于 IDOR 变形
+	Cookie    string   // 该端点已建立的会话（可空）
+	AuthToken string   // 该端点已建立的 Bearer 会话（可空）
+	Source    string   // dictionary / robots / sitemap / page / js / dir
 }
 
 // LogicOptions 控制探测范围与节奏。
 type LogicOptions struct {
-	Concurrency   int
-	Timeout       time.Duration
-	Proxy         string
-	MaxEndpoints  int
-	LowPrivCookie string // 低权会话（垂直越权用）
+	Concurrency    int
+	Timeout        time.Duration
+	Proxy          string
+	MaxEndpoints   int
+	LowPrivCookie  string // 低权会话（垂直越权用）
 	HighPrivCookie string // 高权会话（对照基线用）
-	AllowUpload   bool   // 是否做未授权上传探测（默认开，仅无害文件）
+	LowPrivToken   string // 低权 Bearer 会话
+	HighPrivToken  string // 高权 Bearer 会话
+	AllowUpload    bool   // 是否做未授权上传探测（默认开，仅无害文件）
+	// AllowStatefulProbes 是否允许有副作用的探测（并发竞态扣减 POST）。
+	// 默认关闭：竞态探测会真的向目标发扣减请求，且在不验证状态变更的前提下
+	// 无法证明超扣，属于「有风险且判不准」，只在对授权靶场开启时打开。
+	AllowStatefulProbes bool
 	// JS 提取的鉴权参数名与硬编码值，用于「传空/传硬编码」认证绕过探测。
 	AuthParams    []string          // JS 里的鉴权参数名（sign/token/authCode/key/salt...）
 	HardcodedAuth map[string]string // JS 里硬编码的鉴权值（参数名→值）
@@ -91,12 +99,18 @@ type LogicFinding struct {
 	Response         string
 	BaselineRequest  string
 	BaselineResponse string
+	// 以下为链式检测内部字段，不写进日志；Detail/Chain 才是展示与落库内容。
+	Chain         string
+	SessionCookie string
+	AuthToken     string
+	TestUsername  string
+	TestPassword  string
 }
 
-// 受保护数据回显特征：拿到这些才算「访问到了数据」，而不是登录页/403 页。
-// 只用结构化特征（JSON 字段键、数据表格、明确的数据列表），不用「用户信息/管理后台」
-// 这类裸词——它们会命中前端页面的导航/JS 描述文案，把 HTML 脚手架误判成数据泄露。
-var logicDataMarkers = regexp.MustCompile(`(?i)("(id|user|userId|username|name|email|phone|mobile|token|account|password|order|orderId|amount|balance|realname|身份证|手机号)"\s*:|<table|数据列表|用户列表|订单列表|订单信息|会员列表)`)
+// 受保护数据回显特征：判定收敛在 logicgate.go 的 logicHasDataField()——
+// 要求结构化字段的**值非空**，因此 {"username":""}、{"token":null}、
+// {"amount":0} 都不算「访问到了数据」（生产上 4 条 unauthorized_access
+// 就是因为只看 `"key"\s*:` 不看值而误报的）。
 
 // 登录页/拒绝页特征：命中这些说明没拿到数据，不能判未授权。
 var logicLoginMarkers = regexp.MustCompile(`(?i)(login|signin|sign-in|登录|登陆|用户名|密码|password|<form[^>]+login|access denied|forbidden|未授权|请先登录|会话失效|token (expired|invalid)|unauthorized)`)
@@ -200,6 +214,10 @@ func LogicProbe(ctx context.Context, endpoints []LogicEndpoint, opts LogicOption
 			defer wg.Done()
 			defer func() { <-sem }()
 			fs := probeLogicEndpoint(ctx, client, ep, opts)
+			// CSRF 检测（按端点）
+			if f, ok := ProbeCSRF(ctx, client, ep, opts); ok {
+				fs = append(fs, f)
+			}
 			if len(fs) > 0 {
 				mu.Lock()
 				findings = append(findings, fs...)
@@ -247,6 +265,24 @@ func LogicProbe(ctx context.Context, endpoints []LogicEndpoint, opts LogicOption
 		if f, ok := ProbePwdChangeNoOld(ctx, client, o, opts); ok {
 			findings = append(findings, f)
 		}
+		// fix7c 新增：密码重置 / JWT / 会话固定 / SSRF / 备份文件 / 错误页 / JS 密钥
+		findings = append(findings, ProbePwdReset(ctx, client, o, opts)...)
+		findings = append(findings, ProbeJWT(ctx, client, o, opts)...)
+		findings = append(findings, ProbeSessionFixation(ctx, client, o, opts)...)
+		findings = append(findings, ProbeSSRF(ctx, client, o, opts)...)
+		findings = append(findings, ProbeBackupFile(ctx, client, o, opts)...)
+		findings = append(findings, ProbeErrorPage(ctx, client, o, opts)...)
+		findings = append(findings, ProbeJSKey(ctx, client, o, opts)...)
+		// fix13 新增：mass_assignment / open_redirect / lockout_bypass / cookie_attr / sec_headers / payment_logic / race_condition
+		findings = append(findings, ProbeMassAssignment(ctx, client, o, opts)...)
+		findings = append(findings, ProbeOpenRedirect(ctx, client, o, opts)...)
+		if f, ok := ProbeLockoutBypass(ctx, client, o, opts); ok {
+			findings = append(findings, f)
+		}
+		findings = append(findings, ProbeCookieAttr(ctx, client, o, opts)...)
+		findings = append(findings, ProbeSecHeaders(ctx, client, o, opts)...)
+		findings = append(findings, ProbePaymentLogic(ctx, client, o, opts)...)
+		findings = append(findings, ProbeRaceCondition(ctx, client, o, opts)...)
 		mu.Unlock()
 	}
 	// 账号枚举：对登录端点做错误差分
@@ -279,9 +315,192 @@ func LogicProbe(ctx context.Context, endpoints []LogicEndpoint, opts LogicOption
 		}
 	}
 
+	// 链式阶段：账号创建/登录绕过/凭据泄露得到会话后，继续测同源 IDOR、垂直越权与 CORS。
+	findings = append(findings, runLogicChains(ctx, client, clean, findings, opts)...)
+
+	// ---- 统一闸门（fix25）----
+	// 逐个探测器打补丁治标不治本：24 个探测器完全没有「拒绝响应」检查，
+	// 且特征正则普遍含路径关键词（mysql_error / api-docs / druid / .svn），
+	// 响应里回显的请求路径会被当成命中。在汇总处一次过滤干净。
+	findings = filterUnprovenFindings(findings, logf)
+
 	logf("逻辑漏洞：探测完成，证明存在 %d 条逻辑漏洞", len(findings))
 	return findings
 }
+
+// logicDifferentialKinds 是「靠拒绝与否做差分」的探测器种类。
+// 它们的证据里天然会出现「拒绝/失败」字样，不能用拒绝信封规则一刀切丢弃。
+var logicDifferentialKinds = map[string]bool{
+	"user_enumeration":            true, // 账号枚举：比对两种错误信息
+	"account_lockout_bypass":      true, // 锁定绕过：比对锁定与未锁定
+	"captcha_bypass":              true, // 验证码绕过：比对有无验证码
+	"captcha_type_confusion":      true,
+	"captcha_client_cookie":       true,
+	"default_credential":          true, // 默认口令：靠登录成功与否判定
+	"session_fixation":            true, // 会话固定：比对会话是否被复用
+	"cors_misconfiguration":       true, // CORS：比对有无 Origin 头
+	"xff_access_bypass":           true, // XFF 绕过：比对有无伪造头
+	"sign_bypass":                 true, // 签名绕过：比对有无签名
+	"static_cookie_bypass":        true, // 静态 cookie 绕过
+	"oauth_callback_bypass":       true, // OAuth 回调：比对 code 校验
+	"password_change_no_old":      true, // 改密无旧密码：比对新旧密码校验
+	"password_reset_manipulation": true, // 密码重置：比对令牌校验
+	"broken_auth":                 true, // 未授权令牌：比对令牌有效性
+	"race_condition":              true, // 竞态：比对并发结果
+	"payment_logic_bypass":        true, // 支付逻辑：比对金额校验
+	"open_redirect":               true, // 开放重定向：比对跳转目标
+	"credential_login":            true, // 泄露凭据登录：靠登录成功与否
+	"identity_forgery":            true, // 身份伪造：比对令牌/会话
+	// unauthorized_write 的判定依据是「空负载触发业务校验而非鉴权拒绝」：
+	// 响应带 code:500 / 业务错误文案恰恰证明请求到达了业务层（有鉴权会先 401/403）。
+	// 它是差分型，不能用拒绝信封规则丢弃。
+	"unauthorized_write": true,
+	// 未授权访问 / 越权类：响应里的「无权限」字样是判定的一部分。
+	"unauthorized_access": true,
+	"idor":                true,
+	"vertical_privilege":  true,
+}
+
+// filterUnprovenFindings 丢弃「证据不成立」的 findings。
+//
+// 规则 A：响应体是拒绝/失败信封 → 丢弃（差分型探测器除外）。
+// 规则 B：响应体剥掉回显的请求 URL 与路径后，finding 声称的敏感内容不在其中 → 丢弃。
+func filterUnprovenFindings(findings []LogicFinding, logf func(string, ...any)) []LogicFinding {
+	if len(findings) == 0 {
+		return findings
+	}
+	out := make([]LogicFinding, 0, len(findings))
+	droppedDeny := 0
+	droppedEcho := 0
+	for _, f := range findings {
+		body := responseBodyOf(f.Response)
+
+		// 规则 A：拒绝/失败信封，且响应里没有实质数据。
+		// HTTP 200 + {"code":401,"msg":"认证失败"} 这类国产框架写法必须拦掉。
+		//
+		// 附加「无数据字段」条件：有些响应带 code:500 但同时返回了业务数据
+		// （错误页里夹带用户信息），那仍是信息泄露，不能只看信封关键词就丢。
+		if !logicDifferentialKinds[f.Kind] && body != "" {
+			if (reAuthFailure.MatchString(body) || reServerFailure.MatchString(body)) &&
+				!logicHasDataField(body) {
+				droppedDeny++
+				logf("逻辑漏洞：丢弃 %s（%s）—— 响应实为拒绝/失败信封且无数据", f.Kind, f.URL)
+				continue
+			}
+		}
+
+		// 规则 B：证据只存在于被回显的部分。
+		//
+		// 注意不能简单判「剥离后找不到引用值就丢」—— detail 里常引用
+		// 请求路径本身（"路径：/api/admin/users"），而路径正是被剥掉的东西，
+		// 那样会把真实越权判定误杀（TestRegression_ChainAccountCreateLoginThenVertical）。
+		// 正确口径：引用值在**原始**响应里存在、剥掉回显后就不存在，
+		// 才说明这条证据完全来自回显。
+		if body != "" && f.URL != "" {
+			stripped := stripEchoedRequestDeep(body, f.URL)
+			if evidenceOnlyFromEcho(f, body, stripped) {
+				droppedEcho++
+				logf("逻辑漏洞：丢弃 %s（%s）—— 证据只存在于被回显的请求路径中", f.Kind, f.URL)
+				continue
+			}
+		}
+
+		out = append(out, f)
+	}
+	if droppedDeny > 0 || droppedEcho > 0 {
+		logf("逻辑漏洞：统一闸门丢弃 %d 条（拒绝信封 %d / 回显无证据 %d）",
+			droppedDeny+droppedEcho, droppedDeny, droppedEcho)
+	}
+	return out
+}
+
+// responseBodyOf 从 formatLogicResponse 的输出里取出响应体部分。
+// 格式：首行 "HTTP <code>"，随后若干 "Key: Value" 头，空行之后是 body。
+func responseBodyOf(formatted string) string {
+	if formatted == "" {
+		return ""
+	}
+	parts := strings.SplitN(formatted, "\n\n", 2)
+	if len(parts) == 2 {
+		return parts[1]
+	}
+	// 没有空行分隔时，退回整体（保守：让规则 A 仍能匹配到信封关键词）
+	return formatted
+}
+
+// stripEchoedRequestDeep 剥掉响应体里回显的请求 URL、路径与常见变形。
+//
+// stripEchoedRequest 只处理完整 URL 与注入载荷；这里额外剥掉单独的
+// path（/data/mysql_error_trace.inc），因为很多错误信封只回显路径不回显
+// 完整 URL —— #3013 就是这样绕过 fix23 的闸门的。
+func stripEchoedRequestDeep(body, reqURL string) string {
+	out := body
+	cands := []string{reqURL}
+	if u, err := url.Parse(reqURL); err == nil {
+		if u.Path != "" && u.Path != "/" {
+			cands = append(cands, u.Path)
+			// 带查询串的完整 path
+			if u.RawQuery != "" {
+				cands = append(cands, u.Path+"?"+u.RawQuery)
+			}
+			// 去掉尾斜杠 / 前导斜杠的变形
+			cands = append(cands, strings.TrimSuffix(u.Path, "/"))
+			if !strings.HasPrefix(u.Path, "/") {
+				cands = append(cands, "/"+u.Path)
+			}
+		}
+		if u.Host != "" {
+			cands = append(cands, u.Host)
+		}
+	}
+	// 长候选先替换，避免短路径先吃掉长 URL 的一部分
+	sort.Slice(cands, func(i, j int) bool { return len(cands[i]) > len(cands[j]) })
+	for _, c := range cands {
+		if c == "" {
+			continue
+		}
+		out = strings.ReplaceAll(out, c, " ")
+	}
+	return out
+}
+
+// evidenceOnlyFromEcho 判断 finding 引用的证据是否**完全来自被回显的请求路径**。
+//
+// 判定口径：detail 里引用的具体值，在原始响应里存在，但剥掉回显的 URL/path
+// 后就不存在 —— 说明这条证据是回显造出来的，不是服务端真实返回的内容。
+//
+// 只在「至少有一个引用值来自回显」且「没有任何引用值在剥离后仍存活」时返回 true，
+// 避免误杀（detail 引用路径本身是常见写法）。
+func evidenceOnlyFromEcho(f LogicFinding, rawBody, strippedBody string) bool {
+	if rawBody == "" || strippedBody == "" {
+		return false
+	}
+	fromEcho := 0
+	survives := 0
+	for _, quoted := range reEvidenceQuoted.FindAllStringSubmatch(f.Detail, -1) {
+		if len(quoted) < 2 {
+			continue
+		}
+		v := strings.TrimSpace(quoted[1])
+		if len(v) < 4 {
+			continue
+		}
+		inRaw := strings.Contains(rawBody, v)
+		inStripped := strings.Contains(strippedBody, v)
+		switch {
+		case inRaw && !inStripped:
+			fromEcho++
+		case inStripped:
+			survives++
+		}
+	}
+	// 有证据来自回显，且没有任何证据在剥离后存活 → 整条都是回显造出来的。
+	return fromEcho > 0 && survives == 0
+}
+
+// reEvidenceQuoted 匹配 detail 里用中文冒号/等号引出的具体证据值。
+// 例："数据库连接串：jdbc:mysql://10.0.0.5:3306/app。"、"内部路径：/var/www/a.php。"
+var reEvidenceQuoted = regexp.MustCompile(`(?:连接串|路径|IP|凭据|用户名|语句|配置项)[：:]\s*([^。；;\n]{4,120})`)
 
 // probeOriginOf 取 URL 的 scheme://host:port。
 func probeOriginOf(rawURL string) string {
@@ -302,33 +521,23 @@ func probeLogicEndpoint(ctx context.Context, client *DeepClient, ep LogicEndpoin
 
 	// 基线：带会话请求（若有），记录正常响应。
 	baseReq := DeepRequest{Method: method, URL: ep.URL, Timeout: opts.Timeout}
-	if ep.Cookie != "" {
-		baseReq.Cookies = []string{ep.Cookie}
-	}
+	applyLogicAuth(&baseReq, ep.Cookie, ep.AuthToken)
 	base := client.Do(ctx, baseReq)
 
-	// 1) 未授权访问：去掉所有凭据请求，若仍拿到受保护数据 → 命中。
-	if f, ok := probeUnauthorized(ctx, client, ep, method, base, opts); ok {
-		out = append(out, f)
-	}
+	// 越权类探测已按要求停用：probeUnauthorized / probeAuthBypass / probeIDOR / probeVertical。
+	//
+	// 停用原因不是规则误报，而是原理上无法成立——这四类判定都需要「高低权会话基线」
+	// （opts.HighPrivCookie / opts.LowPrivCookie）做对照，而批量任务普遍不提供这两个参数。
+	// 没有基线时，「无凭据拿到数据」无法区分「越权」与「该数据本就公开」，
+	// 「改 id 拿到别的记录」也无法区分「越权」与「id 本就可枚举」。
+	// 生产核验结果：unauthorized_access 43 / idor 1 / auth_bypass 8 条全部不成立。
+	// 函数实现保留在文件内（未删除），需要时恢复调用即可。
+	//
+	// 保留 probeBrokenAuth：它判定的是「认证端点无凭据即签发令牌」，
+	// 不依赖会话对照，可独立成立。
 
 	// 1b) 未授权令牌/任意用户登录：认证端点无凭据即签发令牌/会话 → 命中。
 	if f, ok := probeBrokenAuth(ctx, client, ep, method, opts); ok {
-		out = append(out, f)
-	}
-
-	// 2) 认证绕过：路径归一化变形（仅对疑似受保护端点）。
-	if f, ok := probeAuthBypass(ctx, client, ep, method, base, opts); ok {
-		out = append(out, f)
-	}
-
-	// 3) 水平越权 IDOR：变形数字 id 参数。
-	if f, ok := probeIDOR(ctx, client, ep, method, base, opts); ok {
-		out = append(out, f)
-	}
-
-	// 4) 垂直越权：低权会话访问管理端点。
-	if f, ok := probeVertical(ctx, client, ep, method, opts); ok {
 		out = append(out, f)
 	}
 
@@ -451,11 +660,14 @@ func probeLogicEndpoint(ctx context.Context, client *DeepClient, ep LogicEndpoin
 		})
 	}
 	// 20b) 对象存储桶匿名列举（对任意返回 ListBucket XML 的端点，不限根路径）。
-	if regexp.MustCompile(`(?i)(ListBucketResult|ListAllMyBucketsResult|<Contents>|<CommonPrefixes>)`).MatchString(base.Body) &&
-		regexp.MustCompile(`(?i)(<Key>|<Name>|<Prefix>)`).MatchString(base.Body) {
+	// 判定口径与 logicdeep.go 的 looksLikeListBucketXML 一致：必须出现
+	// ListBucketResult / ListAllMyBucketsResult 协议根元素且带实际结构。
+	// 原实现的 `<Contents>` / `<Key>` / `<Name>` / `<Prefix>` 组合太宽，泛化 XML 页面
+	// 也会命中。
+	if looksLikeListBucketXML(base.Body) {
 		out = append(out, LogicFinding{
 			Kind: LogicObjectStorage, URL: ep.URL, Method: method, Title: "对象存储桶匿名可列举",
-			Detail: "端点匿名返回 ListBucket 结果，泄露桶名与对象目录，可进一步匿名下载业务附件。",
+			Detail:   "端点匿名返回 ListBucket 结果，泄露桶名与对象目录，可进一步匿名下载业务附件。",
 			Severity: "high", StatusCode: base.StatusCode,
 			Request: formatLogicRequest(baseReq), Response: formatLogicResponse(base),
 		})
@@ -500,18 +712,28 @@ func logicLoginCandidates(rawURL string) []string {
 
 // looksLikeData 判断响应是否回显了受保护数据（而非登录页/拒绝页/前端脚手架）。
 func looksLikeData(resp DeepResponse) bool {
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK || isStaticResponse(resp) {
+		return false
+	}
+	body := decodeUnicode(resp.Body)
+	if reAuthFailure.MatchString(body) || reServerFailure.MatchString(body) {
 		return false
 	}
 	// 前端 HTML 页面（带脚本、无数据表格）不是数据接口，排除以免把首页误判成泄露。
 	if isFrontendHTML(resp) {
 		return false
 	}
-	body := decodeUnicode(resp.Body)
-	if logicLoginMarkers.MatchString(body) && !logicDataMarkers.MatchString(body) {
+	// 登录表单页不是数据接口：这类页面常用 <table> 做布局，会被 reDataTableText
+	// 判成「有数据表格」；又含 user/password 输入框，会被 reDataFieldString 命中
+	// name=.../user=... 之类属性。生产上 www.texn.cn/admin/ 就是这样被误报成
+	// auth_bypass（high）的——它其实只是个后台登录页。
+	if isLoginFormPage(body) {
 		return false
 	}
-	return logicDataMarkers.MatchString(body)
+	if logicLoginMarkers.MatchString(body) && !logicHasDataField(body) {
+		return false
+	}
+	return logicHasDataField(body)
 }
 
 // isFrontendHTML 判断响应是否是前端 HTML 页面（含 <html>/<!DOCTYPE 且有 <script>、无 <table>）。
@@ -528,6 +750,31 @@ func isFrontendHTML(resp DeepResponse) bool {
 	return strings.Contains(lower, "<script") && !strings.Contains(lower, "<table")
 }
 
+// isLoginFormPage 判断响应是否是一个「登录表单页」。
+//
+// 特征：页面里有密码输入框（type="password" 或 name 含 passwd/password），
+// 且有 form/输入框结构。这类页面必然含用户名/密码字样与 <table> 布局，
+// 会被 logicHasDataField 误判为「返回了业务数据」——但它恰恰证明
+// 端点**受保护**（要求登录），不是数据泄露。
+func isLoginFormPage(body string) bool {
+	if body == "" {
+		return false
+	}
+	lower := strings.ToLower(body)
+	hasPwdInput := strings.Contains(lower, `type="password"`) ||
+		strings.Contains(lower, `type='password'`) ||
+		strings.Contains(lower, "type=password") ||
+		rePwdInputName.MatchString(lower)
+	if !hasPwdInput {
+		return false
+	}
+	// 必须是个表单页（有 form 或 input），纯 JSON 里的 "password" 字段不算。
+	return strings.Contains(lower, "<form") || strings.Contains(lower, "<input")
+}
+
+// rePwdInputName 匹配 input 的 name/id 含 passwd/password 的标签。
+var rePwdInputName = regexp.MustCompile(`(?i)<input[^>]+(name|id)\s*=\s*["']?[^"'>]*passw[^"'>]*["']?`)
+
 // looksLikeLoginOrDeny 判断响应是否是登录页/拒绝页（说明端点受保护）。
 func looksLikeLoginOrDeny(resp DeepResponse) bool {
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
@@ -540,7 +787,10 @@ func looksLikeLoginOrDeny(resp DeepResponse) bool {
 		}
 	}
 	body := decodeUnicode(resp.Body)
-	return logicLoginMarkers.MatchString(body) && !logicDataMarkers.MatchString(body)
+	if isLoginFormPage(body) {
+		return true
+	}
+	return logicLoginMarkers.MatchString(body) && !logicHasDataField(body)
 }
 
 func probeUnauthorized(ctx context.Context, client *DeepClient, ep LogicEndpoint, method string, base DeepResponse, opts LogicOptions) (LogicFinding, bool) {
@@ -551,7 +801,7 @@ func probeUnauthorized(ctx context.Context, client *DeepClient, ep LogicEndpoint
 	// 无凭据请求
 	req := DeepRequest{Method: method, URL: ep.URL, Timeout: opts.Timeout}
 	resp := client.Do(ctx, req)
-	if !looksLikeData(resp) {
+	if !looksLikeProtectedData(resp) {
 		return LogicFinding{}, false
 	}
 	// 若带会话基线也是同样的公开数据，说明本就公开，不算未授权漏洞。
@@ -585,22 +835,68 @@ func probeBrokenAuth(ctx context.Context, client *DeepClient, ep LogicEndpoint, 
 	// 无凭据请求（GET 或 POST 空体）
 	req := DeepRequest{Method: method, URL: ep.URL, Timeout: opts.Timeout}
 	resp := client.Do(ctx, req)
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+	// 登录成功必须有非空令牌或明确成功语义；验证码图片、token:null、失败 Cookie 均不算。
+	if !logicLoginSucceeded(resp) {
 		return LogicFinding{}, false
 	}
-	// 响应需含令牌/会话签发特征
-	hasToken := logicTokenMarkers.MatchString(resp.Body)
-	hasCookie := resp.Headers.Get("Set-Cookie") != ""
-	if !hasToken && !hasCookie {
-		return LogicFinding{}, false
-	}
-	// 若响应明确要求密码/凭据错误，则不是未授权签发
-	if regexp.MustCompile(`(?i)(password (required|incorrect|wrong)|密码错误|凭据无效|invalid credentials|missing password)`).MatchString(resp.Body) {
-		return LogicFinding{}, false
-	}
+	hasSessionCookie := sessionCookieFromResp(resp) != ""
 	detail := "认证端点不带任何凭据即签发会话/令牌，存在未授权令牌获取（任意用户登录）漏洞。"
-	if hasCookie {
+	if hasSessionCookie {
 		detail += " 响应直接下发会话 Cookie。"
+	}
+	// 链式利用：用拿到的令牌/Cookie 访问受保护端点，证明实际危害
+	origin := probeOriginOf(ep.URL)
+	if origin != "" {
+		// 受保护端点候选
+		protectedPaths := []string{
+			"/api/user/info", "/api/user/profile", "/api/admin/info", "/api/me",
+			"/api/admin/users", "/api/system/info", "/admin/api/info",
+			"/user/info", "/profile", "/admin/index", "/api/dashboard",
+			"/api/system/user/list", "/api/menu/list", "/api/role/list",
+		}
+		var cookie string
+		if hasSessionCookie {
+			cookie = sessionCookieFromResp(resp)
+		}
+		var token string
+		if !hasSessionCookie {
+			// 从响应体提取令牌
+			token = authTokenFromBody(resp.Body)
+		}
+		for _, pp := range protectedPaths {
+			if ctx.Err() != nil {
+				break
+			}
+			pu := origin + pp
+			req := DeepRequest{Method: "GET", URL: pu, Timeout: opts.Timeout}
+			if cookie != "" {
+				req.Cookies = []string{cookie}
+			}
+			if token != "" {
+				if req.Headers == nil {
+					req.Headers = map[string]string{}
+				}
+				req.Headers["Authorization"] = "Bearer " + token
+			}
+			pResp := client.Do(ctx, req)
+			pBody := decodeUnicode(pResp.Body)
+			if pResp.StatusCode == 200 && !looksLikeLoginOrDeny(pResp) &&
+				!reAuthFailure.MatchString(pBody) && !reServerFailure.MatchString(pBody) {
+				// 证明能读到受保护数据
+				if looksLikeProtectedData(pResp) || regexp.MustCompile(`(?i)("user"|"role"|"username"|"uid"|"menu"|"permission"|"list"|"data")\s*:`).MatchString(pBody) {
+					// 提取实际拿到的数据片段
+					dataSnippet := ""
+					if m := regexp.MustCompile(`(?i)("username"\s*:\s*"([^"]+)"|"name"\s*:\s*"([^"]+)"|"role"\s*:\s*"([^"]+)")`).FindStringSubmatch(pBody); len(m) > 1 {
+						dataSnippet = m[0]
+					}
+					if dataSnippet == "" && len(pBody) > 0 {
+						dataSnippet = pBody[:min(len(pBody), 120)]
+					}
+					detail += fmt.Sprintf(" 链式利用：用该令牌访问 %s 成功读取受保护数据（%s），确认可接管账号。", pp, dataSnippet)
+					break
+				}
+			}
+		}
 	}
 	return LogicFinding{
 		Kind:       LogicBrokenAuth,
@@ -608,7 +904,7 @@ func probeBrokenAuth(ctx context.Context, client *DeepClient, ep LogicEndpoint, 
 		Method:     method,
 		Title:      "未授权令牌获取 / 任意用户登录",
 		Detail:     detail,
-		Severity:   "high",
+		Severity:   "critical",
 		StatusCode: resp.StatusCode,
 		Request:    formatLogicRequest(req),
 		Response:   formatLogicResponse(resp),
@@ -659,6 +955,59 @@ func probeAuthBypass(ctx context.Context, client *DeepClient, ep LogicEndpoint, 
 			}, true
 		}
 	}
+	// ---- Header 注入绕过 ----
+	// X-Original-URL / X-Rewrite-URL 伪造内部路径
+	for _, hdr := range []struct{ name, val string }{
+		{"X-Original-URL", path},
+		{"X-Rewrite-URL", path},
+		{"X-Forwarded-For", "127.0.0.1"},
+		{"X-Real-IP", "127.0.0.1"},
+		{"X-Client-IP", "127.0.0.1"},
+		{"X-Originating-IP", "127.0.0.1"},
+		{"True-Client-IP", "127.0.0.1"},
+	} {
+		if ctx.Err() != nil {
+			return LogicFinding{}, false
+		}
+		req := DeepRequest{Method: method, URL: ep.URL, Timeout: opts.Timeout,
+			Headers: map[string]string{hdr.name: hdr.val}}
+		resp := client.Do(ctx, req)
+		if resp.StatusCode == 200 && !looksLikeLoginOrDeny(resp) && looksLikeData(resp) {
+			return LogicFinding{
+				Kind:       LogicAuthBypass,
+				URL:        ep.URL,
+				Method:     method,
+				Title:      "认证绕过（Header 注入）",
+				Detail:     fmt.Sprintf("伪造 %s: %s 绕过鉴权，直接返回受保护数据。", hdr.name, hdr.val),
+				Severity:   "high",
+				StatusCode: resp.StatusCode,
+				Request:    formatLogicRequest(req),
+				Response:   formatLogicResponse(resp),
+			}, true
+		}
+	}
+	// ---- HTTP 方法篡改绕过 ----
+	for _, m := range []string{http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodPost, http.MethodHead} {
+		if ctx.Err() != nil {
+			return LogicFinding{}, false
+		}
+		req := DeepRequest{Method: m, URL: ep.URL, Timeout: opts.Timeout}
+		resp := client.Do(ctx, req)
+		if resp.StatusCode == 200 && !looksLikeLoginOrDeny(resp) && looksLikeData(resp) &&
+			resp.StatusCode != base.StatusCode {
+			return LogicFinding{
+				Kind:       LogicAuthBypass,
+				URL:        ep.URL,
+				Method:     m,
+				Title:      "认证绕过（HTTP 方法篡改）",
+				Detail:     fmt.Sprintf("原方法 %s 被拒，改用 %s 方法绕过鉴权直接返回受保护数据。", method, m),
+				Severity:   "high",
+				StatusCode: resp.StatusCode,
+				Request:    formatLogicRequest(req),
+				Response:   formatLogicResponse(resp),
+			}, true
+		}
+	}
 	return LogicFinding{}, false
 }
 
@@ -669,78 +1018,99 @@ func logicPathVariants(path string) []string {
 		clean = path
 	}
 	return []string{
-		"/" + clean,          // 双斜杠
-		"/./" + clean,        // /./
-		clean + "/",          // 尾斜杠
-		clean + "/.",         // 尾 /.
-		clean + ";.js",       // 分号伪静态
-		clean + "%20",        // 尾空格
-		clean + "..;/",       // Tomcat ..;/
-		"/%2e/" + clean,      // 编码点
+		"/" + clean,            // 双斜杠
+		"/./" + clean,          // /./
+		clean + "/",            // 尾斜杠
+		clean + "/.",           // 尾 /.
+		clean + ";.js",         // 分号伪静态
+		clean + "%20",          // 尾空格
+		clean + "..;/",         // Tomcat ..;/
+		"/%2e/" + clean,        // 编码点
 		strings.ToUpper(clean), // 大小写
 	}
 }
 
 func probeIDOR(ctx context.Context, client *DeepClient, ep LogicEndpoint, method string, base DeepResponse, opts LogicOptions) (LogicFinding, bool) {
-	// 会话来源：端点自带会话，或编排层取得的高权会话（HighPrivCookie）。
+	// 会话来源：端点自带会话，或编排层取得的高权 Cookie/Bearer 会话。
 	sessCookie := ep.Cookie
 	if sessCookie == "" {
 		sessCookie = opts.HighPrivCookie
 	}
-	if sessCookie == "" {
+	sessToken := ep.AuthToken
+	if sessToken == "" {
+		sessToken = opts.HighPrivToken
+	}
+	if sessCookie == "" && sessToken == "" {
 		return LogicFinding{}, false // 无会话无法判定越权
 	}
 	u, err := url.Parse(ep.URL)
 	if err != nil {
 		return LogicFinding{}, false
 	}
-	// 找数字 id 参数（query 或 path 末段）
-	mutated, paramName, ok := logicMutateID(u)
-	if !ok {
+	// 找数字 id 参数（query 或 path 末段），生成多个 mutation 值
+	mutations := logicIDMutations(u)
+	if len(mutations) == 0 {
 		return LogicFinding{}, false
 	}
 	// 带会话取原 id 基线（端点基线可能无会话被拒，这里用会话重取以证明"同会话换 id 拿他人数据"）。
-	baseReq := DeepRequest{Method: method, URL: ep.URL, Cookies: []string{sessCookie}, Timeout: opts.Timeout}
+	baseReq := DeepRequest{Method: method, URL: ep.URL, Timeout: opts.Timeout}
+	applyLogicAuth(&baseReq, sessCookie, sessToken)
 	baseResp := client.Do(ctx, baseReq)
-	req := DeepRequest{Method: method, URL: mutated, Cookies: []string{sessCookie}, Timeout: opts.Timeout}
-	resp := client.Do(ctx, req)
-	if !looksLikeData(resp) {
-		return LogicFinding{}, false
+	for _, m := range mutations {
+		if ctx.Err() != nil {
+			return LogicFinding{}, false
+		}
+		req := DeepRequest{Method: method, URL: m.URL, Timeout: opts.Timeout}
+		applyLogicAuth(&req, sessCookie, sessToken)
+		resp := client.Do(ctx, req)
+		if !looksLikeProtectedData(resp) {
+			continue
+		}
+		// 与原 id 响应不同（拿到他人数据）才算越权；完全相同可能是公开数据。
+		if similarBody(baseResp.Body, resp.Body) {
+			continue
+		}
+		return LogicFinding{
+			Kind:             LogicIDOR,
+			URL:              m.URL,
+			Method:           method,
+			Title:            "水平越权（IDOR）",
+			Detail:           fmt.Sprintf("修改 %s 参数后，同一会话可访问到其他用户/对象的数据（响应回显不同数据），存在水平越权。", m.Param),
+			Severity:         "high",
+			StatusCode:       resp.StatusCode,
+			Request:          formatLogicRequest(req),
+			Response:         formatLogicResponse(resp),
+			BaselineRequest:  formatLogicRequest(baseReq),
+			BaselineResponse: formatLogicResponse(baseResp),
+		}, true
 	}
-	// 与原 id 响应不同（拿到他人数据）才算越权；完全相同可能是公开数据。
-	if similarBody(baseResp.Body, resp.Body) {
-		return LogicFinding{}, false
-	}
-	return LogicFinding{
-		Kind:             LogicIDOR,
-		URL:              mutated,
-		Method:           method,
-		Title:            "水平越权（IDOR）",
-		Detail:           fmt.Sprintf("修改 %s 参数后，同一会话可访问到其他用户/对象的数据（响应回显不同数据），存在水平越权。", paramName),
-		Severity:         "high",
-		StatusCode:       resp.StatusCode,
-		Request:          formatLogicRequest(req),
-		Response:         formatLogicResponse(resp),
-		BaselineRequest:  formatLogicRequest(baseReq),
-		BaselineResponse: formatLogicResponse(baseResp),
-	}, true
+	return LogicFinding{}, false
 }
 
-// logicMutateID 把 URL 里的数字 id 参数改成相邻值，返回变形 URL 与参数名。
-func logicMutateID(u *url.URL) (string, string, bool) {
+// logicIDMutation 单个 ID mutation
+type logicIDMutation struct {
+	URL   string
+	Param string
+}
+
+// logicIDMutations 生成多个 ID mutation 值
+func logicIDMutations(u *url.URL) []logicIDMutation {
+	out := []logicIDMutation{}
 	// query 参数
 	q := u.Query()
 	for key, vals := range q {
 		if logicIDParam.MatchString(key) && len(vals) > 0 {
 			if n, err := strconv.Atoi(vals[0]); err == nil {
-				nv := n + 1
-				if n > 1 {
-					nv = n - 1
+				for _, nv := range []int{n + 1, n - 1, 0, -1, n + 100, 999999} {
+					if nv == n {
+						continue
+					}
+					q.Set(key, strconv.Itoa(nv))
+					nu := *u
+					nu.RawQuery = q.Encode()
+					out = append(out, logicIDMutation{URL: nu.String(), Param: key})
 				}
-				q.Set(key, strconv.Itoa(nv))
-				nu := *u
-				nu.RawQuery = q.Encode()
-				return nu.String(), key, true
+				return out
 			}
 		}
 	}
@@ -749,29 +1119,31 @@ func logicMutateID(u *url.URL) (string, string, bool) {
 	if len(segs) > 0 {
 		last := segs[len(segs)-1]
 		if n, err := strconv.Atoi(last); err == nil {
-			nv := n + 1
-			if n > 1 {
-				nv = n - 1
+			for _, nv := range []int{n + 1, n - 1, 0, -1, 999999} {
+				if nv == n {
+					continue
+				}
+				segs[len(segs)-1] = strconv.Itoa(nv)
+				nu := *u
+				nu.Path = "/" + strings.Join(segs, "/")
+				out = append(out, logicIDMutation{URL: nu.String(), Param: "path:" + last})
 			}
-			segs[len(segs)-1] = strconv.Itoa(nv)
-			nu := *u
-			nu.Path = "/" + strings.Join(segs, "/")
-			return nu.String(), "path:" + last, true
 		}
 	}
-	return "", "", false
+	return out
 }
 
 func probeVertical(ctx context.Context, client *DeepClient, ep LogicEndpoint, method string, opts LogicOptions) (LogicFinding, bool) {
-	if opts.LowPrivCookie == "" {
+	if opts.LowPrivCookie == "" && opts.LowPrivToken == "" {
 		return LogicFinding{}, false
 	}
 	if !logicAdminPath.MatchString(ep.URL) {
 		return LogicFinding{}, false
 	}
-	req := DeepRequest{Method: method, URL: ep.URL, Cookies: []string{opts.LowPrivCookie}, Timeout: opts.Timeout}
+	req := DeepRequest{Method: method, URL: ep.URL, Timeout: opts.Timeout}
+	applyLogicAuth(&req, opts.LowPrivCookie, opts.LowPrivToken)
 	resp := client.Do(ctx, req)
-	if !looksLikeData(resp) {
+	if !looksLikeProtectedData(resp) {
 		return LogicFinding{}, false
 	}
 	return LogicFinding{
@@ -808,11 +1180,16 @@ func probeUpload(ctx context.Context, client *DeepClient, ep LogicEndpoint, opts
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return LogicFinding{}, false
 	}
-	// 响应需表明上传成功（而非登录页/错误）
+	// 响应需表明上传成功（而非登录页/错误/服务器失败）；排除含失败关键词的响应
 	if logicLoginMarkers.MatchString(resp.Body) {
 		return LogicFinding{}, false
 	}
-	if !regexp.MustCompile(`(?i)(success|uploaded|upload|文件|成功|url|path|filename|"[a-z0-9_\-./]+\.(txt|png|jpg)")`).MatchString(resp.Body) {
+	rbody := decodeUnicode(resp.Body)
+	if reAuthFailure.MatchString(rbody) || reServerFailure.MatchString(rbody) {
+		return LogicFinding{}, false
+	}
+	// 成功模式：排除 "upload failed"/"invalid url" 等误报，要求明确成功指示
+	if !regexp.MustCompile(`(?i)(successfully|uploaded\s+\w|上传成功|success.{0,20}\.(txt|png|jpg)|"[a-z0-9_\-./]+\.(txt|png|jpg)")`).MatchString(rbody) {
 		return LogicFinding{}, false
 	}
 	return LogicFinding{

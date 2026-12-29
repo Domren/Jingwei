@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Domren/jingwei/agent"
+	"github.com/Domren/jingwei/clock"
 	"github.com/Domren/jingwei/config"
 	"github.com/Domren/jingwei/scanner"
 	"github.com/Domren/jingwei/selfupdate"
@@ -35,8 +36,8 @@ const banner = `
 func printBanner(addr string) {
 	fmt.Print(banner)
 	fmt.Println("  AI 自主渗透测试系统")
-	fmt.Printf("  版本 %s  ·  %s/%s  ·  %s  ·  监听 %s\n\n",
-		version, runtime.GOOS, runtime.GOARCH, runtime.Version(), addr)
+	fmt.Printf("  版本 %s  ·  时间 %s  ·  %s/%s  ·  %s  ·  监听 %s\n\n",
+		version, clock.TimeString(), runtime.GOOS, runtime.GOARCH, runtime.Version(), addr)
 }
 
 // main only maps run's result onto the process exit code. The exit code is part
@@ -69,6 +70,12 @@ func run() int {
 
 	// hand the build version to the server package so GET /api/health can report it
 	// to the frontend top bar.
+	// 全局时钟：启动立即校准一次，之后每三小时自动校准。
+	// 全进程的时间都从 clock 包取，任务日志行首与前端展示因此是同一个时间源。
+	clockStop := make(chan struct{})
+	defer close(clockStop)
+	clock.Calibrate(clockStop)
+
 	server.BuildVersion = version
 
 	// Kerberoasting 生产实现接线：把 scanner 里默认的 stubKerberoaster

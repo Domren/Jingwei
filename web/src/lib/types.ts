@@ -262,6 +262,38 @@ export interface Asset {
   task_source?: string;
   task_source_summary?: string;
   task_source_node_id?: number;
+  // 筛选/导出接口（GET /api/assets/filter、/api/assets/export）额外返回的字段。
+  // 归属企业名与已绑定漏洞数——「什么资产归属什么单位」是筛选与导出后最常被问的问题。
+  company_name?: string;
+  finding_count?: number;
+}
+
+export interface AssetFilter {
+  q?: string;
+  type?: string;
+  company_id?: number;
+  task_id?: number;
+  value_tier?: string;
+  status_class?: string;
+  port?: number;
+  tech?: string;
+  service_type?: string;
+  honeypot?: string;
+  has_finding?: boolean;
+  sort?: string;
+}
+
+export interface AssetFilterFacet {
+  value: string;
+  count: number;
+}
+
+export interface AssetFilterFacets {
+  types: AssetFilterFacet[];
+  value_tiers: AssetFilterFacet[];
+  service_types: AssetFilterFacet[];
+  technologies: AssetFilterFacet[];
+  status_classes: AssetFilterFacet[];
 }
 
 export interface IntentAsset {
@@ -835,7 +867,6 @@ export interface AgentTrigger {
   tool_names: string[]; // on_tool_call 选中的工具 key(至少一个)
   last_fire?: string;
 }
-
 
 // ---- Conversations (chat page) ----
 export interface ActiveFindingRetest {
