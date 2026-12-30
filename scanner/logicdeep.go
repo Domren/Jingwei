@@ -67,8 +67,6 @@ const (
 	LogicMassAssign     = "mass_assignment"             // 批量赋值（注册/改资料提权 role=admin）
 	LogicOpenRedirect   = "open_redirect"               // 开放重定向
 	LogicLockoutBypass  = "account_lockout_bypass"      // 账号锁定缺失（无限爆破）
-	LogicCookieAttr     = "cookie_security_missing"     // Cookie 缺 Secure/HttpOnly/SameSite
-	LogicSecHeaders     = "missing_security_headers"    // 缺安全头(CSP/HSTS/X-Frame-Options)
 	LogicPaymentLogic   = "payment_logic_bypass"        // 支付逻辑绕过
 	LogicRaceCondition  = "race_condition"              // 并发竞态条件
 )
@@ -128,6 +126,11 @@ func ProbeCaptchaTypeConfusion(ctx context.Context, client *DeepClient, loginURL
 	if !logicAuthPath.MatchString(loginURL) || regexp.MustCompile(`(?i)(logout|captcha|verify-code|send-code)`).MatchString(loginURL) {
 		return LogicFinding{}, false
 	}
+	// 负对照：任意错误凭据也不能被判登录成功，排除 catch-all 网关。
+	control, controlOK := loginNegativeControl(ctx, client, loginURL, opts)
+	if controlOK {
+		return LogicFinding{}, false
+	}
 	// JSON body code 传对象/数组，绕过类型判断
 	for _, body := range []string{
 		`{"phone":"13800138000","code":{}}`,
@@ -140,7 +143,7 @@ func ProbeCaptchaTypeConfusion(ctx context.Context, client *DeepClient, loginURL
 		}
 		req := DeepRequest{Method: "POST", URL: loginURL, Body: body, BodyType: "json", Timeout: opts.Timeout}
 		resp := client.Do(ctx, req)
-		if logicLoginSucceeded(resp) {
+		if loginProofIsReal(resp, control) {
 			return LogicFinding{
 				Kind: LogicCaptchaType, URL: loginURL, Method: "POST",
 				Title:    "验证码类型混淆绕过",
@@ -160,12 +163,13 @@ func ProbeCaptchaClientCookie(ctx context.Context, client *DeepClient, submitURL
 	req := DeepRequest{Method: "POST", URL: submitURL, Body: "verifycode=BYPASS1&content=jwprobe", BodyType: "form",
 		Cookies: []string{"verifycode=BYPASS1"}, Timeout: opts.Timeout}
 	resp := client.Do(ctx, req)
-	// 成功标志：必须过 logicLoginSucceeded 闸门（排除验证码错误、服务器失败、token:null 等）
+	// 成功标志：过正向闸门 + 负对照（排除 catch-all 网关）。
 	body := decodeUnicode(resp.Body)
 	if reAuthFailure.MatchString(body) || reServerFailure.MatchString(body) {
 		return LogicFinding{}, false
 	}
-	if !logicLoginSucceeded(resp) {
+	control, controlOK := loginNegativeControl(ctx, client, submitURL, opts)
+	if controlOK || !loginProofIsReal(resp, control) {
 		return LogicFinding{}, false
 	}
 	return LogicFinding{
@@ -617,8 +621,16 @@ func ProbeDirListing(ctx context.Context, client *DeepClient, ep LogicEndpoint, 
 	du.Path = dir
 	du.RawQuery = ""
 	resp := client.Do(ctx, DeepRequest{Method: "GET", URL: du.String(), Timeout: opts.Timeout})
-	if resp.StatusCode == http.StatusOK &&
-		regexp.MustCompile(`(?i)(Index of /|<title>.*- /|Directory listing|\[To Parent Directory\]|<pre>.*<A HREF|parent directory)`).MatchString(resp.Body) {
+	// 必须是真实的目录索引页（Apache/nginx/IIS 自动目录列表），
+	// 不能把 WCF 服务帮助页 / REST 服务文档误判成目录浏览。
+	lower := strings.ToLower(resp.Body)
+	if strings.Contains(lower, "?disco") || strings.Contains(lower, "bbkrest") ||
+		strings.Contains(lower, "wcf") || strings.Contains(lower, "service help page") {
+		return LogicFinding{}, false
+	}
+	dirListingEvidence := regexp.MustCompile(`(?is)(<title>\s*index of /|\[to parent directory\]|<a href="\?c=n;o=d"|<pre>\s*<a href="[^"]+">[^<]+</a>[\s\S]{0,160}\d{4}-\d{2}-\d{2})`)
+	linkCount := len(regexp.MustCompile(`(?i)<a\s+href=`).FindAllString(resp.Body, -1))
+	if resp.StatusCode == http.StatusOK && linkCount >= 2 && dirListingEvidence.MatchString(resp.Body) {
 		return LogicFinding{
 			Kind: LogicDirListing, URL: du.String(), Method: "GET",
 			Title:    "目录浏览启用",
@@ -742,9 +754,16 @@ func DetectSourceOrConnLeak(resp DeepResponse) (string, bool) {
 }
 
 // ---- 暗链/内容篡改 ----
-var reHiddenSpam = regexp.MustCompile(`(?is)(?:display\s*:\s*none|overflow\s*:\s*hidden[^>]*height\s*:\s*[01]px)[^>]*>[^<]*(?:<[^>]+>[^<]*){0,8}<a\s+[^>]*href\s*=\s*["']?https?://`)
+// 正常官网大量使用 display:none 的下拉菜单、隐藏表单字段与外部 CDN 静态资源；
+// 仅凭「隐藏元素 + 外链」必然误报。真正的 SEO 暗链必须指向**异域**的垃圾推广站点，
+// 或在 </html> 之后（剥离 HTML 注释后）被注入异域推广链接/脚本。
+var (
+	reSpamAnchor  = regexp.MustCompile(`(?is)<a\s+[^>]*href\s*=\s*["']?(https?://[^"'>\s]+)["']?[^>]*>([^<]{2,120})</a>`)
+	reSpamKeyword = regexp.MustCompile(`(?i)(博彩|赌博|彩票|棋牌| casino|poker|betting|loan|payday|代开发票|发票|贷款|夜场|成人|av|porn|sex|viagra|在线客服|天天送|注册送|首存|代理|外链|排名|导流|spam)`)
+	reHTMLComment = regexp.MustCompile(`(?s)<!--.*?-->`)
+)
 
-func DetectDefacement(resp DeepResponse) (string, bool) {
+func DetectDefacement(resp DeepResponse, reqURL string) (string, bool) {
 	if resp.StatusCode != 200 || isStaticResponse(resp) {
 		return "", false
 	}
@@ -753,13 +772,37 @@ func DetectDefacement(resp DeepResponse) (string, bool) {
 	if !strings.Contains(strings.ToLower(body), "<html") && !regexp.MustCompile(`(?i)<(body|head|div|a|script)`).MatchString(body) {
 		return "", false
 	}
-	if reHiddenSpam.MatchString(body) {
+	pageHost := ""
+	if u, err := url.Parse(reqURL); err == nil {
+		pageHost = strings.ToLower(u.Hostname())
+	}
+	spamExternalLinks := func(text string) int {
+		n := 0
+		for _, m := range reSpamAnchor.FindAllStringSubmatch(text, -1) {
+			u, err := url.Parse(m[1])
+			if err != nil || u.Host == "" {
+				continue
+			}
+			host := strings.ToLower(u.Hostname())
+			// 同域/子域的外链是正常站内导航，不算暗链。
+			if host == pageHost || strings.HasSuffix(host, "."+pageHost) || strings.HasSuffix(pageHost, "."+host) {
+				continue
+			}
+			if reSpamKeyword.MatchString(m[2]) || reSpamKeyword.MatchString(m[1]) {
+				n++
+			}
+		}
+		return n
+	}
+	// 剥离 HTML 注释后再找隐藏暗链与 </html> 之后的注入，避免条件注释误判。
+	clean := reHTMLComment.ReplaceAllString(body, " ")
+	if spamExternalLinks(clean) > 0 {
 		return "页面被植入隐藏暗链/混淆外链脚本（SEO 垃圾/内容篡改）", true
 	}
-	// </html> 之后仍有明确的外部链接/脚本/框架注入才报，普通 div 不算。
-	if i := strings.LastIndex(strings.ToLower(body), "</html>"); i >= 0 && i < len(body)-20 {
-		tail := body[i+7:]
-		if regexp.MustCompile(`(?is)(<a\s+[^>]*href\s*=\s*["']?https?://|<script[^>]*src\s*=\s*["']?https?://|<iframe[^>]*src\s*=\s*["']?https?://)`).MatchString(tail) {
+	if i := strings.LastIndex(strings.ToLower(clean), "</html>"); i >= 0 && i < len(clean)-20 {
+		tail := clean[i+7:]
+		if spamExternalLinks(tail) >= 2 ||
+			regexp.MustCompile(`(?is)<iframe[^>]*src\s*=\s*["']?https?://`).MatchString(tail) {
 			return "</html> 之后被注入额外链接/脚本（内容篡改）", true
 		}
 	}
@@ -1058,12 +1101,25 @@ func ProbeSessionFixation(ctx context.Context, client *DeepClient, origin string
 				break
 			}
 		}
-		// 证据 2：响应体把注入值当会话标识回显（部分框架用 URL 重写而非 Cookie）。
-		if !adopted && strings.Contains(rb, injected) &&
-			regexp.MustCompile(`(?i)(session|sid|token|jsessionid)\s*[=:]\s*["']?`+injected).MatchString(rb) {
-			adopted = true
-		}
+		// 只在 Set-Cookie 真正回写注入值时才认定「服务端采纳」。
+		// 响应体里把 ?sid=... 原样回显到 <form action> 只是 URL 参数反射，
+		// 服务端并未把该值作为会话 ID 签发，不能判会话固定。
 		if !adopted {
+			continue
+		}
+		// Cookie 名必须是会话类 Cookie，避免把任意回显参数 Cookie 当成会话。
+		sessionAdopted := false
+		for _, sc := range setCookie {
+			if !strings.Contains(sc, injected) {
+				continue
+			}
+			name := strings.ToLower(strings.TrimSpace(strings.SplitN(sc, "=", 2)[0]))
+			if regexp.MustCompile(`(?i)(sid|session|jsessionid|phpsessid|token|auth|sso|cas)`).MatchString(name) {
+				sessionAdopted = true
+				break
+			}
+		}
+		if !sessionAdopted {
 			continue
 		}
 		out = append(out, LogicFinding{
@@ -1163,7 +1219,9 @@ func ProbeBackupFile(ctx context.Context, client *DeepClient, origin string, opt
 		// password|host|port|username)，其中 `port` 会命中 HTML 里的 `viewport`、
 		// `report`、`support`，`host` 会命中 `localhost` 之外的任意包含——生产上
 		// 一个占位页就靠 <meta name="viewport"> 命中了「配置文件暴露」。
-		if strings.Contains(p, "config") && regexp.MustCompile(`(?i)(datasource|jdbc:|connection\s*string|(?:password|passwd|username|user|host|port|dbname|database)\s*[:=])`).MatchString(rb) {
+		// 只有出现真实凭据/连接串才算敏感配置泄露；
+		// SERVER_IP / SERVER_PORT / SOCKET_PORT / PATH 这类前端连接地址无实际危害。
+		if strings.Contains(p, "config") && regexp.MustCompile(`(?is)(jdbc:[a-z0-9]+://|connectionString\s*=|(?:(?:db|database|mysql|redis|mongo|smtp|mail|jwt|api|auth|session|admin)[_-]?)?(?:password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|token)\s*[:=]\s*["']?[A-Za-z0-9_\-./+@#!*%$^]{4,})`).MatchString(rb) {
 			out = append(out, LogicFinding{
 				Kind: LogicBackupFile, URL: u, Method: "GET",
 				Title:    "配置文件暴露",
@@ -1437,84 +1495,6 @@ func ProbeLockoutBypass(ctx context.Context, client *DeepClient, loginURL string
 		}, true
 	}
 	return LogicFinding{}, false
-}
-
-// ---- Cookie 安全属性缺失 ----
-func ProbeCookieAttr(ctx context.Context, client *DeepClient, origin string, opts LogicOptions) []LogicFinding {
-	out := []LogicFinding{}
-	resp := client.Do(ctx, DeepRequest{Method: "GET", URL: origin, Timeout: opts.Timeout})
-	for _, sc := range resp.Headers.Values("Set-Cookie") {
-		if regexp.MustCompile(`(?i)^(session|sess|sid|token|jwt|PHPSESSID|jsessionid|asp\.net_sessionid|connect\.sid|wordpress_logged_in|laravel_session|ssid|uid|auth)`).MatchString(sc) {
-			if !regexp.MustCompile(`(?i)httponly`).MatchString(sc) {
-				out = append(out, LogicFinding{
-					Kind: LogicCookieAttr, URL: origin, Method: "GET",
-					Title:    "Cookie 缺 HttpOnly 标志",
-					Detail:   "会话 Cookie 未设 HttpOnly，JS 可读取，存在 XSS 窃取会话风险。Cookie: " + sc,
-					Severity: "medium", StatusCode: resp.StatusCode,
-					Request: formatLogicRequest(DeepRequest{Method: "GET", URL: origin}), Response: formatLogicResponse(resp),
-				})
-				return out
-			}
-			if !regexp.MustCompile(`(?i)secure`).MatchString(sc) && regexp.MustCompile(`(?i)^(session|sess|sid|token|jwt|PHPSESSID|jsessionid|connect\.sid|wordpress|laravel)`).MatchString(sc) {
-				out = append(out, LogicFinding{
-					Kind: LogicCookieAttr, URL: origin, Method: "GET",
-					Title:    "Cookie 缺 Secure 标志",
-					Detail:   "会话 Cookie 未设 Secure 标志，HTTP 明文传输可被窃取。Cookie: " + sc,
-					Severity: "medium", StatusCode: resp.StatusCode,
-					Request: formatLogicRequest(DeepRequest{Method: "GET", URL: origin}), Response: formatLogicResponse(resp),
-				})
-				return out
-			}
-		}
-	}
-	return out
-}
-
-// ---- 缺失安全头 ----
-//
-// 判定口径（修正前是噪音源）：原实现「缺 CSP/HSTS/X-Frame-Options 中任意 2 个」就报
-// medium。这条规则有三个问题：
-//  1. HSTS 只在 HTTPS 下有意义，对 http:// 站点报「缺 HSTS」是错的；
-//  2. X-Frame-Options 与 CSP 的 frame-ancestors 是等效防护，只看前者会漏判已有
-//     frame-ancestors 的站点；
-//  3. 缺 CSP 的站点满大街都是，混进「逻辑漏洞」列表会淹没真正的高危项——
-//     生产上 77 条，占 logic findings 的 12.6%。
-//
-// 收紧为：只报**真正可被点击劫持**的情况——既没有 X-Frame-Options 也没有
-// CSP frame-ancestors，页面确实能被第三方 iframe 嵌入。这才是可利用的风险，
-// 且 severity 降为 low（配置类，不是逻辑漏洞）。
-func ProbeSecHeaders(ctx context.Context, client *DeepClient, origin string, opts LogicOptions) []LogicFinding {
-	out := []LogicFinding{}
-	resp := client.Do(ctx, DeepRequest{Method: "GET", URL: origin, Timeout: opts.Timeout})
-	if resp.StatusCode != 200 {
-		return out
-	}
-	// 点击劫持：X-Frame-Options 与 CSP frame-ancestors 任一存在即视为已防护。
-	if resp.Headers.Get("X-Frame-Options") != "" {
-		return out
-	}
-	if csp := resp.Headers.Get("Content-Security-Policy"); csp != "" &&
-		regexp.MustCompile(`(?i)frame-ancestors\s+[^;]+`).MatchString(csp) {
-		return out
-	}
-	// 只在 HTTPS 站点才谈 HSTS；对 http:// 站点报缺 HSTS 没有意义。
-	var missing []string
-	missing = append(missing, "X-Frame-Options/CSP frame-ancestors")
-	if strings.HasPrefix(origin, "https://") && resp.Headers.Get("Strict-Transport-Security") == "" {
-		missing = append(missing, "HSTS")
-	}
-	if resp.Headers.Get("Content-Security-Policy") == "" {
-		missing = append(missing, "CSP")
-	}
-	out = append(out, LogicFinding{
-		Kind: LogicSecHeaders, URL: origin, Method: "GET",
-		Title: "缺失点击劫持防护（可被 iframe 嵌入）",
-		Detail: "响应既无 X-Frame-Options 也无 CSP frame-ancestors，页面可被第三方站点通过 iframe 嵌入，" +
-			"配合社工可实施点击劫持。同时缺失：" + strings.Join(missing, ", ") + "。",
-		Severity: "low", StatusCode: resp.StatusCode,
-		Request: formatLogicRequest(DeepRequest{Method: "GET", URL: origin}), Response: formatLogicResponse(resp),
-	})
-	return out
 }
 
 // ---- 支付逻辑绕过 ----

@@ -363,8 +363,9 @@ func TestSensitiveFileDetectsRealPHPInfo(t *testing.T) {
 	}
 }
 
-// 生产上遇到的形态：PHP 源码未被解析直接返回（配置错误），同样是真实暴露。
-func TestSensitiveFileDetectsUnparsedPHPSource(t *testing.T) {
+// 生产上遇到的形态：仅 25 字节 `<?php phpinfo(); ?>` 源码未被解析直接返回，
+// 没有泄露任何 PHP 版本/配置项/环境变量，按「无实际危害」口径不应报探针暴露。
+func TestSensitiveFileIgnoresUnparsedPHPSource(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		w.Write([]byte(`<?php phpinfo();?>`))
@@ -372,8 +373,8 @@ func TestSensitiveFileDetectsUnparsedPHPSource(t *testing.T) {
 	defer srv.Close()
 
 	c, opts := newGateClient()
-	if fs := ProbeSensitiveFiles(context.Background(), c, srv.URL, opts); len(fs) == 0 {
-		t.Fatal("未解析的 phpinfo 源码暴露应检出")
+	if fs := ProbeSensitiveFiles(context.Background(), c, srv.URL, opts); len(fs) != 0 {
+		t.Fatalf("未解析的 phpinfo 源码无环境信息，不应检出，实际=%+v", fs)
 	}
 }
 

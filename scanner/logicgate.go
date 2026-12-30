@@ -45,7 +45,7 @@ var (
 
 	// phpinfo 真实暴露标记：要么是执行后的输出，要么是源码未解析直接返回。
 	// 原签名含裸 `phpinfo`，会命中错误页/蜜罐里回显的请求路径。
-	rePHPInfoSig = regexp.MustCompile(`(?i)(PHP Version\s+\d+\.\d+|<\?php[^<>]{0,60}phpinfo\s*\()`)
+	rePHPInfoSig = regexp.MustCompile(`(?is)PHP Version\s+\d+\.\d+.*(?:Configure Command|PHP Extensions|Loaded Configuration File|disable_functions|System\s*=>|<td>System</td>)`)
 )
 
 // logicHasDataField 判断响应体里是否确有「非空」的业务/身份字段值。

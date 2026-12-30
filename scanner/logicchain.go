@@ -62,6 +62,10 @@ func chainLoginCandidates(origin string, endpoints []LogicEndpoint) []string {
 // loginChainTestAccount 用刚创建的测试账号尝试登录，分别覆盖 JSON 与表单两种常见形态。
 func loginChainTestAccount(ctx context.Context, client *DeepClient, origin, username, password string, endpoints []LogicEndpoint, opts LogicOptions) (logicChainSession, LogicFinding, bool) {
 	for _, loginURL := range chainLoginCandidates(origin, endpoints) {
+		control, controlOK := loginNegativeControl(ctx, client, loginURL, opts)
+		if controlOK {
+			continue
+		}
 		bodies := []struct{ body, typ string }{
 			{fmt.Sprintf(`{"username":%q,"password":%q}`, username, password), "json"},
 			{"username=" + url.QueryEscape(username) + "&password=" + url.QueryEscape(password), "form"},
@@ -74,7 +78,7 @@ func loginChainTestAccount(ctx context.Context, client *DeepClient, origin, user
 			req := DeepRequest{Method: "POST", URL: loginURL, Body: b.body, BodyType: b.typ, Timeout: opts.Timeout}
 			resp := client.Do(ctx, req)
 			cookie, token := cookiesFromResp(resp), authTokenFromBody(resp.Body)
-			if logicLoginSucceeded(resp) && (cookie != "" || token != "") {
+			if loginProofIsReal(resp, control) && (cookie != "" || token != "") {
 				f := LogicFinding{
 					Kind: LogicCredLogin, URL: loginURL, Method: "POST",
 					Title: "测试账号登录成功", Detail: "使用刚创建的 jw_probe 测试账号成功登录并取得会话，账号创建到登录的链路成立。",

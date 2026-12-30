@@ -164,12 +164,14 @@ var logicSensitiveFiles = []struct {
 }{
 	{"/.git/config", regexp.MustCompile(`(?i)\[(core|remote|branch)`), "Git 仓库配置暴露"},
 	{"/.git/HEAD", regexp.MustCompile(`ref:\s*refs/`), "Git HEAD 暴露"},
-	{"/.svn/entries", regexp.MustCompile(`(?i)(dir|svn://|https?://)`), "SVN 仓库暴露"},
+	{"/.svn/entries", regexp.MustCompile(`(?m)^(?:8|10|12)\r?\n\r?\n(?:dir|file)\r?\n\d+`), "SVN 仓库暴露"},
 	{"/.env", regexp.MustCompile(`(?i)(DB_|APP_KEY|SECRET|PASSWORD|API_KEY|MAIL_)\s*=`), "环境配置 .env 暴露"},
 	{"/.env.production", regexp.MustCompile(`(?i)(SECRET|KEY|PASSWORD|TOKEN)\s*=`), "生产环境配置暴露"},
-	{"/web.config", regexp.MustCompile(`(?i)<configuration|<connectionStrings|<appSettings`), "ASP.NET web.config 暴露"},
-	{"/composer.json", regexp.MustCompile(`"require"\s*:`), "composer.json 暴露"},
-	{"/package.json", regexp.MustCompile(`"(dependencies|devDependencies)"\s*:`), "package.json 暴露"},
+	// web.config 只有含连接串/口令/密钥才算暴露；仅 mimeMap/rewrite 的静态配置无实际危害。
+	{"/web.config", regexp.MustCompile(`(?is)<configuration.*?(?:<connectionStrings[^>]*>.*?(?:connectionString|data\s*source|user\s*id|password|pwd)|<appSettings[^>]*>.*?<add\s+key="[^"]*(?:pass|secret|token|key|conn))`), "ASP.NET web.config 暴露"},
+	// 依赖清单本身是公开开发文件，只有其中夹带凭据/令牌才构成泄露。
+	{"/composer.json", regexp.MustCompile(`(?i)"(auth|http-basic|password|token|api[_-]?key|secret)"\s*:`), "composer.json 含凭据"},
+	{"/package.json", regexp.MustCompile(`(?i)"(password|token|api[_-]?key|secret|_authToken)"\s*:`), "package.json 含凭据"},
 	{"/.DS_Store", regexp.MustCompile(`Bud1|\x00\x00\x00\x01Bud`), "DS_Store 目录列表暴露"},
 	{"/backup.sql", regexp.MustCompile(`(?i)(CREATE TABLE|INSERT INTO|mysqldump)`), "数据库备份暴露"},
 	{"/dump.sql", regexp.MustCompile(`(?i)(CREATE TABLE|INSERT INTO)`), "数据库 dump 暴露"},
@@ -191,6 +193,16 @@ func ProbeSensitiveFiles(ctx context.Context, client *DeepClient, origin string,
 		req := DeepRequest{Method: "GET", URL: u, Timeout: opts.Timeout}
 		resp := client.Do(ctx, req)
 		if resp.StatusCode != 200 || resp.Error != "" || len(resp.Body) < 8 {
+			continue
+		}
+		// 配置文件/仓库元数据不可能是 HTML 文档（站点常把任意路径重写到 SVG/占位页）；
+		// phpinfo 例外：真实执行输出本身就是 HTML，靠严格签名与长度把关。
+		isPHPInfo := strings.HasSuffix(sf.path, "phpinfo.php") || strings.HasSuffix(sf.path, "test.php")
+		if isHTMLDocument(resp) && !isPHPInfo {
+			continue
+		}
+		// phpinfo 必须是**执行后**的完整输出，25 字节未解析的 `<?php phpinfo(); ?>` 源码无危害。
+		if (strings.HasSuffix(sf.path, "phpinfo.php") || strings.HasSuffix(sf.path, "test.php")) && len(resp.Body) < 100 {
 			continue
 		}
 		// 软 404 / 登录页排除
@@ -230,61 +242,9 @@ var logicAPIDocsPaths = []string{
 	"/docs", "/redoc", "/graphql", "/graphiql",
 }
 
-// ProbeAPIDocs 探测未授权 API 文档。
-func ProbeAPIDocs(ctx context.Context, client *DeepClient, origin string, opts LogicOptions) []LogicFinding {
-	out := []LogicFinding{}
-	for _, p := range logicAPIDocsPaths {
-		if ctx.Err() != nil {
-			break
-		}
-		u := origin + p
-		resp := client.Do(ctx, DeepRequest{Method: "GET", URL: u, Timeout: opts.Timeout})
-		if resp.StatusCode != 200 || resp.Error != "" || len(resp.Body) < 30 {
-			continue
-		}
-		if isFrontendHTML(resp) && !strings.Contains(strings.ToLower(resp.Body), "swagger") {
-			continue
-		}
-		if looksLikeLoginOrDeny(resp) {
-			continue
-		}
-		// 回显闸门：特征正则含 api-docs / knife4j / graphql / redoc / swagger，
-		// 蜜罐回显的 URL 里正好是这些路径（/v2/api-docs、/graphql、/redoc…），
-		// 不剥掉就会把「回显」当成「真的暴露了接口文档」。
-		if bodyEchoesRequestURL(resp.Body, u) {
-			continue
-		}
-		body := stripEchoedRequest(resp.Body, u, "")
-		// 需含 API 文档特征
-		if !regexp.MustCompile(`(?i)(swagger|openapi|"paths"\s*:|"swagger"\s*:|api-docs|knife4j|graphql|redoc|"operations"\s*:|interfaceList)`).MatchString(body) {
-			continue
-		}
-		// 提取实际 API 路径
-		apiPaths := regexp.MustCompile(`(?i)"(/api/[^"]+|/v\d+/[^"]+|/swagger[^"]*)"`).FindAllStringSubmatch(body, -1)
-		var paths []string
-		seen := map[string]bool{}
-		for _, m := range apiPaths {
-			if !seen[m[1]] {
-				seen[m[1]] = true
-				paths = append(paths, m[1])
-			}
-		}
-		detail := "Swagger/Knife4j/OpenAPI 等接口文档未授权暴露，泄露全部接口与参数，便于进一步越权/注入。"
-		if len(paths) > 0 {
-			detail += fmt.Sprintf(" 实际暴露 %d 个接口（前10）：%s。可直接调用获取数据。", len(paths), strings.Join(paths[:min(len(paths), 10)], ", "))
-		}
-		out = append(out, LogicFinding{
-			Kind: LogicAPIDocs, URL: u, Method: "GET",
-			Title: "API 文档未授权访问", Detail: detail,
-			Severity: "medium", StatusCode: resp.StatusCode,
-			Request: formatLogicRequest(DeepRequest{Method: "GET", URL: u}), Response: formatLogicResponse(resp),
-		})
-	}
-	return out
-}
-
 // ---- 账号枚举 ----
 var (
+	reScriptTags   = regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
 	reUserNotExist = regexp.MustCompile(`(?i)(账号不存在|用户不存在|账户不存在|用户名不存在|user (does not exist|not found)|no such user|unknown (user|account)|customer.*不存在|该账号未注册|account.*not.*exist)`)
 	rePassWrong    = regexp.MustCompile(`(?i)(密码错误|口令错误|密码不正确|password (incorrect|wrong|invalid)|invalid password|incorrect password|认证失败|登录失败)`)
 )
@@ -302,8 +262,18 @@ func ProbeUserEnum(ctx context.Context, client *DeepClient, loginURL string, opt
 	}
 	rNotExist := post("zzzz_not_exist_9999")
 	rExist := post("admin")
-	a, b := decodeUnicode(rNotExist.Body), decodeUnicode(rExist.Body)
-	// 差分：一个说账号不存在，另一个说密码错误（证明 admin 真实存在）
+	// 剔除页面里静态 JS 同时写死两种提示文案的情况（整页响应完全相同）。
+	if similarBody(rNotExist.Body, rExist.Body) {
+		return LogicFinding{}, false
+	}
+	a := decodeUnicode(reScriptTags.ReplaceAllString(rNotExist.Body, " "))
+	b := decodeUnicode(reScriptTags.ReplaceAllString(rExist.Body, " "))
+	// 差分：一个说账号不存在，另一个说密码错误（证明 admin 真实存在）；
+	// 若两份响应都同时含两种提示，说明只是静态模板，不是服务端差分。
+	if reUserNotExist.MatchString(a) && reUserNotExist.MatchString(b) &&
+		rePassWrong.MatchString(a) && rePassWrong.MatchString(b) {
+		return LogicFinding{}, false
+	}
 	enum := (reUserNotExist.MatchString(a) && rePassWrong.MatchString(b)) ||
 		(reUserNotExist.MatchString(b) && rePassWrong.MatchString(a))
 	if !enum {
@@ -348,8 +318,12 @@ func ProbeCredLogin(ctx context.Context, client *DeepClient, loginURL, username,
 	body := "username=" + url.QueryEscape(username) + "&password=" + url.QueryEscape(password)
 	req := DeepRequest{Method: "POST", URL: loginURL, Body: body, BodyType: "form", Timeout: opts.Timeout}
 	resp := client.Do(ctx, req)
-	// 登录成功特征：必须过 logicLoginSucceeded 闸门（排除 token:null、resultCode:500、success:false 等失败响应）
-	if !logicLoginSucceeded(resp) {
+	// 登录成功特征：过正向闸门 + 错误凭据负对照（排除 catch-all 网关）。
+	control, controlOK := loginNegativeControl(ctx, client, loginURL, opts)
+	if controlOK {
+		return LogicFinding{}, false
+	}
+	if !loginProofIsReal(resp, control) {
 		return LogicFinding{}, false
 	}
 	return LogicFinding{

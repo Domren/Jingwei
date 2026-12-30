@@ -79,6 +79,7 @@ func logicKindLabel(kind string) string {
 var logicKindCategory = map[string]string{
 	// ---- logic-：权限判定 / 认证流程 / 业务规则被绕过 ----
 	"unauthorized_access":         "logic-", // 未授权访问
+	"api_unauthorized_call":       "logic-", // API 契约只读接口未授权调用（实证数据）
 	"idor":                        "logic-", // 水平越权（探测器已停用）
 	"vertical_privilege":          "logic-", // 垂直越权（探测器已停用）
 	"auth_bypass":                 "logic-", // 认证绕过
@@ -131,9 +132,9 @@ var logicKindCategory = map[string]string{
 	"captcha_weakness":         "misconfig-", // 验证码强度不足
 
 	// ---- injection-：注入 / 文件类 ----
-	"local_file_inclusion":  "injection-", // 本地文件包含
-	"arbitrary_file_read":   "injection-", // 任意文件读取
-	"ssrf":                  "injection-", // 服务端请求伪造
+	"local_file_inclusion": "injection-", // 本地文件包含
+	"arbitrary_file_read":  "injection-", // 任意文件读取
+	"ssrf":                 "injection-", // 服务端请求伪造
 
 	// ---- input_validation-：输入校验缺陷 ----
 	"open_redirect": "input_validation-", // 开放重定向

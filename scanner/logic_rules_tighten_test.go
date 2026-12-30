@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 )
@@ -201,60 +200,5 @@ func TestLooksLikeListBucketXMLRequiresProtocolRoot(t *testing.T) {
 	}
 	if !looksLikeListBucketXML(`<s3:ListAllMyBucketsResult><s3:Buckets><s3:Bucket/></s3:Buckets></s3:ListAllMyBucketsResult>`) {
 		t.Fatal("带命名空间的 ListAllMyBucketsResult 应被识别")
-	}
-}
-
-// ---- missing_security_headers ----
-
-// 已有 X-Frame-Options 即视为有点击劫持防护，不报。
-func TestSecHeadersIgnoresSiteWithXFO(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
-		w.Write([]byte(`<html><body>ok</body></html>`))
-	}))
-	defer srv.Close()
-
-	fs := ProbeSecHeaders(context.Background(), NewDeepClient(5*time.Second),
-		srv.URL, LogicOptions{Timeout: 5 * time.Second})
-	if len(fs) != 0 {
-		t.Fatalf("有 X-Frame-Options 不应报缺失安全头，实际=%+v", fs)
-	}
-}
-
-// CSP frame-ancestors 与 X-Frame-Options 等效，同样不报。
-func TestSecHeadersIgnoresSiteWithFrameAncestors(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
-		w.Write([]byte(`<html><body>ok</body></html>`))
-	}))
-	defer srv.Close()
-
-	fs := ProbeSecHeaders(context.Background(), NewDeepClient(5*time.Second),
-		srv.URL, LogicOptions{Timeout: 5 * time.Second})
-	if len(fs) != 0 {
-		t.Fatalf("有 CSP frame-ancestors 不应报缺失安全头，实际=%+v", fs)
-	}
-}
-
-// 两者皆无 → 页面确实可被第三方 iframe 嵌入，报且降级为 low。
-func TestSecHeadersReportsClickjackingAsLow(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`<html><body>ok</body></html>`))
-	}))
-	defer srv.Close()
-
-	fs := ProbeSecHeaders(context.Background(), NewDeepClient(5*time.Second),
-		srv.URL, LogicOptions{Timeout: 5 * time.Second})
-	if len(fs) != 1 {
-		t.Fatalf("无任何 frame 防护应报 1 条，实际=%+v", fs)
-	}
-	if fs[0].Kind != LogicSecHeaders {
-		t.Fatalf("Kind 应为 %s，实际=%s", LogicSecHeaders, fs[0].Kind)
-	}
-	if fs[0].Severity != "low" {
-		t.Fatalf("配置类问题 severity 应为 low，实际=%s", fs[0].Severity)
-	}
-	if !strings.Contains(fs[0].Detail, "frame-ancestors") {
-		t.Fatalf("Detail 应说明 frame-ancestors 缺失，实际=%s", fs[0].Detail)
 	}
 }

@@ -1,0 +1,502 @@
+package scanner
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+)
+
+// API 文档链式探测：发现契约 → 解析接口 → 过滤高危 → 自动尝试安全只读接口 → 实证数据。
+//
+// 安全约束（硬编码，不依赖提示词）：
+//   - 只尝试 GET/HEAD（以及 GraphQL 只读 query），绝不调用任何写/删除/上传/支付/执行/认证类接口；
+//   - 路径或参数名命中高危词直接跳过，一个包都不发；
+//   - 路径占位符只用默认值/example/枚举值或无害的 1 / test 替换，且参数名高危时整条跳过；
+//   - 每站点最多尝试 40 个只读接口、并发 4，避免打挂目标。
+
+const (
+	LogicAPIUnauthCall = "api_unauthorized_call" // API 契约接口未授权调用（实证返回业务数据）
+	maxSafeAPICalls    = 40
+	apiChainWorkers    = 4
+)
+
+// 高危操作：命中即整条跳过，绝不发包。
+// 判定范围比 logicDangerousPath 更宽：除破坏性动作外，还包括写操作、认证/令牌、
+// 支付/订单、密钥/配置、文件/导入导出、命令执行与调试端点。
+var apiHighRiskOp = regexp.MustCompile(`(?i)(delete|remove|drop|destroy|clear|wipe|flush|purge|truncate|reset|shutdown|reboot|exec|cmd|command|eval|install|uninstall|format|kill|terminate|erase|create|add|new|update|edit|modify|save|set\b|submit|assign|bind|unbind|enable|disable|approve|reject|audit|publish|upload|import|export|download|pay|payment|refund|transfer|withdraw|charge|order|login|logout|token|auth|password|passwd|secret|api[_-]?key|config|setting|test|debug|actuator|env|heap|thread|trace|sql|file|backup|dump|logs?|mail|sms|send|callback|webhook|register|grant|revoke)`)
+var apiHighRiskParam = regexp.MustCompile(`(?i)(file|path|secret|token|key|command|cmd|sql|script|url|callback|redirect|email|phone|idcard|password|passwd|auth|payload|code)`)
+
+// APISafeCall 是从 API 契约中解析出的一个可安全尝试的只读接口。
+type APISafeCall struct {
+	Method  string
+	URL     string
+	Path    string
+	DocURL  string
+	Blocked string // 被高危规则拦截的原因（仅统计，不发包）
+	GraphQL string // GraphQL 只读 query（非空时走 POST）
+}
+
+// APIVerifiedCall 是已实证「未授权调用返回真实业务数据」的接口。
+type APIVerifiedCall struct {
+	Call     APISafeCall
+	Snippet  string
+	Request  string
+	Response string
+}
+
+func apiStr(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func apiMap(v any) map[string]any {
+	m, _ := v.(map[string]any)
+	return m
+}
+
+// parseAPISpec 解析 Swagger 2 / OpenAPI 3 / GraphQL introspection 响应。
+// 返回安全只读接口列表、契约内接口总数、被拦截的高危接口数、契约类型。
+func parseAPISpec(body, origin, docURL string) ([]APISafeCall, int, int, string) {
+	body = strings.TrimSpace(body)
+	if len(body) < 30 || (body[0] != '{' && body[0] != '[') {
+		return nil, 0, 0, ""
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+		return nil, 0, 0, ""
+	}
+
+	// ---- GraphQL introspection ----
+	if schema := apiMap(apiMap(doc["data"])["__schema"]); schema != nil {
+		return parseGraphQLSchema(schema, docURL)
+	}
+	if _, hasSchema := doc["__schema"]; hasSchema {
+		return parseGraphQLSchema(apiMap(doc["__schema"]), docURL)
+	}
+
+	// ---- Swagger 2 / OpenAPI 3 ----
+	paths := apiMap(doc["paths"])
+	if len(paths) == 0 {
+		return nil, 0, 0, ""
+	}
+	base := ""
+	if bp := apiStr(doc["basePath"]); bp != "" {
+		base = bp
+	} else if servers, ok := doc["servers"].([]any); ok && len(servers) > 0 {
+		if srv := apiMap(servers[0]); srv != nil {
+			if u := apiStr(srv["url"]); u != "" {
+				if pu, err := url.Parse(u); err == nil {
+					base = pu.Path
+					// 绝对 URL 指向其它主机时以该主机为准，但不得跨出原站。
+					if pu.Scheme != "" && pu.Host != "" {
+						if ou, err := url.Parse(origin); err == nil && pu.Host != ou.Host {
+							origin = pu.Scheme + "://" + pu.Host
+						}
+					}
+				}
+			}
+		}
+	}
+	base = strings.TrimRight(base, "/")
+	if base != "" && !strings.HasPrefix(base, "/") {
+		base = "/" + base
+	}
+
+	keys := make([]string, 0, len(paths))
+	for k := range paths {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	calls := []APISafeCall{}
+	total, blocked := 0, 0
+	for _, p := range keys {
+		if !strings.HasPrefix(p, "/") || len(p) > 300 {
+			continue
+		}
+		total++
+		ops := apiMap(paths[p])
+		for _, method := range []string{"get", "head"} {
+			op := apiMap(ops[method])
+			if op == nil {
+				continue
+			}
+			fullPath := base + p
+			if reason := apiPathUnsafe(fullPath, op); reason != "" {
+				blocked++
+				continue
+			}
+			if u := buildSafeAPIURL(origin, docURL, fullPath, op); u != "" {
+				calls = append(calls, APISafeCall{
+					Method: strings.ToUpper(method), URL: u, Path: fullPath, DocURL: docURL,
+				})
+				if len(calls) >= maxSafeAPICalls {
+					return calls, total, blocked, "openapi"
+				}
+			} else {
+				blocked++
+			}
+		}
+	}
+	return calls, total, blocked, "openapi"
+}
+
+func apiPathUnsafe(fullPath string, op map[string]any) string {
+	if apiHighRiskOp.MatchString(fullPath) {
+		return "高危路径"
+	}
+	// 整条路径含占位符时必须逐段校验参数名
+	if strings.Contains(fullPath, "{") {
+		for _, m := range regexp.MustCompile(`\{([^}]+)\}`).FindAllStringSubmatch(fullPath, -1) {
+			if apiHighRiskParam.MatchString(m[1]) {
+				return "高危路径参数 " + m[1]
+			}
+		}
+	}
+	if op == nil {
+		return ""
+	}
+	if deps, ok := op["deprecated"].(bool); ok && deps {
+		return "已废弃接口"
+	}
+	for _, p := range []any{op["parameters"]} {
+		arr, ok := p.([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range arr {
+			param := apiMap(item)
+			if param == nil {
+				continue
+			}
+			name := apiStr(param["name"])
+			if apiHighRiskParam.MatchString(name) {
+				return "高危参数 " + name
+			}
+		}
+	}
+	return ""
+}
+
+func benignParamValue(name string, schema map[string]any) string {
+	if schema == nil {
+		if regexp.MustCompile(`(?i)(id|no|num|page|size|limit|offset|count)`).MatchString(name) {
+			return "1"
+		}
+		return "test"
+	}
+	if d := schema["default"]; d != nil {
+		if s := fmt.Sprint(d); s != "" && len(s) <= 32 {
+			return s
+		}
+	}
+	if e := schema["example"]; e != nil {
+		if s := fmt.Sprint(e); s != "" && len(s) <= 32 {
+			return s
+		}
+	}
+	if arr, ok := schema["enum"].([]any); ok && len(arr) > 0 {
+		if s := fmt.Sprint(arr[0]); s != "" && len(s) <= 32 {
+			return s
+		}
+	}
+	if regexp.MustCompile(`(?i)(integer|number|int|long|float|double)`).MatchString(apiStr(schema["type"])) {
+		return "1"
+	}
+	return "test"
+}
+
+func buildSafeAPIURL(origin, docURL, fullPath string, op map[string]any) string {
+	// 路径占位符替换
+	pathParams := map[string]string{}
+	for _, item := range []any{op["parameters"]} {
+		arr, ok := item.([]any)
+		if !ok {
+			continue
+		}
+		for _, x := range arr {
+			p := apiMap(x)
+			if p == nil {
+				continue
+			}
+			if strings.EqualFold(apiStr(p["in"]), "path") {
+				name := apiStr(p["name"])
+				pathParams[name] = benignParamValue(name, apiMap(p["schema"]))
+			}
+		}
+	}
+	resolved := regexp.MustCompile(`\{([^}]+)\}`).ReplaceAllStringFunc(fullPath, func(m string) string {
+		k := strings.Trim(m, "{}")
+		if v, ok := pathParams[k]; ok {
+			return url.PathEscape(v)
+		}
+		return "1"
+	})
+	u := origin + resolved
+	// 只补必填 query 参数，避免构造含高危参数的请求
+	q := url.Values{}
+	for _, item := range []any{op["parameters"]} {
+		arr, ok := item.([]any)
+		if !ok {
+			continue
+		}
+		for _, x := range arr {
+			p := apiMap(x)
+			if p == nil || !strings.EqualFold(apiStr(p["in"]), "query") {
+				continue
+			}
+			req, _ := p["required"].(bool)
+			if !req {
+				continue
+			}
+			name := apiStr(p["name"])
+			if name == "" || apiHighRiskParam.MatchString(name) {
+				return ""
+			}
+			q.Set(name, benignParamValue(name, apiMap(p["schema"])))
+		}
+	}
+	if len(q) > 0 {
+		u += "?" + q.Encode()
+	}
+	return u
+}
+
+// parseGraphQLSchema 从 introspection 结果中提取无参标量 query 字段，构造只读查询。
+func parseGraphQLSchema(schema map[string]any, docURL string) ([]APISafeCall, int, int, string) {
+	queryType := apiStr(apiMap(schema["queryType"])["name"])
+	if queryType == "" {
+		return nil, 0, 0, ""
+	}
+	types, _ := schema["types"].([]any)
+	scalarTypes := map[string]bool{}
+	for _, t := range types {
+		m := apiMap(t)
+		if m != nil && apiStr(m["kind"]) == "SCALAR" {
+			scalarTypes[apiStr(m["name"])] = true
+		}
+	}
+	fields := []string{}
+	total, blocked := 0, 0
+	for _, t := range types {
+		m := apiMap(t)
+		if m == nil || apiStr(m["name"]) != queryType {
+			continue
+		}
+		fl, _ := m["fields"].([]any)
+		for _, f := range fl {
+			fm := apiMap(f)
+			if fm == nil {
+				continue
+			}
+			total++
+			name := apiStr(fm["name"])
+			if strings.HasPrefix(name, "__") || apiHighRiskOp.MatchString(name) || apiHighRiskParam.MatchString(name) {
+				blocked++
+				continue
+			}
+			if args, _ := fm["args"].([]any); len(args) > 0 {
+				blocked++
+				continue
+			}
+			tk := apiMap(fm["type"])
+			if tk == nil {
+				blocked++
+				continue
+			}
+			// 只接受标量或非空标量列表
+			typeName := apiStr(tk["name"])
+			if typeName == "" {
+				of := apiMap(tk["ofType"])
+				if of != nil {
+					typeName = apiStr(of["name"])
+				}
+			}
+			if !scalarTypes[typeName] {
+				blocked++
+				continue
+			}
+			fields = append(fields, name)
+			if len(fields) >= 8 {
+				break
+			}
+		}
+	}
+	if len(fields) == 0 {
+		return nil, total, blocked, "graphql"
+	}
+	return []APISafeCall{{
+		Method:  "POST",
+		Path:    "/graphql",
+		DocURL:  docURL,
+		GraphQL: "{ " + strings.Join(fields, " ") + " }",
+	}}, total, blocked, "graphql"
+}
+
+// apiCallsToEndpoints 把契约中的安全只读接口转换为 LogicProbe 端点，
+// 供后续认证绕过 / 身份伪造 / 未授权访问等探测器继续串联。
+func apiCallsToEndpoints(calls []APISafeCall) []LogicEndpoint {
+	out := make([]LogicEndpoint, 0, len(calls))
+	seen := map[string]bool{}
+	for _, c := range calls {
+		if c.Method == "POST" || c.URL == "" || seen[c.URL] {
+			continue
+		}
+		seen[c.URL] = true
+		out = append(out, LogicEndpoint{URL: c.URL, Method: c.Method, Source: "api-docs"})
+	}
+	return out
+}
+
+// attemptSafeAPICalls 自动尝试契约中的安全只读接口，返回实证拿到业务数据的调用。
+func attemptSafeAPICalls(ctx context.Context, client *DeepClient, calls []APISafeCall, opts LogicOptions) ([]APIVerifiedCall, int, int) {
+	if len(calls) == 0 {
+		return nil, 0, 0
+	}
+	sem := make(chan struct{}, apiChainWorkers)
+	var mu sync.Mutex
+	verified := []APIVerifiedCall{}
+	attempted, protected := 0, 0
+	var wg sync.WaitGroup
+	for _, c := range calls {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(call APISafeCall) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			req := DeepRequest{Method: call.Method, URL: call.URL, Timeout: opts.Timeout}
+			if call.GraphQL != "" {
+				body := fmt.Sprintf(`{"query":%q}`, call.GraphQL)
+				req.Body, req.BodyType = body, "json"
+			}
+			resp := client.Do(ctx, req)
+			mu.Lock()
+			attempted++
+			isDenied := resp.StatusCode == 401 || resp.StatusCode == 403 || baselineExplicitlyDenies(resp)
+			if isDenied {
+				protected++
+			}
+			ok := !isDenied && resp.StatusCode == 200 && resp.Error == "" &&
+				!isStaticResponse(resp) && !isFrontendHTML(resp) && looksLikeProtectedData(resp)
+			var snippet string
+			if ok {
+				body := decodeUnicode(resp.Body)
+				if reAuthFailure.MatchString(body) || reServerFailure.MatchString(body) ||
+					bodyEchoesRequestURL(resp.Body, call.URL) || isAnonymousGuestPayload(body) {
+					ok = false
+				} else {
+					snippet = body
+					if len(snippet) > 160 {
+						snippet = snippet[:160]
+					}
+				}
+			}
+			if ok && len(verified) < 5 {
+				verified = append(verified, APIVerifiedCall{
+					Call: call, Snippet: snippet,
+					Request: formatLogicRequest(req), Response: formatLogicResponse(resp),
+				})
+			}
+			mu.Unlock()
+		}(c)
+	}
+	wg.Wait()
+	sort.Slice(verified, func(i, j int) bool { return verified[i].Call.URL < verified[j].Call.URL })
+	return verified, attempted, protected
+}
+
+// ProbeAPIDocsWithChain 是 API 文档链式探测入口：
+// 返回文档发现、接口实证调用，以及可供后续逻辑探测串联的安全只读端点。
+func ProbeAPIDocsWithChain(ctx context.Context, client *DeepClient, origin string, opts LogicOptions) ([]LogicFinding, []LogicEndpoint) {
+	findings := []LogicFinding{}
+	derived := []LogicEndpoint{}
+	for _, p := range logicAPIDocsPaths {
+		if ctx.Err() != nil {
+			break
+		}
+		u := origin + p
+		resp := client.Do(ctx, DeepRequest{Method: "GET", URL: u, Timeout: opts.Timeout})
+		if resp.StatusCode != 200 || resp.Error != "" || len(resp.Body) < 30 {
+			continue
+		}
+		if isFrontendHTML(resp) && !strings.Contains(strings.ToLower(resp.Body), "swagger") {
+			continue
+		}
+		if looksLikeLoginOrDeny(resp) || bodyEchoesRequestURL(resp.Body, u) {
+			continue
+		}
+		body := stripEchoedRequest(resp.Body, u, "")
+		if !regexp.MustCompile(`(?i)(swagger|openapi|"paths"\s*:|"swagger"\s*:|api-docs|knife4j|graphql|redoc|"operations"\s*:|interfaceList)`).MatchString(body) {
+			continue
+		}
+		calls, total, blocked, specType := parseAPISpec(body, origin, u)
+		// 只有真正解析出可调用接口的契约才算「API 文档未授权暴露」；
+		// swagger-ui/index.html 这类静态壳页面（实测 /openapi.json 为 401）直接剔除。
+		if specType == "" || total == 0 {
+			continue
+		}
+		verified, attempted, protected := attemptSafeAPICalls(ctx, client, calls, opts)
+		detail := fmt.Sprintf("%s 接口文档未授权暴露，解析出 %d 个接口；高危写接口已跳过 %d 个，自动尝试 %d 个安全只读接口（%d 个返回鉴权拒绝），其中 %d 个未授权返回真实业务数据。",
+			strings.ToUpper(specType), total, blocked, attempted, protected, len(verified))
+		pathMatches := regexp.MustCompile(`(?i)"(/api/[^"]+|/v\d+/[^"]+|/swagger[^"]*)"`).FindAllStringSubmatch(body, -1)
+		var paths []string
+		seenPath := map[string]bool{}
+		for _, m := range pathMatches {
+			if !seenPath[m[1]] {
+				seenPath[m[1]] = true
+				paths = append(paths, m[1])
+			}
+		}
+		if len(paths) > 0 {
+			detail += fmt.Sprintf(" 暴露接口（前10）：%s。", strings.Join(paths[:min(len(paths), 10)], ", "))
+		}
+		names := []string{}
+		for _, v := range verified {
+			names = append(names, v.Call.Path)
+		}
+		if len(names) > 0 {
+			detail += " 实证接口：" + strings.Join(names, ", ") + "。"
+		}
+		findings = append(findings, LogicFinding{
+			Kind: LogicAPIDocs, URL: u, Method: "GET",
+			Title: "API 文档未授权访问", Detail: detail,
+			Severity: "medium", StatusCode: resp.StatusCode,
+			Request: formatLogicRequest(DeepRequest{Method: "GET", URL: u}), Response: formatLogicResponse(resp),
+		})
+		for _, v := range verified {
+			findings = append(findings, LogicFinding{
+				Kind: LogicAPIUnauthCall, URL: callDisplayURL(v.Call), Method: v.Call.Method,
+				Title: "API 接口未授权调用（可读取业务数据）",
+				Detail: fmt.Sprintf("由未授权 %s 契约发现并自动尝试 %s %s，无凭据返回真实业务数据：%s",
+					strings.ToUpper(specType), v.Call.Method, callDisplayURL(v.Call), v.Snippet),
+				Severity: "high", StatusCode: 200,
+				Request: v.Request, Response: v.Response,
+			})
+		}
+		derived = append(derived, apiCallsToEndpoints(calls)...)
+		// 同源多个文档端点指向同一份契约，只处理第一个有效文档即可。
+		break
+	}
+	return findings, derived
+}
+
+func callDisplayURL(c APISafeCall) string {
+	if c.GraphQL != "" {
+		return c.DocURL + " [GraphQL: " + c.GraphQL + "]"
+	}
+	return c.URL
+}
+
+// ProbeAPIDocs 保留原有签名，供单元测试与外部调用。
+func ProbeAPIDocs(ctx context.Context, client *DeepClient, origin string, opts LogicOptions) []LogicFinding {
+	fs, _ := ProbeAPIDocsWithChain(ctx, client, origin, opts)
+	return fs
+}

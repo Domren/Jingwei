@@ -235,6 +235,10 @@ func TestRule_Webshell(t *testing.T) {
 func TestRule_PwdChangeNoOld(t *testing.T) {
 	fs := runProbe(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/admin/Users/updatePwd.aspx" {
+			if r.Method == "POST" {
+				w.Write([]byte("密码修改成功"))
+				return
+			}
 			w.Write([]byte("<html><form><input name=\"txtPwd_New\"><input name=\"txtPwd_Agin\"></form></html>"))
 			return
 		}

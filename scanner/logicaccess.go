@@ -68,6 +68,10 @@ func ProbeDefaultCred(ctx context.Context, client *DeepClient, loginURL string, 
 	if regexp.MustCompile(`(?i)(logout|captcha|verify-code|send-code|register)`).MatchString(loginURL) {
 		return LogicFinding{}, false
 	}
+	control, controlLooksSuccess := loginNegativeControl(ctx, client, loginURL, opts)
+	if controlLooksSuccess {
+		return LogicFinding{}, false // catch-all 网关：任意凭据都被判登录成功
+	}
 	for _, c := range logicDefaultCreds {
 		if ctx.Err() != nil {
 			return LogicFinding{}, false
@@ -77,7 +81,7 @@ func ProbeDefaultCred(ctx context.Context, client *DeepClient, loginURL string, 
 		resp := client.Do(ctx, req)
 		// 只有非空令牌、明确成功语义或跳转到非登录/错误页且建立会话才算接管。
 		// Set-Cookie 在失败登录中也很常见，不能单独作为成功证据。
-		if !logicLoginSucceeded(resp) {
+		if !loginProofIsReal(resp, control) {
 			continue
 		}
 		return LogicFinding{
@@ -370,9 +374,13 @@ func AcquireLogicSessions(ctx context.Context, client *DeepClient, origin string
 			}
 		}
 	}
-	// 2) 默认口令登录取高权会话。
+	// 2) 默认口令登录取高权会话（先过负对照，避免把 catch-all 的 302 当成会话）。
 	if high == "" {
 		for _, u := range cands {
+			control, controlOK := loginNegativeControl(ctx, client, u, opts)
+			if controlOK {
+				continue
+			}
 			if ctx.Err() != nil || high != "" {
 				break
 			}
@@ -380,7 +388,7 @@ func AcquireLogicSessions(ctx context.Context, client *DeepClient, origin string
 				body := "username=" + url.QueryEscape(c.user) + "&password=" + url.QueryEscape(c.pass)
 				resp := client.Do(ctx, DeepRequest{Method: "POST", URL: u, Body: body, BodyType: "form", Timeout: opts.Timeout})
 				ck := cookiesFromResp(resp)
-				success := logicLoginSucceeded(resp)
+				success := loginProofIsReal(resp, control)
 				if success && ck != "" {
 					high = ck
 					break

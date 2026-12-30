@@ -97,6 +97,10 @@ func TestRule_Upload(t *testing.T) {
 
 func TestRule_BrokenAuth(t *testing.T) {
 	fs := runProbe(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/login" {
+			w.WriteHeader(404)
+			return
+		}
 		http.SetCookie(w, &http.Cookie{Name: "S", Value: "x"})
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"ok":true,"token":"eyJhbGciOiJIUzI1NiJ9.abc.def"}`))

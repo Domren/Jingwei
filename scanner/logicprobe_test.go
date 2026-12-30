@@ -202,6 +202,10 @@ func TestLogicProbeNoFalsePositiveOnLoginEndpoint(t *testing.T) {
 // TestLogicProbeBrokenAuth 认证端点无凭据即签发会话 → 判未授权令牌获取。
 func TestLogicProbeBrokenAuth(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/login" {
+			w.WriteHeader(404)
+			return
+		}
 		// 不校验密码，直接发会话（任意用户登录）
 		http.SetCookie(w, &http.Cookie{Name: "SESSION", Value: "sess-admin"})
 		w.Header().Set("Content-Type", "application/json")

@@ -1,8 +1,11 @@
 package scanner
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -29,6 +32,9 @@ func looksLikeProtectedData(resp DeepResponse) bool {
 	}
 	body := decodeUnicode(resp.Body)
 	if reAuthFailure.MatchString(body) || reServerFailure.MatchString(body) {
+		return false
+	}
+	if isAnonymousGuestPayload(body) {
 		return false
 	}
 	return reSensitiveData.MatchString(body)
@@ -70,6 +76,59 @@ func logicLoginSucceeded(resp DeepResponse) bool {
 	return false
 }
 
+// loginOutcomeSignature 把一次登录响应归一成「结果骨架」：状态码、跳转目标、
+// 下发 Cookie 名、正文骨架（抹掉长随机会话 ID）。
+// 用于识别「任意错误凭据 / 任意路径都返回同样成功结果」的 catch-all 网关或蜜罐。
+func loginOutcomeSignature(resp DeepResponse) string {
+	cookies := []string{}
+	for _, sc := range resp.Headers.Values("Set-Cookie") {
+		name := strings.TrimSpace(strings.SplitN(sc, "=", 2)[0])
+		cookies = append(cookies, strings.ToLower(name))
+	}
+	sort.Strings(cookies)
+	body := decodeUnicode(resp.Body)
+	// 抹掉随机会话 ID / token，避免同一次成功与负对照仅因随机值不同而漏判。
+	body = regexp.MustCompile(`[A-Za-z0-9_\-]{16,}`).ReplaceAllString(body, "<RAND>")
+	if len(body) > 512 {
+		body = body[:512]
+	}
+	return fmt.Sprintf("%d|%s|%s|%d|%s", resp.StatusCode,
+		resp.Headers.Get("Location"), strings.Join(cookies, ","), len(resp.Body), body)
+}
+
+// loginNegativeControl 向同一登录端点提交一个不可能存在的账号和错误口令。
+// 若连负对照都被判「登录成功」，说明该站点是 catch-all 回显/网关，不能作为认证接管证据。
+func loginNegativeControl(ctx context.Context, client *DeepClient, loginURL string, opts LogicOptions) (DeepResponse, bool) {
+	body := "username=__jw_nonexistent_9f3a__&password=__jw_wrong_7c1b__"
+	req := DeepRequest{Method: "POST", URL: loginURL, Body: body, BodyType: "form", Timeout: opts.Timeout}
+	resp := client.Do(ctx, req)
+	return resp, logicLoginSucceeded(resp)
+}
+
+// loginProofIsReal 判定登录成功证据是否真实：先过正向闸门，再与负对照比对结果骨架。
+func loginProofIsReal(resp, control DeepResponse) bool {
+	if !logicLoginSucceeded(resp) {
+		return false
+	}
+	if control.StatusCode > 0 && loginOutcomeSignature(resp) == loginOutcomeSignature(control) {
+		return false
+	}
+	return true
+}
+
+// isAnonymousGuestPayload 判断响应只是匿名 guest 身份对象，而非受保护业务数据。
+// 例：{"code":200,"data":{"id":2,"username":"guest","password":"","role":1}}
+func isAnonymousGuestPayload(body string) bool {
+	if !regexp.MustCompile(`(?i)"(username|user|account|name)"\s*:\s*"(guest|anonymous|visitor|public|anonymous user)"`).MatchString(body) {
+		return false
+	}
+	// 有真实凭据、个人敏感信息或业务列表时仍算有效数据。
+	if regexp.MustCompile(`(?i)("(password|passwd|pwd|token|secret|phone|mobile|idcard|bankcard|orderId|amount|balance)"\s*:\s*"[^"]{2,}"|"(data|list|rows|records|items|users|orders)"\s*:\s*\[\s*\{)`).MatchString(body) {
+		return false
+	}
+	return true
+}
+
 // sessionCookieFromResp 提取会话 Cookie，排除非会话 Cookie（first_page、XSRF-TOKEN、CSRF 等）。
 func sessionCookieFromResp(resp DeepResponse) string {
 	for _, sc := range resp.Headers.Values("Set-Cookie") {
@@ -81,7 +140,7 @@ func sessionCookieFromResp(resp DeepResponse) string {
 			continue
 		}
 		// 会话 Cookie 通常是长随机字符串
-		if regexp.MustCompile(`(?i)^(session|sess|sid|uid|user_id|token|jwt|auth|login|remember|connect|wordpress|wp_|laravel|flask|rails|express|phoenix|django|passport|connect.sid|ssid|jsessionid|PHPSESSID|asp\.net_sessionid|iplanet_directory_|rebelion|sat|satatus|satoken|access_token|refresh_token|id_token|bearer|auth_token|x-auth|x-csrf|x-session|x-sid|ssid|sso|saml|oauth|openid|cas|shiro|jwtid|sid$|uid$|token$|session$|sess$)`).MatchString(name) {
+		if regexp.MustCompile(`(?i)^(session|sess|sid|uid|user_id|token|jwt|auth|login|remember|connect|wordpress|wp_|laravel|flask|rails|express|phoenix|django|passport|connect.sid|ssid|jsessionid|PHPSESSID|asp\.net_sessionid|iplanet_directory_|rebelion|sat|satatus|satoken|access_token|refresh_token|id_token|bearer|auth_token|x-auth|x-csrf|x-session|x-sid|ssid|sso|saml|oauth|openid|cas|shiro|jwtid|sid$|uid$|token$|session$|sess$|user$|userid$|cnuserid$)`).MatchString(name) {
 			return strings.SplitN(sc, ";", 2)[0]
 		}
 	}
