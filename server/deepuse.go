@@ -58,12 +58,31 @@ func (m *deepManager) wakeup() {
 	}
 }
 
+// 深度任务并发池的默认槽位与上限。实际槽位读设置，便于按机器能力调整：
+// 批量逻辑漏洞探测（logic_probe）常常要同时跑十几个站点，硬编码 4 会成为瓶颈。
+const (
+	defaultDeepLogicConcurrency = 4
+	defaultDeepLLMConcurrency   = 4
+	maxDeepConcurrency          = 64
+	settingDeepLogicConcurrency = "deep_logic_concurrency"
+	settingDeepLLMConcurrency   = "deep_llm_concurrency"
+)
+
 func (m *deepManager) loop(ctx context.Context) {
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
-	// logic_probe 用独立池（4 槽位），LLM 渗透测试任务用另一个池（4 槽位），互不干扰。
-	logicSem := make(chan struct{}, 4)
-	llmSem := make(chan struct{}, 4)
+	// logic_probe 用独立池，LLM 渗透测试任务用另一个池，互不干扰。
+	// 槽位数读设置（默认各 4）。channel 只在启动时建一次：运行中的 goroutine 持有的是
+	// 同一个 channel 引用，中途换新 channel 会让「已占槽位」计数失效，并发上限形同虚设。
+	// 改设置后需要重启服务才生效。
+	logicSize, llmSize := defaultDeepLogicConcurrency, defaultDeepLLMConcurrency
+	if m.s != nil && m.s.m != nil && m.s.m.pg != nil {
+		logicSize = settingIntClamped(m.s.m.pg, settingDeepLogicConcurrency, defaultDeepLogicConcurrency, 1, maxDeepConcurrency)
+		llmSize = settingIntClamped(m.s.m.pg, settingDeepLLMConcurrency, defaultDeepLLMConcurrency, 1, maxDeepConcurrency)
+	}
+	log.Printf("[deep] 并发池：logic_probe=%d LLM=%d", logicSize, llmSize)
+	logicSem := make(chan struct{}, logicSize)
+	llmSem := make(chan struct{}, llmSize)
 	for {
 		if ctx.Err() != nil {
 			return
@@ -86,9 +105,11 @@ func (m *deepManager) loop(ctx context.Context) {
 			select {
 			case sem <- struct{}{}:
 			default:
-				// 池满，放回队列
+				// 池满：放回队列并结束本轮认领。
+				// 不能 continue：claimNext 按 id FIFO 排队，放回的任务会立刻被再次认领，
+				// 变成 claim/requeue 空转，把数据库打满却一个任务都跑不起来。
 				m.s.m.pg.RequeueDeepTask(task.ID)
-				continue
+				break claimLoop
 			}
 			go func(t *db.DeepTask, b proxyBudget) {
 				defer func() { <-sem }()
@@ -168,6 +189,8 @@ func (m *deepManager) run(parent context.Context, task *db.DeepTask, budget prox
 		syncScanAutoSummary(m.s.m.pg, *task.ScanTaskID)
 	}
 	log.Printf("[deep %d] %s (%s)", task.ID, status, stage)
+	// 槽位刚释放，立刻唤醒一轮认领；否则排队的任务要白等满 20 秒 tick。
+	m.wakeup()
 }
 
 // syncScanAutoSummary folds deep-dive progress back into the parent scan's
