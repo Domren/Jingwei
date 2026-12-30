@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -31,6 +32,25 @@ func (r *deepRun) runLogicProbe(summary map[string]any) (string, string, string,
 	}
 
 	endpoints := r.collectLogicEndpoints()
+	// 直接创建的 logic_probe 任务（无 params.points）此前只收 target+17 个常见路径，
+	// 永不读页面与 JS；这里把漏扫收尾基线同款的 JS 接口提取接到独立任务上。
+	jsTimeout := time.Duration(intParamDefault(r.task.Params, "timeout_seconds", 12)) * time.Second
+	jsClient := scanner.NewDeepClientWithProxy(jsTimeout, r.taskProxy())
+	jsEntry := strings.TrimSpace(r.task.Target)
+	if jsEntry == "" {
+		if tgs := stringSliceParam(r.task.Params, "targets"); len(tgs) > 0 {
+			jsEntry = strings.TrimSpace(tgs[0])
+		}
+	}
+	jsEndpoints, jsAuthParams, jsHardcoded := extractJSLogicEndpoints(probeCtx, jsClient, jsEntry)
+	if len(jsEndpoints) > 0 {
+		endpoints = mergeLogicEndpoints(endpoints, jsEndpoints)
+	}
+	if len(jsEndpoints) > 0 || len(jsAuthParams) > 0 || len(jsHardcoded) > 0 {
+		r.logf(stage, "JS 接口提取：入口 %s，新增接口 %d 个、鉴权参数 %d 个、硬编码值 %d 个（合并后端点 %d 个）",
+			jsEntry, len(jsEndpoints), len(jsAuthParams), len(jsHardcoded), len(endpoints))
+	}
+	summary["js_endpoints"] = len(jsEndpoints)
 	summary["endpoints"] = len(endpoints)
 	if len(endpoints) == 0 {
 		return "failed", stage, "没有可探测的逻辑漏洞端点", summary
@@ -59,6 +79,29 @@ func (r *deepRun) runLogicProbe(summary map[string]any) (string, string, string,
 		for k, v := range hc {
 			if s, ok := v.(string); ok {
 				opts.HardcodedAuth[k] = s
+			}
+		}
+	}
+	// JS 提取的鉴权参数/硬编码值（params 显式传入的优先）
+	if len(jsAuthParams) > 0 {
+		seenAuth := map[string]bool{}
+		for _, p := range opts.AuthParams {
+			seenAuth[strings.ToLower(p)] = true
+		}
+		for _, p := range jsAuthParams {
+			if !seenAuth[strings.ToLower(p)] {
+				seenAuth[strings.ToLower(p)] = true
+				opts.AuthParams = append(opts.AuthParams, p)
+			}
+		}
+	}
+	if len(jsHardcoded) > 0 {
+		if opts.HardcodedAuth == nil {
+			opts.HardcodedAuth = map[string]string{}
+		}
+		for k, v := range jsHardcoded {
+			if _, ok := opts.HardcodedAuth[k]; !ok {
+				opts.HardcodedAuth[k] = v
 			}
 		}
 	}
@@ -339,4 +382,113 @@ func boolParamDefault(params map[string]any, key string, def bool) bool {
 		return v
 	}
 	return def
+}
+
+const (
+	logicJSMaxEndpoints = 120
+	logicJSMaxScripts   = 12
+)
+
+// extractJSLogicEndpoints 抓取入口页面内联 JS 与同源 <script src> 文件，提取接口路径
+// 与鉴权参数（拼接感知：baseURL + 相对路径、字符串拼接、模板字面量）。
+// 供直接创建的 logic_probe 任务复用：这些任务没有 params.points，只有 target。
+func extractJSLogicEndpoints(ctx context.Context, client *scanner.DeepClient, pageURL string) (
+	[]scanner.LogicEndpoint, []string, map[string]string) {
+	origin := probeOrigin(pageURL)
+	if origin == "" || client == nil {
+		return nil, nil, nil
+	}
+	if pageURL == origin {
+		pageURL = origin + "/"
+	}
+	seen := map[string]bool{}
+	eps := make([]scanner.LogicEndpoint, 0, 32)
+	addURL := func(raw string) {
+		if len(eps) >= logicJSMaxEndpoints {
+			return
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" || scanner.LogicPathDangerous(raw) {
+			return
+		}
+		key := u.Path
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		eps = append(eps, scanner.LogicEndpoint{URL: raw, Method: "GET", Source: "js"})
+	}
+	authSeen := map[string]bool{}
+	var authParams []string
+	hardcoded := map[string]string{}
+	collectAuth := func(body string) {
+		for _, p := range scanner.ExtractJSAuthParams(body) {
+			lp := strings.ToLower(p)
+			if !authSeen[lp] {
+				authSeen[lp] = true
+				authParams = append(authParams, lp)
+			}
+		}
+		for k, v := range scanner.ExtractJSHardcodedAuth(body) {
+			lk := strings.ToLower(k)
+			if _, ok := hardcoded[lk]; !ok {
+				hardcoded[lk] = v
+			}
+		}
+	}
+	resp := client.Do(ctx, scanner.DeepRequest{Method: "GET", URL: pageURL, Timeout: 10 * time.Second})
+	if resp.Error != "" || resp.Body == "" {
+		return nil, nil, nil
+	}
+	for _, ep := range scanner.ExtractJSEndpoints(resp.Body, origin) {
+		addURL(ep)
+	}
+	collectAuth(resp.Body)
+
+	scripts := logicScriptURLsFromBody(resp.Body, pageURL)
+	if len(scripts) > logicJSMaxScripts {
+		scripts = scripts[:logicJSMaxScripts]
+	}
+	for _, jsURL := range scripts {
+		if ctx.Err() != nil {
+			break
+		}
+		r := client.Do(ctx, scanner.DeepRequest{Method: "GET", URL: jsURL, Timeout: 10 * time.Second})
+		if r.Error != "" || r.Body == "" {
+			continue
+		}
+		for _, ep := range scanner.ExtractJSEndpoints(r.Body, origin) {
+			addURL(ep)
+		}
+		collectAuth(r.Body)
+	}
+	return eps, authParams, hardcoded
+}
+
+// mergeLogicEndpoints 按 method+URL 去重合并端点，保留原有顺序。
+func mergeLogicEndpoints(base, extra []scanner.LogicEndpoint) []scanner.LogicEndpoint {
+	seen := map[string]bool{}
+	out := make([]scanner.LogicEndpoint, 0, len(base)+len(extra))
+	add := func(e scanner.LogicEndpoint) {
+		if e.URL == "" {
+			return
+		}
+		m := strings.ToUpper(strings.TrimSpace(e.Method))
+		if m == "" {
+			m = "GET"
+		}
+		key := m + " " + e.URL
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, e)
+	}
+	for _, e := range base {
+		add(e)
+	}
+	for _, e := range extra {
+		add(e)
+	}
+	return out
 }
