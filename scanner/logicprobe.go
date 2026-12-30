@@ -845,6 +845,11 @@ func probeUnauthorized(ctx context.Context, client *DeepClient, ep LogicEndpoint
 	if !looksLikeProtectedData(resp) {
 		return LogicFinding{}, false
 	}
+	// HTML 页面还要排除门户页/查询表单：诸暨农商银行公开页导航里的「银行卡」、
+	// IIS 打印查询表单里的「身份证号」都被当成了受保护数据。
+	if isHTMLDocument(resp) && !looksLikeHTMLDataLeak(decodeUnicode(resp.Body)) {
+		return LogicFinding{}, false
+	}
 	// 若带会话基线也是同样的公开数据，说明本就公开，不算未授权漏洞。
 	if ep.Cookie != "" && looksLikeData(base) && similarBody(base.Body, resp.Body) {
 		return LogicFinding{}, false
@@ -883,6 +888,12 @@ func probeBrokenAuth(ctx context.Context, client *DeepClient, ep LogicEndpoint, 
 	// 无凭据请求（GET 或 POST 空体）
 	req := DeepRequest{Method: method, URL: ep.URL, Timeout: opts.Timeout}
 	resp := client.Do(ctx, req)
+	// 只是 GET 一个登录页面（返回 HTML 或 3xx 跳转），拿到的匿名会话 Cookie 不是
+	// 「无凭据签发令牌」：47.97.10.91/admin/login 302 到 "/" 与
+	// en.zjshangfeng.com.cn/user/login 301 都被这条误报成了 critical。
+	if method == http.MethodGet && (isHTMLDocument(resp) || (resp.StatusCode >= 300 && resp.StatusCode < 400)) {
+		return LogicFinding{}, false
+	}
 	// 登录成功必须有非空令牌或明确成功语义；验证码图片、token:null、失败 Cookie 均不算。
 	if !logicLoginSucceeded(resp) {
 		return LogicFinding{}, false
@@ -896,6 +907,7 @@ func probeBrokenAuth(ctx context.Context, client *DeepClient, ep LogicEndpoint, 
 		detail += " 响应直接下发会话 Cookie。"
 	}
 	// 链式利用：用拿到的令牌/Cookie 访问受保护端点，证明实际危害
+	proven := false
 	if origin != "" {
 		// 受保护端点候选
 		protectedPaths := []string{
@@ -943,10 +955,19 @@ func probeBrokenAuth(ctx context.Context, client *DeepClient, ep LogicEndpoint, 
 						dataSnippet = pBody[:min(len(pBody), 120)]
 					}
 					detail += fmt.Sprintf(" 链式利用：用该令牌访问 %s 成功读取受保护数据（%s），确认可接管账号。", pp, dataSnippet)
+					proven = true
 					break
 				}
 			}
 		}
+	}
+	// 证据闸门：要么链式访问受保护端点成功，要么响应体里确有非空令牌/明确成功语义；
+	// 仅有匿名会话 Cookie + 跳转/登录页不算。
+	bodyText := decodeUnicode(resp.Body)
+	strongBody := !isHTMLDocument(resp) &&
+		(reNonNullToken.MatchString(bodyText) || reExplicitSuccess.MatchString(bodyText))
+	if !proven && !strongBody {
+		return LogicFinding{}, false
 	}
 	return LogicFinding{
 		Kind:       LogicBrokenAuth,
@@ -1088,21 +1109,20 @@ func probeAuthBypass(ctx context.Context, client *DeepClient, ep LogicEndpoint, 
 	return LogicFinding{}, false
 }
 
-// looksLikeBypassSuccess 判定绕过尝试是否真的拿到了受保护数据或已认证跳转。
+// looksLikeBypassSuccess 判定绕过尝试是否真的拿到了受保护数据。
+// 只认「200 + 受保护数据」：3xx 跳转（http→https 规范化、跳回登录页、跳回首页）不构成
+// 绕过证据——生产上 /admin;.js 返回 301 到自身就被误报成认证绕过。
 func looksLikeBypassSuccess(resp, base DeepResponse) bool {
-	if resp.StatusCode == http.StatusOK && !looksLikeLoginOrDeny(resp) && looksLikeProtectedData(resp) {
-		return true
+	if resp.StatusCode != http.StatusOK {
+		return false
 	}
-	// 302 到业务页且签发会话 Cookie：部分框架鉴权失败也回 302，
-	// 因此必须与「明确拒绝」的基线不同，且跳转目标不是登录/错误页。
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 && base.StatusCode != resp.StatusCode {
-		loc := resp.Headers.Get("Location")
-		if loc != "" && !logicLoginMarkers.MatchString(loc) && sessionCookieFromResp(resp) != "" &&
-			baselineExplicitlyDenies(base) {
-			return true
-		}
+	if looksLikeLoginOrDeny(resp) || looksLikeGenericErrorPage(resp.Body) {
+		return false
 	}
-	return false
+	if isHTMLDocument(resp) && !looksLikeHTMLDataLeak(decodeUnicode(resp.Body)) {
+		return false
+	}
+	return looksLikeProtectedData(resp)
 }
 
 // logicPathVariants 生成常见的路径归一化绕过变形。

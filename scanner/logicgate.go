@@ -208,3 +208,60 @@ func jwtBypassProven(authed, baseline DeepResponse) bool {
 	}
 	return baselineExplicitlyDenies(baseline)
 }
+
+// ---- 通用错误页 / 公开站点页 / 文档示例（第二轮 500 资产误报治理）----
+
+var (
+	// 通用错误/占位页：站点对任意路径都返回 200 的「未找到 / 运行异常 / 系统错误」页面。
+	reGenericErrorTitle = regexp.MustCompile(`(?i)<title[^>]*>[^<]{0,80}(未找到|找不到|运行异常|系统发生错误|系统错误|发生错误|访问出错|页面不存在|页面出错|出错|错误提示|error|not found|forbidden|exception|service unavailable|bad gateway)|页面地址[^<]{0,10}未找到|您访问的页面|the page you opened does not exist`)
+	rePlaceholderPage   = regexp.MustCompile(`(?i)(Welcome to nginx|Test Page for the Nginx|IIS Windows Server|Apache2 .{0,20}Default Page|It works!|Site Under Construction|Welcome to tengine|Welcome to CentOS|Welcome to OpenResty|默认站点)`)
+)
+
+// looksLikeGenericErrorPage 判断响应是否是「通用错误页 / 默认占位页」。
+// 这类页面常对任意路径返回 200，会让按状态码 + 路径词判定的暴露类探测全量误报
+// （8.136.97.170:9001 的 /druid/index.html 与 /data/mysql_error_trace.inc 都返回
+// 「运行异常，请联系管理员」，被分别报成了 Actuator 暴露与运行日志泄露）。
+func looksLikeGenericErrorPage(body string) bool {
+	if body == "" {
+		return false
+	}
+	if reGenericErrorTitle.MatchString(body) {
+		return true
+	}
+	return rePlaceholderPage.MatchString(body)
+}
+
+// stripRequestedPath 去掉响应里对请求路径/URL 的回显，避免把「回显了路径」当成
+// 「命中了路径关键字」（错误页里的 /druid/index.html 会被裸 druid 正则命中）。
+func stripRequestedPath(body, fullURL, path string) string {
+	out := body
+	for _, s := range []string{fullURL, path} {
+		if len(s) < 4 {
+			continue
+		}
+		out = strings.ReplaceAll(out, s, " ")
+	}
+	return out
+}
+
+// looksLikePublicSitePage 判断响应是否是公开网站门户页（导航/页脚/表单齐全）。
+// 公开页面里的「银行卡」「手机号」等词只是导航文案，不构成未授权访问。
+func looksLikePublicSitePage(body string) bool {
+	low := strings.ToLower(body)
+	if strings.Count(low, "<a ") >= 12 {
+		return true
+	}
+	if strings.Count(low, "<input") >= 2 {
+		return true
+	}
+	return regexp.MustCompile(`(?i)(版权所有|copyright|icp备|公网安备|<footer|class="[^"]*nav|nav-item|<nav\b)`).MatchString(body)
+}
+
+// looksLikeHTMLDataLeak 对 HTML 页面收紧未授权访问判定：必须不是门户页/表单页，
+// 且页面里确有真实个人数据值（手机号/邮箱/身份证号），而不是导航文案或空输入框。
+func looksLikeHTMLDataLeak(body string) bool {
+	if looksLikePublicSitePage(body) {
+		return false
+	}
+	return regexp.MustCompile(`(?:\b1[3-9]\d{9}\b|[\w.+-]+@[\w-]+\.[A-Za-z]{2,}|\b\d{17}[\dXx]\b)`).MatchString(body)
+}

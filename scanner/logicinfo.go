@@ -218,10 +218,12 @@ func ProbeSensitiveFiles(ctx context.Context, client *DeepClient, origin string,
 		if sf.sig != nil && !sf.sig.MatchString(resp.Body) {
 			continue
 		}
-		// 压缩包看 Content-Type / 魔数
+		// 压缩包必须看魔数与体积：47.110.149.139 的 www.zip/backup.zip 返回的是
+		// 13 字节 "Hello, World!"（Content-Type 却写成 application/zip），只看类型必然误报。
 		if sf.sig == nil {
-			ct := strings.ToLower(resp.Headers.Get("Content-Type"))
-			if !strings.Contains(ct, "zip") && !strings.Contains(ct, "octet-stream") && !strings.HasPrefix(resp.Body, "PK") {
+			magic := strings.HasPrefix(resp.Body, "PK\x03\x04") || strings.HasPrefix(resp.Body, "PK\x05\x06") ||
+				strings.HasPrefix(resp.Body, "\x1f\x8b") || strings.HasPrefix(resp.Body, "BZh")
+			if !magic || len(resp.Body) < 64 {
 				continue
 			}
 		}

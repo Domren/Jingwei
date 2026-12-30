@@ -527,6 +527,11 @@ func ProbeSOAP(ctx context.Context, client *DeepClient, origin string, opts Logi
 var logicActuatorPaths = []string{"/actuator/env", "/actuator/health", "/actuator/configprops", "/actuator/mappings",
 	"/env", "/api/machines", "/api/overview", "/monitor/server", "/prod-api/monitor/server", "/druid/index.html"}
 
+var (
+	reActuatorSig  = regexp.MustCompile(`(?i)(activeProfiles|propertySources|configprops|"beans"|processes|"disks"|spring\.datasource|jdbc:|"password"\s*:|"mappings"\s*:|"env"\s*:)`)
+	reDruidConsole = regexp.MustCompile(`(?i)(Druid Stat|druidVersion|DruidDataSource|druid\.stat|ResetAll|"ResultCode"\s*:\s*1)`)
+)
+
 func ProbeActuator(ctx context.Context, client *DeepClient, origin string, opts LogicOptions) []LogicFinding {
 	out := []LogicFinding{}
 	for _, p := range logicActuatorPaths {
@@ -544,9 +549,27 @@ func ProbeActuator(ctx context.Context, client *DeepClient, origin string, opts 
 			continue
 		}
 		rb = stripEchoedRequest(rb, u, "")
+		// 去掉错误页回显的请求路径：8.136.97.170:9001 对任意路径都回
+		// 「页面地址 /druid/index.html 未找到」的 200 错误页，裸 druid 会被误命中。
+		rb = stripRequestedPath(rb, u, p)
+		if looksLikeGenericErrorPage(resp.Body) {
+			continue
+		}
 		// 健康探针只有 status:UP 不含敏感配置，不算高危；必须有配置/映射/数据源等实质内容。
-		if resp.StatusCode == http.StatusOK && !isFrontendHTML(resp) &&
-			regexp.MustCompile(`(?i)(activeProfiles|propertySources|configprops|"beans"|processes|"disks"|druid|spring\.datasource|jdbc|password|"mappings"\s*:|"env"\s*:)`).MatchString(rb) {
+		matched := resp.StatusCode == http.StatusOK
+		if matched && strings.Contains(p, "druid") {
+			// Druid 控制台本身就是带脚本的 HTML（会被 isFrontendHTML 排除），
+			// 必须出现控制台自身特征（标题/版本/数据源面板）。
+			matched = reDruidConsole.MatchString(rb)
+		} else if matched {
+			// 其余 actuator 端点只认结构化数据，HTML 页面一律排除。
+			ct := strings.ToLower(resp.Headers.Get("Content-Type"))
+			trimmed := strings.TrimSpace(rb)
+			matched = !isFrontendHTML(resp) && !isHTMLDocument(resp) &&
+				(strings.Contains(ct, "json") || strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) &&
+				reActuatorSig.MatchString(rb)
+		}
+		if matched {
 			// 提取实际敏感配置值
 			sensitiveDetail := ""
 			// 提取数据库连接串（jdbc:mysql://...）
@@ -665,6 +688,10 @@ func ProbeRuntimeLog(ctx context.Context, client *DeepClient, origin string, opt
 			continue
 		}
 		rb = stripEchoedRequest(rb, u, "")
+		// 通用错误页/占位页（如「运行异常，请联系管理员」）绝不是运行日志。
+		if isHTMLDocument(resp) || looksLikeGenericErrorPage(resp.Body) {
+			continue
+		}
 		// SPA/前端脚手架里的 runtime 脚本名不是运行日志；必须有实际日志/SQL/文件操作记录。
 		strongLog := regexp.MustCompile(`(?i)(SQL:|SHOW COLUMNS|SELECT .* FROM|RootPath|FileName|mysql_error|操作日志|RowGuid|\[20[0-9]{2}-[0-9]{2}-[0-9]{2}[^\n]{0,30}(ERROR|WARN|INFO))`).MatchString(rb)
 		if !strongLog {
@@ -714,6 +741,28 @@ func ProbeRuntimeLog(ctx context.Context, client *DeepClient, origin string, opt
 var reSourceCode = regexp.MustCompile(`(?i)(<\?php\s|<\?=\s|require_once\s*\(|\$con\s*=\s*new\s+mysqli|createUser\(|module\.exports|const\s+\w+\s*=\s*require\()`)
 var reConnString = regexp.MustCompile(`(?i)(server\s*=\s*[\d.]+.*(UID|user id|password|PWD)\s*=|Data Source=.*Password=|jdbc:(mysql|oracle|sqlserver)://|connectionString\s*=)`)
 
+// isDocExampleConn 判断命中的连接串是否只是文档示例：主机为 localhost/占位名，
+// 或账号口令是 dbuser/dbpass/password 这类占位值。
+func isDocExampleConn(body string) bool {
+	hostRe := regexp.MustCompile(`(?i)jdbc:[a-z0-9]+://([^/?:;\s"'<>]+)`)
+	for _, m := range hostRe.FindAllStringSubmatch(body, -1) {
+		h := strings.ToLower(m[1])
+		if h == "localhost" || h == "127.0.0.1" || h == "host" || h == "db" || h == "mysql" || h == "server" ||
+			strings.HasPrefix(h, "example") || strings.HasPrefix(h, "your") || strings.HasPrefix(h, "sample") {
+			return true
+		}
+	}
+	credRe := regexp.MustCompile(`(?i)(?:user(?:name|id)?|password|passwd|pwd)\s*=\s*([^&;\s"'<>]+)`)
+	placeholderRe := regexp.MustCompile(`^(dbuser|dbpass|user|pass|password|passwd|pwd|test|demo|sample|example|secret|xxx+|\*+|your_.*)$`)
+	for _, m := range credRe.FindAllStringSubmatch(body, -1) {
+		v := strings.ToLower(m[1])
+		if placeholderRe.MatchString(v) {
+			return true
+		}
+	}
+	return false
+}
+
 func DetectSourceOrConnLeak(resp DeepResponse) (string, bool) {
 	if resp.StatusCode != 200 {
 		return "", false
@@ -738,8 +787,9 @@ func DetectSourceOrConnLeak(resp DeepResponse) (string, bool) {
 		}
 		return detail, true
 	}
-	// 页面/响应明文泄露数据库连接串
-	if reConnString.MatchString(body) {
+	// 页面/响应明文泄露数据库连接串。文档示例（localhost / dbuser / dbpass / password
+	// 这类占位值）不构成泄露——Tomcat 官方文档页里的 jdbc:mysql://localhost/... 就是这么误报的。
+	if reConnString.MatchString(body) && !isDocExampleConn(body) {
 		detail := "响应明文泄露数据库连接串（账号/口令/内网地址）。"
 		// 提取实际连接串值
 		if m := regexp.MustCompile(`(?i)(jdbc:[a-z]+://[^\s"'<>]+)`).FindString(body); m != "" {
@@ -758,8 +808,10 @@ func DetectSourceOrConnLeak(resp DeepResponse) (string, bool) {
 // 仅凭「隐藏元素 + 外链」必然误报。真正的 SEO 暗链必须指向**异域**的垃圾推广站点，
 // 或在 </html> 之后（剥离 HTML 注释后）被注入异域推广链接/脚本。
 var (
-	reSpamAnchor  = regexp.MustCompile(`(?is)<a\s+[^>]*href\s*=\s*["']?(https?://[^"'>\s]+)["']?[^>]*>([^<]{2,120})</a>`)
-	reSpamKeyword = regexp.MustCompile(`(?i)(博彩|赌博|彩票|棋牌| casino|poker|betting|loan|payday|代开发票|发票|贷款|夜场|成人|av|porn|sex|viagra|在线客服|天天送|注册送|首存|代理|外链|排名|导流|spam)`)
+	reSpamAnchor = regexp.MustCompile(`(?is)<a\s+[^>]*href\s*=\s*["']?(https?://[^"'>\s]+)["']?[^>]*>([^<]{2,120})</a>`)
+	// 英文词加词边界、去掉「贷款/发票/代理/排名/外链」这类正常业务词：
+	// Tomcat 官方文档页里的 Java/JavaScript 链接会被裸 av 命中成「暗链」。
+	reSpamKeyword = regexp.MustCompile(`(?i)(博彩|赌博|彩票|棋牌|casino|poker|betting|payday|代开发票|夜场|成人用品|porn|viagra|百家乐|娱乐城|六合彩|天天送|注册送|首存|\bav\b|\bsex\b|\bspam\b)`)
 	reHTMLComment = regexp.MustCompile(`(?s)<!--.*?-->`)
 )
 
@@ -887,6 +939,11 @@ func ProbeUnauthWrite(ctx context.Context, client *DeepClient, ep LogicEndpoint,
 	req := DeepRequest{Method: "POST", URL: ep.URL, Body: "{}", BodyType: "json", Timeout: opts.Timeout}
 	resp := client.Do(ctx, req)
 	rb := decodeUnicode(resp.Body)
+	// 静态文档/HTML 页面对 POST 同样返回 200：Tomcat /docs/config/ 文档页里的
+	// 英文 "required" 会命中业务校验词，被判成写接口缺鉴权。
+	if isHTMLDocument(resp) || isStaticResponse(resp) {
+		return LogicFinding{}, false
+	}
 	// 必须出现字段级业务校验或明确成功；SYS_ERROR/服务器忙/通用异常不能证明到达业务层。
 	businessValidation := regexp.MustCompile(`(?i)(不能为空|必填|必填项|格式错误|格式不正确|required|invalid (format|phone|id)|校验失败)`).MatchString(rb)
 	successWrite := regexp.MustCompile(`(?i)(保存成功|添加成功|操作成功|创建成功|"success"\s*:\s*true|"isok"\s*:\s*true)`).MatchString(rb)
@@ -904,6 +961,9 @@ func ProbeUnauthWrite(ctx context.Context, client *DeepClient, ep LogicEndpoint,
 }
 
 // ---- 本地文件包含（LFI，只读无害文件）----
+// 只认「真的把文件包含进来了」的证据：win.ini/passwd 正文，或 PHP include 报错。
+var reLFIEvidence = regexp.MustCompile(`(?i)(\[fonts\]|\[extensions\]|root:.*:0:0:|failed to open stream|failed opening .{0,120} for inclusion|warning:\s*(include|require)(_once)?\(|open_basedir restriction in effect)`)
+
 func ProbeLFI(ctx context.Context, client *DeepClient, ep LogicEndpoint, opts LogicOptions) (LogicFinding, bool) {
 	u, err := url.Parse(ep.URL)
 	if err != nil {
@@ -933,9 +993,10 @@ func ProbeLFI(ctx context.Context, client *DeepClient, ep LogicEndpoint, opts Lo
 		nu.RawQuery = nq.Encode()
 		resp := client.Do(ctx, DeepRequest{Method: "GET", URL: nu.String(), Timeout: opts.Timeout})
 		rb := decodeUnicode(resp.Body)
-		// 包含执行的证据：win.ini 内容 / passwd 内容 / 文件包含报错泄露路径
-		if regexp.MustCompile(`(?i)(\[fonts\]|\[extensions\]|root:.*:0:0:|for inclusion|include\(|failed to open stream|open_basedir)`).MatchString(rb) &&
-			(resp.StatusCode == 200 || resp.StatusCode == 500) {
+		// 包含执行的证据：win.ini 内容 / passwd 内容 / PHP 文件包含报错。
+		// 原正则里的 open_basedir / include( 会命中 phpinfo 页上的配置项名
+		// （47.101.154.23 根路径本身就是 phpinfo），已改为只认包含报错特征。
+		if reLFIEvidence.MatchString(rb) && (resp.StatusCode == 200 || resp.StatusCode == 500) {
 			return LogicFinding{
 				Kind: LogicLFI, URL: nu.String(), Method: "GET",
 				Title:    "本地文件包含（LFI）",
@@ -1254,6 +1315,10 @@ func ProbeBackupFile(ctx context.Context, client *DeepClient, origin string, opt
 }
 
 // ---- 错误页信息泄露 ----
+// 只有真实堆栈/源码行号/SQL 错误才算；单纯引用了一个 .js 静态资源不算
+// （jinfencopper.com 的「系统发生错误」页引用了 /static/js/... 就被误报）。
+var reErrorPageEvidence = regexp.MustCompile(`(?i)(stack trace|traceback \(most recent call last\)|at [a-zA-Z_$][\w$]*\.[a-zA-Z_$][\w$]*\([\w.$]+\.java:\d+\)|line \d+, in |(?:/[\w./-]+\.(?:java|py|php|class|go|rb|js)):\d+|SQLSTATE\[|ORA-\d{5}|You have an error in your SQL syntax|\bSQL:\s*(?:SELECT|INSERT|UPDATE|DELETE)|\bSELECT\s.+\s+FROM\s)`)
+
 func ProbeErrorPage(ctx context.Context, client *DeepClient, origin string, opts LogicOptions) []LogicFinding {
 	out := []LogicFinding{}
 	paths := []string{"/api/", "/api/nonexistent", "/nonexistent", "/error", "/api/error"}
@@ -1265,7 +1330,7 @@ func ProbeErrorPage(ctx context.Context, client *DeepClient, origin string, opts
 		resp := client.Do(ctx, DeepRequest{Method: "POST", URL: u, Body: "{invalid json", BodyType: "json", Timeout: opts.Timeout})
 		rb := decodeUnicode(resp.Body)
 		if (resp.StatusCode == 500 || resp.StatusCode == 200) && !isFrontendHTML(resp) {
-			if regexp.MustCompile(`(?i)(stack trace|at [a-z]+\.[a-z]+\(|line \d+|/[\w/]+\.(java|py|php|class|js)|SQLSTATE|ORA-\d{5}|SQL:|SHOW COLUMNS|SELECT .* FROM)`).MatchString(rb) {
+			if reErrorPageEvidence.MatchString(rb) {
 				detail := "错误页泄露详细信息（堆栈/路径/SQL）。"
 				if m := regexp.MustCompile(`(?i)(\/[\w\/]+\.(java|py|php|class|js):\d+)`).FindString(rb); m != "" {
 					detail += " 内部路径：" + m + "。"
@@ -1288,6 +1353,45 @@ func ProbeErrorPage(ctx context.Context, client *DeepClient, origin string, opts
 }
 
 // ---- JS 中硬编码密钥/凭据 ----
+var reJSSecret = regexp.MustCompile(`(?i)(api[_-]?key\s*[:=]\s*["'][a-z0-9]{16,}["']|secret\s*[:=]\s*["'][^"']{8,}["']|password\s*[:=]\s*["'][^"']{4,}["']|token\s*[:=]\s*["'][a-z0-9._-]{20,}["']|AKIA[0-9A-Z]{16}|sk_live_[a-z0-9]{20,})`)
+
+// reJSSecretWithBoundary 匹配前端硬编码凭据，但跳过埋在 base64/密文字符流里的巧合命中。
+// 生产上 39.108.60.98/static/js/app.js 命中 AKIARNBJOgLWsAbUEMeg，前后都是连续 base64
+// 字符，是密文里碰巧出现的 "AKIA" 序列，不是真实 AccessKey。
+func reJSSecretWithBoundary(rb string) bool {
+	if rb == "" || len(rb) > 8<<20 {
+		return false
+	}
+	for _, loc := range reJSSecret.FindAllStringIndex(rb, 8) {
+		if jsSecretInsideCipherText(rb, loc[0], loc[1]) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func jsSecretInsideCipherText(s string, start, end int) bool {
+	b64 := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '/' || b == '='
+	}
+	left := 0
+	for i := start - 1; i >= 0 && b64(s[i]); i-- {
+		left++
+		if left >= 8 {
+			break
+		}
+	}
+	right := 0
+	for i := end; i < len(s) && b64(s[i]); i++ {
+		right++
+		if right >= 8 {
+			break
+		}
+	}
+	return left >= 8 && right >= 8
+}
+
 func ProbeJSKey(ctx context.Context, client *DeepClient, origin string, opts LogicOptions) []LogicFinding {
 	out := []LogicFinding{}
 	jsPaths := []string{"/static/js/app.js", "/js/app.js", "/static/main.js", "/assets/app.js", "/app.js", "/main.js"}
@@ -1301,7 +1405,7 @@ func ProbeJSKey(ctx context.Context, client *DeepClient, origin string, opts Log
 			continue
 		}
 		rb := decodeUnicode(resp.Body)
-		if regexp.MustCompile(`(?i)(api[_-]?key\s*[:=]\s*["'][a-z0-9]{16,}["']|secret\s*[:=]\s*["'][^"']{8,}["']|password\s*[:=]\s*["'][^"']{4,}["']|token\s*[:=]\s*["'][a-z0-9._-]{20,}["']|AKIA[0-9A-Z]{16}|sk_live_[a-z0-9]{20,})`).MatchString(rb) {
+		if reJSSecretWithBoundary(rb) {
 			detail := "前端 JS 中硬编码密钥/凭据，泄露 API Key/密码/Token。"
 			if m := regexp.MustCompile(`(?i)(api[_-]?key\s*[:=]\s*["']([a-z0-9]{16,})["'])`).FindStringSubmatch(rb); len(m) > 1 {
 				detail += " API Key：" + m[1] + "。"

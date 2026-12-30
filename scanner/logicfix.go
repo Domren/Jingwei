@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -61,8 +62,16 @@ func logicLoginSucceeded(resp DeepResponse) bool {
 		return true
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		loc := strings.ToLower(resp.Headers.Get("Location"))
-		if loc != "" && !regexp.MustCompile(`(?i)(login|signin|error|fail|logout)`).MatchString(loc) && sessionCookieFromResp(resp) != "" {
+		loc := strings.TrimSpace(resp.Headers.Get("Location"))
+		low := strings.ToLower(loc)
+		target := low
+		if lu, err := url.Parse(low); err == nil {
+			target = strings.ToLower(strings.TrimRight(lu.Path, "/"))
+		}
+		// 跳回根路径/首页的 3xx 是「未登录被弹回」，不是登录成功。
+		rootTarget := target == "" || target == "/" || target == "/index.html" || target == "/index" || target == "/home"
+		if loc != "" && !regexp.MustCompile(`(?i)(login|signin|error|fail|logout|register)`).MatchString(low) &&
+			!rootTarget && sessionCookieFromResp(resp) != "" {
 			return true
 		}
 	}

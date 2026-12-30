@@ -235,18 +235,23 @@ func ProbeCaptchaBypass(ctx context.Context, client *DeepClient, loginURL string
 	if !logicAuthPath.MatchString(loginURL) {
 		return LogicFinding{}, false
 	}
-	// 先确认正常登录需要验证码（带错误验证码返回验证码错误）
+	// 先确认正常登录确实在验验证码：带错误验证码提交必须返回明确的验证码错误。
+	// 旧逻辑只看响应里有没有 captcha/yzm 字样，静态登录页 JS 里的变量名就能通过，
+	// 47.118.38.249/myweb/login.html（Element UI 静态页，POST 直接回显原页面）因此误报。
 	withCaptcha := client.Do(ctx, DeepRequest{Method: "POST", URL: loginURL,
 		Body: "username=admin&password=wrongpass&captcha=0000&checkCode=0000&verifycode=0000", BodyType: "form", Timeout: opts.Timeout})
 	wcBody := decodeUnicode(withCaptcha.Body)
-	needsCaptcha := regexp.MustCompile(`(?i)(验证码|captcha|checkcode|verifycode|yzm)`).MatchString(wcBody)
-	if !needsCaptcha {
-		return LogicFinding{}, false // 本就不需要验证码，不算绕过
+	captchaErrRe := regexp.MustCompile(`(?i)(验证码错误|验证码无效|验证码不能为空|验证码不正确|验证码已过期|验证码不匹配|请输入验证码|captcha (error|invalid|required|incorrect)|invalid captcha|incorrect captcha)`)
+	if !captchaErrRe.MatchString(wcBody) {
+		return LogicFinding{}, false // 没有证据证明站点在验验证码，不算绕过
 	}
-	// 不带验证码字段提交
+	// 静态页/表单页对 POST 直接回显页面本身，两次响应完全一致说明请求没被处理。
 	noCaptcha := client.Do(ctx, DeepRequest{Method: "POST", URL: loginURL,
 		Body: "username=admin&password=wrongpass", BodyType: "form", Timeout: opts.Timeout})
 	ncBody := decodeUnicode(noCaptcha.Body)
+	if wcBody == ncBody || (withCaptcha.StatusCode == noCaptcha.StatusCode && withCaptcha.Body == noCaptcha.Body) {
+		return LogicFinding{}, false
+	}
 	// 若不再报验证码错误（转为密码错误/账号不存在），说明验证码被绕过
 	captchaErr := regexp.MustCompile(`(?i)(验证码错误|验证码无效|验证码不能为空|captcha (error|invalid|required)|请输入验证码|checkcode)`).MatchString(ncBody)
 	passedThrough := rePassWrong.MatchString(ncBody) || reUserNotExist.MatchString(ncBody) ||
