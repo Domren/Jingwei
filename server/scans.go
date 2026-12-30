@@ -1190,7 +1190,7 @@ func (r *scanRun) registerDirectPOCAssets(services []scanner.WebService) (*scanA
 			if svc.Scheme == "https" {
 				scheme = "https"
 			}
-			assetURL = fmt.Sprintf("%s://%s:%d", scheme, svc.IP, svc.Port)
+			assetURL = fmt.Sprintf("%s://%s:%d", scheme, scanner.StripHostPort(svc.IP), svc.Port)
 		}
 		id, err := r.pg.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
 			URL:           assetURL,
@@ -1892,7 +1892,7 @@ func (r *scanRun) persistDiscovery(res *scanner.DiscoverResult) (*scanAssetIndex
 			if svc.Scheme == "https" {
 				scheme = "https"
 			}
-			assetURL = fmt.Sprintf("%s://%s:%d", scheme, svc.IP, svc.Port)
+			assetURL = fmt.Sprintf("%s://%s:%d", scheme, scanner.StripHostPort(svc.IP), svc.Port)
 		}
 		id, err := r.pg.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{
 			URL:           assetURL,

@@ -778,7 +778,25 @@ func schemeOrder(port int) []string {
 	}
 }
 
+// StripHostPort 去掉 host 里可能已经带着的端口段。
+//
+// 历史脏数据里出现过 host 字段自带端口（host:port）的情况，此时再拼一次端口就会写出
+// http://host:port:port 这种 URL——资产页看着像正常地址，实际请求会直接失败，
+// 而且只能靠人工比对才发现。拼接前统一归一化，成本极低。
+// 裸 IPv6（2001:db8::1）拆不动，原样返回，不会被误伤。
+func StripHostPort(host string) string {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return h
+	}
+	if bare, _, err := net.SplitHostPort(h); err == nil && bare != "" {
+		return bare
+	}
+	return h
+}
+
 func buildURL(scheme, host string, port int) string {
+	host = StripHostPort(host)
 	defaultPort := (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
 	if defaultPort {
 		return scheme + "://" + host + "/"
