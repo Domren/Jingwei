@@ -353,6 +353,24 @@ func apiCallsToEndpoints(calls []APISafeCall) []LogicEndpoint {
 	return out
 }
 
+// looksLikeAPIData 判定只读 API 返回了真实业务数据。
+// 比 looksLikeProtectedData 更贴合 REST 响应：结构化 data/list/rows/records 数组对象
+// 即使字段名不含 phone/idcard 等显式敏感词，只要值非空且非错误信封，也算实证。
+func looksLikeAPIData(resp DeepResponse) bool {
+	if resp.StatusCode != 200 || resp.Error != "" || isStaticResponse(resp) || isFrontendHTML(resp) {
+		return false
+	}
+	body := decodeUnicode(resp.Body)
+	if reAuthFailure.MatchString(body) || reServerFailure.MatchString(body) || isAnonymousGuestPayload(body) {
+		return false
+	}
+	if !logicHasDataField(body) {
+		return false
+	}
+	return reSensitiveData.MatchString(body) ||
+		regexp.MustCompile(`(?i)"(data|list|rows|records|items|result|results)"\s*:\s*\[\s*\{`).MatchString(body)
+}
+
 // attemptSafeAPICalls 自动尝试契约中的安全只读接口，返回实证拿到业务数据的调用。
 func attemptSafeAPICalls(ctx context.Context, client *DeepClient, calls []APISafeCall, opts LogicOptions) ([]APIVerifiedCall, int, int) {
 	if len(calls) == 0 {
@@ -385,7 +403,7 @@ func attemptSafeAPICalls(ctx context.Context, client *DeepClient, calls []APISaf
 				protected++
 			}
 			ok := !isDenied && resp.StatusCode == 200 && resp.Error == "" &&
-				!isStaticResponse(resp) && !isFrontendHTML(resp) && looksLikeProtectedData(resp)
+				!isStaticResponse(resp) && !isFrontendHTML(resp) && looksLikeAPIData(resp)
 			var snippet string
 			if ok {
 				body := decodeUnicode(resp.Body)
@@ -418,30 +436,19 @@ func attemptSafeAPICalls(ctx context.Context, client *DeepClient, calls []APISaf
 func ProbeAPIDocsWithChain(ctx context.Context, client *DeepClient, origin string, opts LogicOptions) ([]LogicFinding, []LogicEndpoint) {
 	findings := []LogicFinding{}
 	derived := []LogicEndpoint{}
-	for _, p := range logicAPIDocsPaths {
-		if ctx.Err() != nil {
-			break
+	seenDoc := map[string]bool{}
+	process := func(body, docURL string, rawResp DeepResponse) {
+		if seenDoc[docURL] {
+			return
 		}
-		u := origin + p
-		resp := client.Do(ctx, DeepRequest{Method: "GET", URL: u, Timeout: opts.Timeout})
-		if resp.StatusCode != 200 || resp.Error != "" || len(resp.Body) < 30 {
-			continue
-		}
-		if isFrontendHTML(resp) && !strings.Contains(strings.ToLower(resp.Body), "swagger") {
-			continue
-		}
-		if looksLikeLoginOrDeny(resp) || bodyEchoesRequestURL(resp.Body, u) {
-			continue
-		}
-		body := stripEchoedRequest(resp.Body, u, "")
+		seenDoc[docURL] = true
+		body = stripEchoedRequest(body, docURL, "")
 		if !regexp.MustCompile(`(?i)(swagger|openapi|"paths"\s*:|"swagger"\s*:|api-docs|knife4j|graphql|redoc|"operations"\s*:|interfaceList)`).MatchString(body) {
-			continue
+			return
 		}
-		calls, total, blocked, specType := parseAPISpec(body, origin, u)
-		// 只有真正解析出可调用接口的契约才算「API 文档未授权暴露」；
-		// swagger-ui/index.html 这类静态壳页面（实测 /openapi.json 为 401）直接剔除。
+		calls, total, blocked, specType := parseAPISpec(body, origin, docURL)
 		if specType == "" || total == 0 {
-			continue
+			return
 		}
 		verified, attempted, protected := attemptSafeAPICalls(ctx, client, calls, opts)
 		detail := fmt.Sprintf("%s 接口文档未授权暴露，解析出 %d 个接口；高危写接口已跳过 %d 个，自动尝试 %d 个安全只读接口（%d 个返回鉴权拒绝），其中 %d 个未授权返回真实业务数据。",
@@ -466,10 +473,10 @@ func ProbeAPIDocsWithChain(ctx context.Context, client *DeepClient, origin strin
 			detail += " 实证接口：" + strings.Join(names, ", ") + "。"
 		}
 		findings = append(findings, LogicFinding{
-			Kind: LogicAPIDocs, URL: u, Method: "GET",
+			Kind: LogicAPIDocs, URL: docURL, Method: "GET",
 			Title: "API 文档未授权访问", Detail: detail,
-			Severity: "medium", StatusCode: resp.StatusCode,
-			Request: formatLogicRequest(DeepRequest{Method: "GET", URL: u}), Response: formatLogicResponse(resp),
+			Severity: "medium", StatusCode: rawResp.StatusCode,
+			Request: formatLogicRequest(DeepRequest{Method: "GET", URL: docURL}), Response: formatLogicResponse(rawResp),
 		})
 		for _, v := range verified {
 			findings = append(findings, LogicFinding{
@@ -482,10 +489,61 @@ func ProbeAPIDocsWithChain(ctx context.Context, client *DeepClient, origin strin
 			})
 		}
 		derived = append(derived, apiCallsToEndpoints(calls)...)
-		// 同源多个文档端点指向同一份契约，只处理第一个有效文档即可。
-		break
+	}
+
+	for _, p := range logicAPIDocsPaths {
+		if ctx.Err() != nil {
+			break
+		}
+		u := origin + p
+		resp := client.Do(ctx, DeepRequest{Method: "GET", URL: u, Timeout: opts.Timeout})
+		if resp.StatusCode != 200 || resp.Error != "" || len(resp.Body) < 30 {
+			continue
+		}
+		if isFrontendHTML(resp) && !strings.Contains(strings.ToLower(resp.Body), "swagger") {
+			continue
+		}
+		if looksLikeLoginOrDeny(resp) || bodyEchoesRequestURL(resp.Body, u) {
+			continue
+		}
+		body := resp.Body
+		process(body, u, resp)
+		// /swagger-resources 常返回 [{"url":"/v1/swagger.json",...}]，
+		// 需二级拉取其指向的真实契约（元筑 /v1/swagger.json 即属此类）。
+		if strings.HasPrefix(p, "/swagger-resources") {
+			var refs []struct {
+				URL string `json:"url"`
+			}
+			if json.Unmarshal([]byte(body), &refs) == nil {
+				for _, ref := range refs {
+					if ctx.Err() != nil || ref.URL == "" {
+						continue
+					}
+					specURL := ref.URL
+					if strings.HasPrefix(specURL, "/") {
+						specURL = origin + specURL
+					} else if !strings.HasPrefix(specURL, "http://") && !strings.HasPrefix(specURL, "https://") {
+						specURL = origin + "/" + specURL
+					}
+					if ou, err := url.Parse(specURL); err != nil || ou.Host != mustHost(origin) {
+						continue
+					}
+					specResp := client.Do(ctx, DeepRequest{Method: "GET", URL: specURL, Timeout: opts.Timeout})
+					if specResp.StatusCode == 200 && specResp.Error == "" {
+						process(specResp.Body, specURL, specResp)
+					}
+				}
+			}
+		}
 	}
 	return findings, derived
+}
+
+func mustHost(origin string) string {
+	if u, err := url.Parse(origin); err == nil {
+		return u.Host
+	}
+	return ""
 }
 
 func callDisplayURL(c APISafeCall) string {

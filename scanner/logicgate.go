@@ -35,7 +35,7 @@ var (
 	// 数据字段：值必须存在且非空。
 	reDataFieldString = regexp.MustCompile(`(?i)"(id|user|userId|username|name|email|phone|mobile|token|account|password|order|orderId|amount|balance|realname|身份证|手机号)"\s*:\s*"([^"]{0,256})"`)
 	reDataFieldNumber = regexp.MustCompile(`(?i)"(id|userId|orderId|order_id|amount|balance|total|size|count)"\s*:\s*(-?[0-9]+(?:\.[0-9]+)?)`)
-	reDataFieldStruct = regexp.MustCompile(`(?i)"(data|list|rows|records|items|user|order|account|result)\s*:\s*(\[\s*\{|\{\s*")`)
+	reDataFieldStruct = regexp.MustCompile(`(?i)"(data|list|rows|records|items|user|order|account|result)"\s*:\s*(\[\s*\{|\{\s*")`)
 	reDataTableText   = regexp.MustCompile(`(?i)(<table|数据列表|用户列表|订单列表|订单信息|会员列表)`)
 
 	// 占位值：拿到这些等于没拿到数据。

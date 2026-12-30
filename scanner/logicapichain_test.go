@@ -105,6 +105,44 @@ func TestAPIChain_ProtectedEndpointsNoUnauthCall(t *testing.T) {
 	}
 }
 
+// Knife4j /swagger-resources 指向自定义契约路径（如 /v1/swagger.json）时也要二级链式发现。
+func TestAPIChain_SwaggerResourcesCustomSpec(t *testing.T) {
+	var mu sync.Mutex
+	hits := map[string]bool{}
+	spec := `{"openapi":"3.0.0","paths":{
+		"/api/system/info":{"get":{}},
+		"/api/admin/deleteUser":{"get":{}}
+	}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits[r.Method+" "+r.URL.Path] = true
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/swagger-resources":
+			w.Write([]byte(`[{"url":"/v1/swagger.json","name":"CSFramework.WebApi v1","swaggerVersion":"3.0"}]`))
+		case "/v1/swagger.json":
+			w.Write([]byte(spec))
+		case "/api/system/info":
+			w.Write([]byte(`{"Data":[{"IP":"10.1.1.1","FileName":"合同.pdf","CreateTime":"2026-10-15"}]}`))
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+
+	fs, _ := ProbeAPIDocsWithChain(context.Background(), NewDeepClient(5*time.Second), srv.URL,
+		LogicOptions{Timeout: 5 * time.Second})
+	if !hasKind(fs, LogicAPIDocs) || !hasKind(fs, LogicAPIUnauthCall) {
+		t.Fatalf("应完成 /swagger-resources → /v1/swagger.json → 接口实证调用，实际=%+v", fs)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if hits["GET /api/admin/deleteUser"] {
+		t.Fatalf("高危接口不应被尝试")
+	}
+}
+
 // 认证绕过：路径归一化确实生效，且绝不发送 PUT/DELETE/PATCH 高危方法。
 func TestAuthBypass_EnabledAndNoDangerousMethods(t *testing.T) {
 	var mu sync.Mutex
