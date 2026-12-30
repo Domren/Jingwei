@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,28 +11,37 @@ import (
 	"time"
 )
 
-// API 文档链式探测：解析契约 → 跳过高危 → 自动尝试安全只读接口 → 实证业务数据。
-func TestAPIChain_OpenAPISafeCallsAndHighRiskSkipped(t *testing.T) {
+// API 文档链式探测：解析契约 → 只拦删除/篡改 → 自动尝试 GET/HEAD/POST → 实证业务数据。
+func TestAPIChain_OnlyDestructiveBlockedAndPOSTAllowed(t *testing.T) {
 	var mu sync.Mutex
 	hit := map[string]bool{}
+	postBodies := map[string]string{}
 	spec := `{
 		"openapi":"3.0.0",
 		"paths":{
 			"/api/user/list":{"get":{"summary":"用户列表","responses":{"200":{"description":"ok"}}}},
 			"/api/admin/users/{id}":{"get":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}}]}},
+			"/api/order/pay":{"post":{}},
+			"/api/user/search":{"post":{}},
 			"/api/system/deleteUser":{"get":{}},
-			"/api/order/pay":{"post":{}}
+			"/api/system/updateUser":{"post":{}},
+			"/api/admin/users2/{id}":{"put":{}}
 		}
 	}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		hit[r.Method+" "+r.URL.Path] = true
+		if r.Method == "POST" {
+			postBodies[r.URL.Path] = string(body)
+		}
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == "/v3/api-docs":
 			w.Write([]byte(spec))
-		case strings.HasPrefix(r.URL.Path, "/api/user/list") || strings.HasPrefix(r.URL.Path, "/api/admin/users/"):
+		case strings.HasPrefix(r.URL.Path, "/api/user/list") || strings.HasPrefix(r.URL.Path, "/api/admin/users/") ||
+			r.URL.Path == "/api/order/pay" || r.URL.Path == "/api/user/search":
 			w.Write([]byte(`{"code":200,"data":[{"id":1,"username":"alice","phone":"13800138000"}]}`))
 		default:
 			w.WriteHeader(404)
@@ -53,16 +63,83 @@ func TestAPIChain_OpenAPISafeCallsAndHighRiskSkipped(t *testing.T) {
 			}
 		}
 	}
-	if verified < 2 {
-		t.Fatalf("应至少实证 2 个安全只读接口，实际=%d，findings=%+v", verified, fs)
+	if verified < 4 {
+		t.Fatalf("应至少实证 4 个接口（含 POST），实际=%d，findings=%+v", verified, fs)
 	}
-	if len(derived) < 2 {
-		t.Fatalf("契约接口应并入后续探测端点池，实际=%d", len(derived))
+	postDerived := 0
+	for _, d := range derived {
+		if d.Method == "POST" {
+			postDerived++
+		}
+	}
+	if postDerived < 2 {
+		t.Fatalf("POST 接口应并入后续探测端点池，实际=%d", postDerived)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if hit["GET /api/system/deleteUser"] || hit["POST /api/order/pay"] {
-		t.Fatalf("高危接口不应被尝试，实际命中=%v", hit)
+	for _, blocked := range []string{"GET /api/system/deleteUser", "POST /api/system/updateUser", "PUT /api/admin/users2/1"} {
+		if hit[blocked] {
+			t.Fatalf("删除/篡改接口不应被尝试，实际命中=%v", hit)
+		}
+	}
+	for _, allowed := range []string{"POST /api/order/pay", "POST /api/user/search"} {
+		if !hit[allowed] {
+			t.Fatalf("POST 接口应被自动尝试，缺少 %s，实际命中=%v", allowed, hit)
+		}
+		if postBodies[allowed[strings.Index(allowed, " ")+1:]] != "{}" {
+			t.Fatalf("POST 应只发送空 JSON 对象，实际=%q", postBodies)
+		}
+	}
+}
+
+// 只禁止删除/篡改：写、支付、认证、密钥、配置、文件、日志、命令等词以及 POST 方法不再拦截；
+// 仅当参数名表达删除/篡改动作时才跳过。
+func TestAPIChain_NonDestructivePathsAndParamsAllowed(t *testing.T) {
+	var mu sync.Mutex
+	hit := map[string]string{}
+	spec := `{"openapi":"3.0.0","paths":{
+		"/api/config/get":{"get":{}},
+		"/api/logs/list":{"get":{}},
+		"/api/file/download":{"get":{}},
+		"/api/auth/info":{"get":{}},
+		"/api/command/history":{"get":{}},
+		"/api/upload/list":{"get":{}},
+		"/api/token/status":{"get":{}},
+		"/api/user/check":{"get":{"parameters":[{"name":"action","in":"query","required":true,"schema":{"type":"string","enum":["delete"]}}]}},
+		"/api/data/query":{"get":{"parameters":[{"name":"op","in":"query","required":true,"schema":{"type":"string","enum":["update"]}}]}}
+	}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hit[r.URL.RequestURI()] = r.Method
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v3/api-docs" {
+			w.Write([]byte(spec))
+			return
+		}
+		w.Write([]byte(`{"code":200,"data":[{"id":1,"name":"alice"}]}`))
+	}))
+	defer srv.Close()
+
+	fs, _ := ProbeAPIDocsWithChain(context.Background(), NewDeepClient(5*time.Second), srv.URL,
+		LogicOptions{Timeout: 5 * time.Second})
+	if !hasKind(fs, LogicAPIDocs) {
+		t.Fatalf("应检出 API 文档未授权：%+v", fs)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range []string{
+		"/api/config/get", "/api/logs/list", "/api/file/download", "/api/auth/info",
+		"/api/command/history", "/api/upload/list", "/api/token/status",
+	} {
+		if hit[p] == "" {
+			t.Fatalf("非删除/篡改路径不应被拦截，缺少 %s，实际命中=%v", p, hit)
+		}
+	}
+	for _, p := range []string{"/api/user/check?action=delete", "/api/data/query?op=update"} {
+		if hit[p] != "" {
+			t.Fatalf("删除/篡改参数不应发包，实际命中=%s", p)
+		}
 	}
 }
 

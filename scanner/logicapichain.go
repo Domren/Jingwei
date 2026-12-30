@@ -11,25 +11,27 @@ import (
 	"sync"
 )
 
-// API 文档链式探测：发现契约 → 解析接口 → 过滤高危 → 自动尝试安全只读接口 → 实证数据。
+// API 文档链式探测：发现契约 → 解析接口 → 只拦删除/篡改 → 自动尝试 GET/HEAD/POST → 实证数据。
 //
 // 安全约束（硬编码，不依赖提示词）：
-//   - 只尝试 GET/HEAD（以及 GraphQL 只读 query），绝不调用任何写/删除/上传/支付/执行/认证类接口；
-//   - 路径或参数名命中高危词直接跳过，一个包都不发；
-//   - 路径占位符只用默认值/example/枚举值或无害的 1 / test 替换，且参数名高危时整条跳过；
-//   - 每站点最多尝试 40 个只读接口、并发 4，避免打挂目标。
+//   - 只禁止「删除」和「篡改」两类破坏性操作；写/上传/支付/认证/密钥/配置/文件/日志/
+//     命令等路径与参数均不禁止，POST 方法同样允许自动尝试；
+//   - 删除/篡改动作命中路径或参数名即整条跳过，一个包都不发；
+//   - 尝试请求均为无害载荷：GET/HEAD 无 body，POST 仅发送空 JSON 对象 {}（GraphQL 仅只读 query）；
+//   - 路径占位符只用默认值/example/枚举值或无害的 1 / test 替换；
+//   - 每站点最多尝试 60 个接口、并发 4，避免打挂目标。
 
 const (
 	LogicAPIUnauthCall = "api_unauthorized_call" // API 契约接口未授权调用（实证返回业务数据）
-	maxSafeAPICalls    = 40
+	maxSafeAPICalls    = 60
 	apiChainWorkers    = 4
 )
 
-// 高危操作：命中即整条跳过，绝不发包。
-// 判定范围比 logicDangerousPath 更宽：除破坏性动作外，还包括写操作、认证/令牌、
-// 支付/订单、密钥/配置、文件/导入导出、命令执行与调试端点。
-var apiHighRiskOp = regexp.MustCompile(`(?i)(delete|remove|drop|destroy|clear|wipe|flush|purge|truncate|reset|shutdown|reboot|exec|cmd|command|eval|install|uninstall|format|kill|terminate|erase|create|add|new|update|edit|modify|save|set\b|submit|assign|bind|unbind|enable|disable|approve|reject|audit|publish|upload|import|export|download|pay|payment|refund|transfer|withdraw|charge|order|login|logout|token|auth|password|passwd|secret|api[_-]?key|config|setting|test|debug|actuator|env|heap|thread|trace|sql|file|backup|dump|logs?|mail|sms|send|callback|webhook|register|grant|revoke)`)
-var apiHighRiskParam = regexp.MustCompile(`(?i)(file|path|secret|token|key|command|cmd|sql|script|url|callback|redirect|email|phone|idcard|password|passwd|auth|payload|code)`)
+// 只拦「删除」和「篡改」：命中路径或参数名即整条跳过，一个包都不发。
+// 与 logicDangerousPath 保持同一口径（删除/破坏性动作），并补充「篡改现有数据」的动作词。
+// 写方法、上传、支付、认证、密钥、配置、文件、日志、命令等词不再作为拦截理由。
+var apiHighRiskOp = regexp.MustCompile(`(?i)(delete|remove|drop|destroy|clear|wipe|flush|purge|truncate|erase|del\b|rm\b|unlink|update|edit|modify|save|set\b|patch|overwrite|replace|alter|assign|bind|unbind|enable|disable|approve|reject|publish|grant|revoke|reset|shutdown|reboot|exec|install|uninstall|format|kill|terminate|删除|清空|销毁|重置|篡改|修改|更新|覆盖|停用|启用)`)
+var apiHighRiskParam = regexp.MustCompile(`(?i)(delete|remove|drop|destroy|truncate|erase|update|edit|modify|save|set\b|patch|overwrite|replace|alter|exec|eval|删除|清空|销毁|篡改|修改|更新)`)
 
 // APISafeCall 是从 API 契约中解析出的一个可安全尝试的只读接口。
 type APISafeCall struct {
@@ -60,7 +62,7 @@ func apiMap(v any) map[string]any {
 }
 
 // parseAPISpec 解析 Swagger 2 / OpenAPI 3 / GraphQL introspection 响应。
-// 返回安全只读接口列表、契约内接口总数、被拦截的高危接口数、契约类型。
+// 返回可尝试接口列表、契约内接口总数、被删除/篡改规则跳过的数量、契约类型。
 func parseAPISpec(body, origin, docURL string) ([]APISafeCall, int, int, string) {
 	body = strings.TrimSpace(body)
 	if len(body) < 30 || (body[0] != '{' && body[0] != '[') {
@@ -121,7 +123,7 @@ func parseAPISpec(body, origin, docURL string) ([]APISafeCall, int, int, string)
 		}
 		total++
 		ops := apiMap(paths[p])
-		for _, method := range []string{"get", "head"} {
+		for _, method := range []string{"get", "head", "post"} {
 			op := apiMap(ops[method])
 			if op == nil {
 				continue
@@ -160,9 +162,6 @@ func apiPathUnsafe(fullPath string, op map[string]any) string {
 	}
 	if op == nil {
 		return ""
-	}
-	if deps, ok := op["deprecated"].(bool); ok && deps {
-		return "已废弃接口"
 	}
 	for _, p := range []any{op["parameters"]} {
 		arr, ok := p.([]any)
@@ -238,7 +237,7 @@ func buildSafeAPIURL(origin, docURL, fullPath string, op map[string]any) string 
 		return "1"
 	})
 	u := origin + resolved
-	// 只补必填 query 参数，避免构造含高危参数的请求
+	// 只补必填 query 参数，值均为无害默认值/example/枚举值
 	q := url.Values{}
 	for _, item := range []any{op["parameters"]} {
 		arr, ok := item.([]any)
@@ -258,7 +257,11 @@ func buildSafeAPIURL(origin, docURL, fullPath string, op map[string]any) string 
 			if name == "" || apiHighRiskParam.MatchString(name) {
 				return ""
 			}
-			q.Set(name, benignParamValue(name, apiMap(p["schema"])))
+			val := benignParamValue(name, apiMap(p["schema"]))
+			if apiHighRiskOp.MatchString(val) {
+				return ""
+			}
+			q.Set(name, val)
 		}
 	}
 	if len(q) > 0 {
@@ -338,16 +341,20 @@ func parseGraphQLSchema(schema map[string]any, docURL string) ([]APISafeCall, in
 	}}, total, blocked, "graphql"
 }
 
-// apiCallsToEndpoints 把契约中的安全只读接口转换为 LogicProbe 端点，
+// apiCallsToEndpoints 把契约中可尝试的接口（含 POST）转换为 LogicProbe 端点，
 // 供后续认证绕过 / 身份伪造 / 未授权访问等探测器继续串联。
 func apiCallsToEndpoints(calls []APISafeCall) []LogicEndpoint {
 	out := make([]LogicEndpoint, 0, len(calls))
 	seen := map[string]bool{}
 	for _, c := range calls {
-		if c.Method == "POST" || c.URL == "" || seen[c.URL] {
+		if c.URL == "" {
 			continue
 		}
-		seen[c.URL] = true
+		key := c.Method + " " + c.URL
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		out = append(out, LogicEndpoint{URL: c.URL, Method: c.Method, Source: "api-docs"})
 	}
 	return out
@@ -371,7 +378,7 @@ func looksLikeAPIData(resp DeepResponse) bool {
 		regexp.MustCompile(`(?i)"(data|list|rows|records|items|result|results)"\s*:\s*\[\s*\{`).MatchString(body)
 }
 
-// attemptSafeAPICalls 自动尝试契约中的安全只读接口，返回实证拿到业务数据的调用。
+// attemptSafeAPICalls 自动尝试契约中非删除/篡改接口（含 POST），返回实证拿到业务数据的调用。
 func attemptSafeAPICalls(ctx context.Context, client *DeepClient, calls []APISafeCall, opts LogicOptions) ([]APIVerifiedCall, int, int) {
 	if len(calls) == 0 {
 		return nil, 0, 0
@@ -394,6 +401,9 @@ func attemptSafeAPICalls(ctx context.Context, client *DeepClient, calls []APISaf
 			if call.GraphQL != "" {
 				body := fmt.Sprintf(`{"query":%q}`, call.GraphQL)
 				req.Body, req.BodyType = body, "json"
+			} else if strings.EqualFold(call.Method, "POST") {
+				// 只发空 JSON 对象，绝不携带任何可篡改的字段。
+				req.Body, req.BodyType = "{}", "json"
 			}
 			resp := client.Do(ctx, req)
 			mu.Lock()
@@ -432,7 +442,7 @@ func attemptSafeAPICalls(ctx context.Context, client *DeepClient, calls []APISaf
 }
 
 // ProbeAPIDocsWithChain 是 API 文档链式探测入口：
-// 返回文档发现、接口实证调用，以及可供后续逻辑探测串联的安全只读端点。
+// 返回文档发现、接口实证调用，以及可供后续逻辑探测串联的接口端点（含 POST）。
 func ProbeAPIDocsWithChain(ctx context.Context, client *DeepClient, origin string, opts LogicOptions) ([]LogicFinding, []LogicEndpoint) {
 	findings := []LogicFinding{}
 	derived := []LogicEndpoint{}
@@ -451,7 +461,7 @@ func ProbeAPIDocsWithChain(ctx context.Context, client *DeepClient, origin strin
 			return
 		}
 		verified, attempted, protected := attemptSafeAPICalls(ctx, client, calls, opts)
-		detail := fmt.Sprintf("%s 接口文档未授权暴露，解析出 %d 个接口；高危写接口已跳过 %d 个，自动尝试 %d 个安全只读接口（%d 个返回鉴权拒绝），其中 %d 个未授权返回真实业务数据。",
+		detail := fmt.Sprintf("%s 接口文档未授权暴露，解析出 %d 个接口；删除/篡改类已跳过 %d 个，自动尝试 %d 个接口（GET/HEAD/POST，%d 个返回鉴权拒绝），其中 %d 个未授权返回真实业务数据。",
 			strings.ToUpper(specType), total, blocked, attempted, protected, len(verified))
 		pathMatches := regexp.MustCompile(`(?i)"(/api/[^"]+|/v\d+/[^"]+|/swagger[^"]*)"`).FindAllStringSubmatch(body, -1)
 		var paths []string

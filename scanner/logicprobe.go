@@ -156,7 +156,7 @@ func logicPathDangerous(rawURL string) bool {
 func LogicPathDangerous(rawURL string) bool { return logicPathDangerous(rawURL) }
 
 // LogicProbe 对一批端点做确定性逻辑漏洞探测，返回已证明存在性的发现。
-// 全程只读 + 无害上传，命中写端点直接跳过。
+// 只禁止删除与篡改，POST 允许；命中删除/篡改端点直接跳过。
 func LogicProbe(ctx context.Context, endpoints []LogicEndpoint, opts LogicOptions) []LogicFinding {
 	opts = opts.normalized()
 	logf := opts.Logf
@@ -198,8 +198,8 @@ func LogicProbe(ctx context.Context, endpoints []LogicEndpoint, opts LogicOption
 		return nil
 	}
 
-	// 阶段 0（一环扣一环）：按 origin 发现 API 契约 → 解析接口 → 过滤高危 →
-	// 自动尝试安全只读接口 → 把契约接口并入端点池，让认证绕过/身份伪造等探测器继续串联。
+	// 阶段 0（一环扣一环）：按 origin 发现 API 契约 → 解析接口 → 只拦删除/篡改 →
+	// 自动尝试 GET/HEAD/POST 接口 → 把契约接口并入端点池，让认证绕过/身份伪造等探测器继续串联。
 	origins := map[string]bool{}
 	for _, e := range clean {
 		if o := probeOriginOf(e.URL); o != "" {
@@ -222,7 +222,7 @@ func LogicProbe(ctx context.Context, endpoints []LogicEndpoint, opts LogicOption
 			clean = append(clean, de)
 		}
 	}
-	logf("逻辑漏洞：开始探测 %d 个端点（并发 %d，只读+无害上传）", len(clean), opts.Concurrency)
+	logf("逻辑漏洞：开始探测 %d 个端点（并发 %d，禁删除/篡改）", len(clean), opts.Concurrency)
 
 	sem := make(chan struct{}, opts.Concurrency)
 	var mu sync.Mutex
