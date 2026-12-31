@@ -220,6 +220,30 @@ func TestAPIChain_SwaggerResourcesCustomSpec(t *testing.T) {
 	}
 }
 
+// 大型契约（>1 MiB）不能被响应体上限截断：115.239.163.146:8001/v2/api-docs 约 1.23 MiB、798 接口，
+// 1 MiB 截断会让 json.Unmarshal 失败而漏报整份文档。
+func TestAPIChain_LargeSpecNotTruncated(t *testing.T) {
+	pad := strings.Repeat("A", 2<<20) // 2 MiB 描述，保证总长超过 1 MiB
+	spec := `{"swagger":"2.0","basePath":"/","info":{"title":"big","description":"` + pad + `"},"paths":{` +
+		`"/v3/system/admin/mobileDeco/list":{"get":{"summary":"list"}},` +
+		`"/v3/goods/front/goods/recommendList":{"get":{"summary":"list"}}}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/api-docs" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(spec))
+			return
+		}
+		w.WriteHeader(404)
+	}))
+	defer srv.Close()
+
+	fs, _ := ProbeAPIDocsWithChain(context.Background(), NewDeepClient(10*time.Second), srv.URL,
+		LogicOptions{Timeout: 10 * time.Second})
+	if !hasKind(fs, LogicAPIDocs) {
+		t.Fatalf("超过 1 MiB 的 Swagger 契约仍应完整解析并报 API 文档暴露，实际=%+v", fs)
+	}
+}
+
 // 认证绕过：路径归一化确实生效，且绝不发送 PUT/DELETE/PATCH 高危方法。
 func TestAuthBypass_EnabledAndNoDangerousMethods(t *testing.T) {
 	var mu sync.Mutex

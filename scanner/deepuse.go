@@ -148,7 +148,9 @@ func (r DeepResponse) transportErr() error {
 func (r DeepResponse) OK() bool { return r.Error == "" }
 
 // deepMaxBody bounds how much of a response body is kept in memory.
-const deepMaxBody = 1 << 20
+// 4 MiB：大型 OpenAPI/Swagger 契约（如 115.239.163.146:8001/v2/api-docs 约 1.23 MiB、
+// 798 个接口）必须完整读入才能 json.Unmarshal；1 MiB 上限会截断 JSON 导致解析失败漏报。
+const deepMaxBody = 4 << 20
 
 // Do sends one request and captures the response.
 func (c *DeepClient) Do(ctx context.Context, req DeepRequest) DeepResponse {

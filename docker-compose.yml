@@ -2,6 +2,7 @@ name: jingwei
 
 services:
   postgres:
+    container_name: jingwei-postgres
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-jingwei}
@@ -19,6 +20,7 @@ services:
     restart: unless-stopped
 
   jingwei:
+    container_name: jingwei-jingwei
     build:
       context: .
       dockerfile: Dockerfile

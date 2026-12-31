@@ -131,7 +131,7 @@ playwright-cli click <登录按钮ref>
 
 ## 排错
 
-- **MCP 工具没解锁**：sidecar 未启动、`JAVA_CHAINS_MCP_TOKEN` 为空/失效，或 MCP 未启用。重跑 `deploy/java-chains-setup.sh` 后重启 Jingwei；确认 `docker logs jingwei-jingwei-1 | grep -i java-chains` 有注册/发现日志。
+- **MCP 工具没解锁**：sidecar 未启动、`JAVA_CHAINS_MCP_TOKEN` 为空/失效，或 MCP 未启用。重跑 `deploy/java-chains-setup.sh` 后重启 Jingwei；确认 `docker logs jingwei-jingwei | grep -i java-chains` 有注册/发现日志。
 - **artifact 下载 403**：token 轮换后 Jingwei 还在用旧值 → 重启；确认 token 含 `generate` 与 `mcp:invoke`。
 - **无回连**：先测目标到回调 IP/端口，再查 JDK、依赖版本、类黑名单和编码。
 - **本地能打、目标不行**：常见是依赖/`serialVersionUID` 不匹配、入口编码或 Content-Type 不对、WAF；换链或换编码，不要盲目重放。
