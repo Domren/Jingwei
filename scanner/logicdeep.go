@@ -510,10 +510,15 @@ func ProbeSOAP(ctx context.Context, client *DeepClient, origin string, opts Logi
 		resp := client.Do(ctx, DeepRequest{Method: "GET", URL: u, Timeout: opts.Timeout})
 		if resp.StatusCode == http.StatusOK &&
 			regexp.MustCompile(`(?i)(wsdl:definitions|<definitions|<wsdl:|soap:address|<service|<portType)`).MatchString(resp.Body) {
+			// 2026-12-31 口径：WSDL 只暴露接口契约、没有账号口令/公民信息等实际敏感内容，不算漏洞。
+			ev, ok := SensitiveLeakEvidence(resp.Body)
+			if !ok {
+				continue
+			}
 			out = append(out, LogicFinding{
 				Kind: LogicSOAP, URL: u, Method: "GET",
 				Title:    "SOAP/WebService 服务匿名暴露",
-				Detail:   "SOAP 服务 WSDL 匿名可读，内部业务写操作/DB 查询接口契约暴露，可匿名调用。",
+				Detail:   "SOAP 服务 WSDL 匿名可读，泄露敏感信息：" + ev + "。",
 				Severity: "high", StatusCode: resp.StatusCode,
 				Request: formatLogicRequest(DeepRequest{Method: "GET", URL: u}), Response: formatLogicResponse(resp),
 			})
@@ -698,32 +703,13 @@ func ProbeRuntimeLog(ctx context.Context, client *DeepClient, origin string, opt
 			strongLog = regexp.MustCompile(`(?i)(Error:|SQLSTATE)`).MatchString(rb) && regexp.MustCompile(`(?i)(数据库|mysql|路径|FileName)`).MatchString(rb)
 		}
 		if resp.StatusCode == http.StatusOK && !isFrontendHTML(resp) && !isStaticResponse(resp) && strongLog {
-			// 提取日志中的实际敏感内容
-			sensitiveDetail := ""
-			// 提取数据库连接串
-			if m := regexp.MustCompile(`(?i)(jdbc:[a-z]+://[^\s"'<>]+)`).FindString(rb); m != "" {
-				sensitiveDetail += " 数据库连接串：" + m + "。"
+			// 2026-12-31 口径：日志里只有内网 IP / 服务器绝对路径 / SQL 语句 / 表名不算漏洞，
+			// 必须真的泄露账号口令或公民信息三要素（姓名+身份证号/手机号/银行卡号）才报。
+			ev, ok := SensitiveLeakEvidence(rb)
+			if !ok {
+				continue
 			}
-			// 提取 SQL 查询语句（含表名）
-			if m := regexp.MustCompile(`(?i)(SELECT\s+\w+\s+FROM\s+\w+)`).FindString(rb); m != "" {
-				sensitiveDetail += " SQL 查询语句：" + m + "。"
-			}
-			// 提取绝对路径
-			if m := regexp.MustCompile(`(?i)(/[a-z]+/[a-z]+/[a-z]+\.(php|jsp|aspx|java|py))`).FindString(rb); m != "" {
-				sensitiveDetail += " 内部路径：" + m + "。"
-			}
-			// 提取内网 IP
-			if m := regexp.MustCompile(`(?i)(10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+)`).FindString(rb); m != "" {
-				sensitiveDetail += " 内网 IP：" + m + "。"
-			}
-			// 提取密码/凭据
-			if m := regexp.MustCompile(`(?i)(password|passwd|pwd)\s*[=:]\s*["']?(\w{4,})["']?`).FindString(rb); m != "" {
-				sensitiveDetail += " 凭据泄露：" + m + "。"
-			}
-			detail := "运行日志/SQL 错误回溯/文件操作日志匿名可读，泄露内部库表结构/查询语句/绝对路径/内网 IP。"
-			if sensitiveDetail != "" {
-				detail += sensitiveDetail
-			}
+			detail := "运行日志/文件操作记录匿名可读，泄露敏感信息：" + ev + "。"
 			out = append(out, LogicFinding{
 				Kind: LogicRuntimeLog, URL: u, Method: "GET",
 				Title:    "运行/错误日志未授权泄露",

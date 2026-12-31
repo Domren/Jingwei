@@ -119,7 +119,7 @@ func TestRealRuntimeLog_StillDetected(t *testing.T) {
 		if r.URL.Path == "/data/mysql_error_trace.inc" {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("[2026-12-28 03:11:02 ERROR] SQLSTATE[42S02]: Base table not found\nSELECT uid FROM t_admin WHERE id=1\nRootPath=/var/www/html/admin.php"))
+			_, _ = w.Write([]byte("[2026-12-28 03:11:02 ERROR] SQLSTATE[42S02]: Base table not found\nSELECT uid FROM t_admin WHERE id=1\nRootPath=/var/www/html/admin.php password=Root#2026"))
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)

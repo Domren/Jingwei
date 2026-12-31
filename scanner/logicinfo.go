@@ -162,6 +162,9 @@ var logicSensitiveFiles = []struct {
 	sig  *regexp.Regexp
 	desc string
 }{
+	// Git 仓库暴露（.git/config、.git/HEAD）单独可读只说明目录没封好，
+	// 没有账号口令/令牌等敏感内容不算漏洞（61.169.129.68 的 config 只有 [core]、HEAD 只有 ref）；
+	// 具体收口在 ProbeSensitiveFiles 里按 SensitiveLeakEvidence 判定。
 	{"/.git/config", regexp.MustCompile(`(?i)\[(core|remote|branch)`), "Git 仓库配置暴露"},
 	{"/.git/HEAD", regexp.MustCompile(`ref:\s*refs/`), "Git HEAD 暴露"},
 	{"/.svn/entries", regexp.MustCompile(`(?m)^(?:8|10|12)\r?\n\r?\n(?:dir|file)\r?\n\d+`), "SVN 仓库暴露"},
@@ -227,9 +230,19 @@ func ProbeSensitiveFiles(ctx context.Context, client *DeepClient, origin string,
 				continue
 			}
 		}
+		detail := sf.desc + "，未授权即可读取，可能进一步还原源码/凭据。"
+		// 2026-12-31 口径：Git 仓库暴露只有内容里真的含账号口令/令牌/公民信息才算漏洞；
+		// 只有 [core]/[branch]/HEAD ref 等仓库元数据、没有敏感信息的，不算。
+		if sf.path == "/.git/config" || sf.path == "/.git/HEAD" {
+			ev, ok := SensitiveLeakEvidence(resp.Body)
+			if !ok {
+				continue
+			}
+			detail = sf.desc + "且泄露敏感信息：" + ev + "。"
+		}
 		out = append(out, LogicFinding{
 			Kind: LogicSensitiveFile, URL: u, Method: "GET",
-			Title: sf.desc, Detail: sf.desc + "，未授权即可读取，可能进一步还原源码/凭据。",
+			Title: sf.desc, Detail: detail,
 			Severity: "high", StatusCode: resp.StatusCode,
 			Request: formatLogicRequest(req), Response: formatLogicResponse(resp),
 		})

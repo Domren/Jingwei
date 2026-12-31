@@ -156,7 +156,8 @@ func TestRule_SOAP(t *testing.T) {
 	fs := runProbe(t, func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := r.URL.Query()["wsdl"]; ok {
 			w.Header().Set("Content-Type", "text/xml")
-			w.Write([]byte(`<wsdl:definitions xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/"><wsdl:service name="HrService"/></wsdl:definitions>`))
+			// 2026-12-31 口径：SOAP 暴露需 WSDL 中含账号口令/公民信息等敏感内容才算漏洞。
+			w.Write([]byte(`<wsdl:definitions xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/"><wsdl:service name="HrService"/><wsdl:documentation>db password=HrPass#2025</wsdl:documentation></wsdl:definitions>`))
 			return
 		}
 		w.WriteHeader(404)
@@ -193,7 +194,8 @@ func TestRule_RuntimeLog(t *testing.T) {
 	fs := runProbe(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/data/mysql_error_trace.inc" {
 			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Write([]byte("<?php exit(); /* Page: /sys/login.php Error: DedeCms 数据库连接失败 */ ?>"))
+			// 2026-12-31 口径：日志需含账号口令/公民信息才算漏洞；仅报错与库表名不算。
+			w.Write([]byte("<?php exit(); /* Page: /sys/login.php Error: DedeCms 数据库连接失败 user=admin password=DbPass#2024 */ ?>"))
 			return
 		}
 		w.WriteHeader(404)

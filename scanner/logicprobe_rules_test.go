@@ -154,7 +154,8 @@ func TestRule_InfoLeak(t *testing.T) {
 func TestRule_SensitiveFile(t *testing.T) {
 	fs := runProbe(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/.git/config" {
-			w.Write([]byte("[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = git@github.com:x/y.git\n"))
+			// 2026-12-31 口径：Git 仓库暴露需内容含真实凭据才算漏洞。
+			w.Write([]byte("[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://deploy:Pass%40123@git.example.com/x/y.git\n"))
 			return
 		}
 		w.WriteHeader(404)
