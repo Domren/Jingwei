@@ -132,9 +132,11 @@ var logicKindCategory = map[string]string{
 	"captcha_weakness":         "misconfig-", // 验证码强度不足
 
 	// ---- injection-：注入 / 文件类 ----
-	"local_file_inclusion": "injection-", // 本地文件包含
-	"arbitrary_file_read":  "injection-", // 任意文件读取
-	"ssrf":                 "injection-", // 服务端请求伪造
+	"local_file_inclusion":   "injection-", // 本地文件包含
+	"arbitrary_file_read":    "injection-", // 任意文件读取
+	"ssrf":                   "injection-", // 服务端请求伪造
+	"sql_injection":          "injection-", // 由运行日志 SQL 线索串联确认的 SQL 注入
+	"sql_statement_exposure": "exposure-",  // 运行日志暴露 SQL 语句/表名（未确认注入，敏感信息标注）
 
 	// ---- input_validation-：输入校验缺陷 ----
 	"open_redirect": "input_validation-", // 开放重定向

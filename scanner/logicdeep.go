@@ -680,11 +680,13 @@ func ProbeRuntimeLog(ctx context.Context, client *DeepClient, origin string, opt
 			break
 		}
 		u := origin + p
+		reqMethod, reqBody := "GET", ""
 		var resp DeepResponse
 		if strings.Contains(p, "GetLogFiles") {
-			resp = client.Do(ctx, DeepRequest{Method: "POST", URL: u, Body: `{"pageIndex":1,"pageSize":1}`, BodyType: "json", Timeout: opts.Timeout})
+			reqMethod, reqBody = "POST", `{"pageIndex":1,"pageSize":1}`
+			resp = client.Do(ctx, DeepRequest{Method: reqMethod, URL: u, Body: reqBody, BodyType: "json", Timeout: opts.Timeout})
 		} else {
-			resp = client.Do(ctx, DeepRequest{Method: "GET", URL: u, Timeout: opts.Timeout})
+			resp = client.Do(ctx, DeepRequest{Method: reqMethod, URL: u, Timeout: opts.Timeout})
 		}
 		rb := decodeUnicode(resp.Body)
 		// 回显闸门：本探测器的强特征正则含 mysql_error / Error: / SQLSTATE，
@@ -705,19 +707,48 @@ func ProbeRuntimeLog(ctx context.Context, client *DeepClient, origin string, opt
 		if resp.StatusCode == http.StatusOK && !isFrontendHTML(resp) && !isStaticResponse(resp) && strongLog {
 			// 2026-12-31 口径：日志里只有内网 IP / 服务器绝对路径 / SQL 语句 / 表名不算漏洞，
 			// 必须真的泄露账号口令或公民信息三要素（姓名+身份证号/手机号/银行卡号）才报。
-			ev, ok := SensitiveLeakEvidence(rb)
-			if !ok {
-				continue
+			if ev, ok := SensitiveLeakEvidence(rb); ok {
+				detail := "运行日志/文件操作记录匿名可读，泄露敏感信息：" + ev + "。"
+				out = append(out, LogicFinding{
+					Kind: LogicRuntimeLog, URL: u, Method: reqMethod,
+					Title:    "运行/错误日志未授权泄露",
+					Detail:   detail,
+					Severity: "high", StatusCode: resp.StatusCode,
+					Request: formatLogicRequest(DeepRequest{Method: reqMethod, URL: u, Body: reqBody}), Response: formatLogicResponse(resp),
+				})
+				break
 			}
-			detail := "运行日志/文件操作记录匿名可读，泄露敏感信息：" + ev + "。"
-			out = append(out, LogicFinding{
-				Kind: LogicRuntimeLog, URL: u, Method: "GET",
-				Title:    "运行/错误日志未授权泄露",
-				Detail:   detail,
-				Severity: "high", StatusCode: resp.StatusCode,
-				Request: formatLogicRequest(DeepRequest{Method: "GET", URL: u}), Response: formatLogicResponse(resp),
-			})
-			break
+			// 2026-12-31 补充口径：日志里出现 SQL 语句/表名 → 先标注，再顺着线索测 SQL 注入。
+			//   测出注入 → SQL 注入（high）；测不出 → 只作敏感信息标注（low），不算凭据/公民信息泄露。
+			if tables, queries, hasSQL := SQLExposureEvidence(rb); hasSQL {
+				if hit, found := probeSQLiOnLog(ctx, client, origin, reqMethod, u, reqBody, rb, opts); found {
+					out = append(out, LogicFinding{
+						Kind: LogicSQLInjection, URL: hit.URL, Method: hit.Method,
+						Title:    "运行日志线索串联 SQL 注入（" + hit.Field + "）",
+						Detail:   hit.Detail + " 线索来源：" + u + " 暴露的 SQL 语句/表名（" + strings.Join(tables, ", ") + "）。",
+						Severity: "high", StatusCode: resp.StatusCode,
+						Request: hit.Req, Response: hit.Resp,
+					})
+					break
+				}
+				detail := "运行日志暴露 SQL 语句/表名（敏感信息标注）："
+				if len(tables) > 0 {
+					detail += "涉及表 " + strings.Join(tables, ", ") + "；"
+				}
+				if len(queries) > 0 {
+					detail += "SQL 片段：" + strings.Join(queries, " | ") + "；"
+				}
+				detail += "已对该端点及日志中同源带参 URL 自动测试 SQL 注入，未确认注入。仅标注为敏感信息，不计账号口令/公民信息泄露。"
+				out = append(out, LogicFinding{
+					Kind: LogicSQLExposureNote, URL: u, Method: reqMethod,
+					Title:    "运行日志暴露 SQL 语句/表名（敏感信息标注）",
+					Detail:   detail,
+					Severity: "low", StatusCode: resp.StatusCode,
+					Request: formatLogicRequest(DeepRequest{Method: reqMethod, URL: u, Body: reqBody}), Response: formatLogicResponse(resp),
+				})
+				break
+			}
+			continue
 		}
 	}
 	return out
