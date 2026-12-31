@@ -2,6 +2,42 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [2.3.2] - 2026-12-31
+
+### 移除
+
+- **GitHub PoC 检索与 CVE PoC 采集下线**：移除深度利用下的 GitHub PoC 检索页与 CVE PoC 采集页，
+  删除对应接口、定时采集调度、LLM 工具、独立采集进程 `cmd/cvepoc` 及转换/分类/数据访问代码
+  （约 4100 行）。历史表 `cve_intel`、`cve_poc_runs` 与已入库的 `poc_catalog` / `poc_templates`
+  保留，不自动删除数据。
+
+### 新增
+
+- **逻辑漏洞检测第二轮增强**：恢复未授权访问 / 认证绕过探测器（IDOR 与垂直越权保持停用）；
+  新增 API 契约链式探测——解析 Swagger/OpenAPI 契约后只尝试安全只读接口，检测认证绕过与未授权访问，
+  支持 `swagger-resources` 二级契约发现、JSON 数据字段判定，并放开非破坏性 POST；
+  `logic_probe` 独立任务接入 JS 接口提取（内联、外链、拼接、baseURL + 鉴权参数）。
+- **运行日志 SQL 线索自动验证**：运行日志出现 SQL 语句/表名时先标注敏感信息，再顺线索自动测 SQL 注入；
+  测不出时只按 low 敏感信息标注。
+- **逻辑探测并发池可配置**：`deep_logic_concurrency` / `deep_llm_concurrency` 改为读取系统设置，
+  默认 4，范围 1–64。
+
+### 修复
+
+- **逻辑探测误报治理**：错误页、登录页、门户页、静态文档、假压缩包、文档示例、密文 AKIA、
+  phpinfo-LFI、静态页验证码 9 类情形收紧判定；运行日志 / Git 仓库 / SOAP WSDL 三类必须泄露
+  账号口令或公民信息才报；剔除点击劫持与 Cookie 属性规则（修复 329 条复核误报）。
+- **响应体上限截断大契约**：深度利用响应体上限由 1 MiB 提升到 4 MiB，避免大型 OpenAPI/Swagger
+  文档（如 1.23 MiB、798 接口）被截断后 JSON 解析失败而漏报。
+- **脏资产 host:port:port**：拼 URL 前统一剥离端口，杜绝重复端口的资产。
+- **LLM 规划失败不再直接判死**：连续规划失败达到上限后放回队列尾部重试（上限 3 次），
+  超过上限才保持 failed。
+- **逻辑探测池满空转**：并发池满时改为放回队列并结束本轮认领；任务完成后补 wakeup。
+
+### 变更
+
+- `docker-compose.yml` 为 postgres 与 jingwei 服务固定容器名 `jingwei-postgres` / `jingwei-jingwei`。
+
 ## [2.3.1] - 2026-12-29
 
 ### 新增
